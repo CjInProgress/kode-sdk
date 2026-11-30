@@ -458,6 +458,10 @@ _Static_assert(sizeof(DisplayShotReqEvt) <= KQP_BLOCK_SMALL,
                "DisplayShotReqEvt must fit the small pool");
 _Static_assert(sizeof(DisplayShotRspEvt) <= KQP_BLOCK_SMALL,
                "DisplayShotRspEvt must fit the small pool");
+_Static_assert(sizeof(DisplayFrameReqEvt) <= KQP_BLOCK_SMALL,
+               "DisplayFrameReqEvt must fit the small pool");
+_Static_assert(sizeof(DisplayFrameRspEvt) <= KQP_BLOCK_SMALL,
+               "DisplayFrameRspEvt must fit the small pool");
 _Static_assert(sizeof(NetShotReqEvt) <= KQP_BLOCK_MEDIUM,
                "NetShotReqEvt must fit the medium pool");
 _Static_assert(sizeof(NetShotRspEvt) <= KQP_BLOCK_MEDIUM,

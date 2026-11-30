@@ -1985,7 +1985,12 @@ enum KodeSignals {
                                  *   (DisplayShotReqEvt).                     */
     DISPLAY_SHOT_RSP_SIG,       /**< To the requester (DisplayShotRspEvt).    */
     DISPLAY_SHOT_END_SIG,       /**< AO_Display: the requester is done with
-                                 *   the shot; take the buffer back.          */
+                                 *   the shot or the frame; take the buffer
+                                 *   back.                                    */
+    DISPLAY_FRAME_REQ_SIG,      /**< AO_Display: the same, whole or halved,
+                                 *   only when the glass changed
+                                 *   (DisplayFrameReqEvt).                    */
+    DISPLAY_FRAME_RSP_SIG,      /**< To the requester (DisplayFrameRspEvt).   */
     DISPLAY_JPEG_REQ_SIG,       /**< AO_Display: encode the requester's
                                  *   RGB565 and copy the JPEG into its buffer
                                  *   (DisplayJpegReqEvt),
@@ -6127,6 +6132,15 @@ typedef struct {
     uint8_t  quality;  /**< 1..100 for the JPEG encoder.                     */
 } DisplayShotReqEvt;
 
+/** @brief A frame of the glass for @c who (DISPLAY_FRAME_REQ_SIG). */
+typedef struct {
+    QEvt     super;
+    QActive *who;      /**< Where the response goes.                         */
+    uint8_t  scale;    /**< 1 or 2; anything else is corrected to 1.         */
+    uint8_t  quality;  /**< 1..100 for the JPEG encoder.                     */
+    bool     always;   /**< Make it even of a glass that did not change.     */
+} DisplayFrameReqEvt;
+
 /** @brief What display_jpeg_request() encodes, and where the JPEG goes. */
 typedef struct {
     const uint8_t *src;      /**< RGB565, w*h*2 bytes, row-major: the requester's,
@@ -6236,6 +6250,23 @@ typedef struct {
                         *   or no PSRAM; KODE_ERROR when the frame is larger
                         *   than KSHOT_JPEG_CAP.                             */
 } DisplayShotRspEvt;
+
+/**
+ * @brief A frame, or why there is none (DISPLAY_FRAME_RSP_SIG).
+ *
+ * The loan is the shot's: display_shot_buf(), until display_shot_release().
+ * Lent only when @c changed is true and @c status is KODE_OK.
+ */
+typedef struct {
+    QEvt     super;
+    uint32_t len;      /**< Bytes of JPEG in display_shot_buf(); 0 when nothing
+                        *   is lent.                                         */
+    uint8_t  status;   /**< kode_status_t, as DisplayShotRspEvt's; KODE_DENIED
+                        *   also when the pixel accelerator refused, KODE_OK
+                        *   when @c changed is false.                        */
+    bool     changed;  /**< A frame was due: the glass changed, or it was
+                        *   asked for always.                                */
+} DisplayFrameRspEvt;
 
 /** @brief Upload the glass to the Kode channel's `shots` link (NET_SHOT_REQ_SIG). */
 typedef struct {

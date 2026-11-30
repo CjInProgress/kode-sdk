@@ -1578,16 +1578,16 @@ void display_capture_release(void);
  * that begins a shot must end it.
  */
 
-/** @brief The largest JPEG a shot holds, and the size of its buffer. A frame
- *         that encodes larger is refused with KODE_ERROR. */
+/** @brief The largest JPEG a shot or a frame holds, and the size of its buffer.
+ *         A glass that encodes larger is refused with KODE_ERROR. */
 #define KSHOT_JPEG_CAP  (64U * 1024U)
 
 /**
  * @brief Ask AO_Display for the glass as one JPEG.
  *
  * Answered with DISPLAY_SHOT_RSP_SIG to @p who: the length and KODE_OK;
- * KODE_DENIED codec busy or a shot already lent; KODE_NO_RESOURCES no codec (no
- * KODEOS_MIRROR, or start-up failed), no framebuffer or no PSRAM; KODE_ERROR
+ * KODE_DENIED codec busy or a shot or frame already lent; KODE_NO_RESOURCES no
+ * codec (no KODEOS_MIRROR, or start-up failed), no framebuffer or no PSRAM; KODE_ERROR
  * larger than KSHOT_JPEG_CAP. Only KODE_OK lends. The buffer is kept after the
  * first shot; a shot touches no mirror credit or dirty range.
  *
@@ -1597,16 +1597,36 @@ void display_capture_release(void);
 void display_shot_request(QActive *who, uint8_t quality);
 
 /**
- * @brief The shot: a complete JPEG.
+ * @brief Ask AO_Display for a frame: the glass as one JPEG, only when it changed.
  *
- * Valid only between a DISPLAY_SHOT_RSP_SIG that said KODE_OK and the
- * matching display_shot_release(). Read it, do not keep it.
+ * Answered with DISPLAY_FRAME_RSP_SIG to @p who. The glass changed when rows
+ * reached it since the last request, or when a change is still owed: one whose
+ * frame was neither lent nor refused as too big. Not changed and not @p always:
+ * @c changed false, KODE_OK, nothing lent. Otherwise @c changed is true and the
+ * answer is a shot's, with its statuses and its loan: display_shot_buf(), then
+ * display_shot_release(); KODE_DENIED too when the pixel accelerator refuses.
+ * Needs CONFIG_KODEOS_MIRROR, and never asked while the mirror streams: both
+ * read the same changed rows.
+ *
+ * @param who     The AO the answer goes to.
+ * @param scale   1 for full size, 2 to also halve both axes. Any other value
+ *                is corrected to 1.
+ * @param quality JPEG quality, 1..100.
+ * @param always  Make the frame even of a glass that did not change.
+ */
+void display_frame_request(QActive *who, uint8_t scale, uint8_t quality, bool always);
+
+/**
+ * @brief The shot, or the frame: a complete JPEG.
+ *
+ * Valid only between the DISPLAY_SHOT_RSP_SIG or DISPLAY_FRAME_RSP_SIG that lent
+ * it and the matching display_shot_release(). Read it, do not keep it.
  *
  * @return The JPEG, or NULL when nothing is lent.
  */
 const uint8_t *display_shot_buf(void);
 
-/** @brief Give the shot back: the buffer is kept for the next one, but it is
+/** @brief Give the shot or the frame back: the buffer is kept for the next one, but it is
  *         no longer lent, and display_shot_buf() answers NULL again. */
 void display_shot_release(void);
 
@@ -1682,7 +1702,7 @@ kode_status_t display_compose_run(display_compose_ask_t *ask, display_compose_t 
  * credit window the host operates with display_mirror_ack(). AO_Display owns the
  * codec and the PPA scaler because it owns the panel. Compiled under
  * CONFIG_KODEOS_MIRROR (which needs CONFIG_KODEOS_SCREENSHOT): off, these four
- * symbols, their two claims and ~530 KB of buffers do not exist.
+ * symbols and display_frame_request(), their two claims and ~530 KB of buffers do not exist.
  */
 
 /**

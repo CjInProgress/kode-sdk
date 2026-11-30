@@ -53,6 +53,9 @@
 
 #define TAG "kaos.display"
 
+#define SCALE_WHOLE  1U   /**< A picture of the glass at full size.      */
+#define SCALE_HALF   2U   /**< Both axes halved by the pixel accelerator. */
+
 #if CONFIG_KODEOS_MIRROR
 /* ---- Mirror: pacing and wire shape ---------------------------------------
  * Two pacers, kept distinct (see mirror_pass()): the credit window in
@@ -135,10 +138,10 @@ static DisplayStateEvt s_state_evt;
  * so the post is what orders the two - no lock needed, and none would help. */
 static const uint8_t *s_capture;
 
-/* The shot's own buffer: KSHOT_JPEG_CAP bytes of PSRAM taken the first time a
- * shot is asked for and kept for the life of the board, so a stream pays no
- * allocation per frame and cannot be ended by a refusal in its middle. A
- * board that never uploads a screen never takes it. NULL until then. */
+/* The buffer a shot and a frame share: KSHOT_JPEG_CAP bytes of PSRAM taken the
+ * first time either is made and kept for the life of the board, so a run of
+ * frames pays no allocation for each and cannot be ended by a refusal in its
+ * middle. A board that makes neither never takes it. NULL until then. */
 static uint8_t *s_shot_buf;
 
 /* Whether the buffer above is lent, from a KODE_OK response to the release.
@@ -256,6 +259,20 @@ void display_jpeg_request(display_jpeg_t const *job, uint32_t *len, uint32_t *rc
 }
 
 #if CONFIG_KODEOS_MIRROR
+/* cppcheck-suppress misra-c2012-8.7 ; kaos.h's display interface: the frame's callers are other AOs, outside this unit */
+void display_frame_request(QActive *who, uint8_t scale, uint8_t quality, bool always)
+{
+    DisplayFrameReqEvt *e = Q_NEW_X(DisplayFrameReqEvt, 0U, DISPLAY_FRAME_REQ_SIG);
+    if ( NULL != e )
+    {
+        e->who     = who;
+        e->scale   = scale;
+        e->quality = quality;
+        e->always  = always;
+        QACTIVE_POST(AO_Display, &e->super, (void *)0);
+    }
+}
+
 void display_mirror_start(uint8_t scale, uint8_t quality)
 {
     MirrorStartEvt *e = Q_NEW_X(MirrorStartEvt, 0U, DISPLAY_MIRROR_START_SIG);
@@ -419,6 +436,10 @@ typedef struct {
      * call, so the band is kept here for a retry. y1 >= y2: nothing pending. */
     int32_t  pend_y1;
     int32_t  pend_y2;
+
+    bool     frame_owed;           /**< A change was taken from the driver for
+                                    *   a frame, and no frame of it has been
+                                    *   lent or refused as too big.          */
 #endif /* CONFIG_KODEOS_MIRROR */
 
     /* The `display` row: a substate of active that answers every GUI flush
@@ -530,6 +551,7 @@ void Display_ctor(void)
     QTimeEvt_ctorX(&l_display.tick, &l_display.super,
                    DISPLAY_MIRROR_TICK_SIG, 0U);
     l_display.codec = false;
+    l_display.frame_owed = false;
 #endif
     l_display.test_field      = (uint8_t)DISPLAY_FIELD_WHITE;
     l_display.test_asking     = false;
@@ -2143,6 +2165,91 @@ static void mirror_send_slice(Display * const me)
     }
 }
 
+/** @brief A JPEG in the encoder's own buffer, borrowed until its next call. */
+typedef struct {
+    uint8_t  *jpg;   /**< The bytes.                                         */
+    uint32_t  len;   /**< How many.                                          */
+    uint32_t  w;     /**< The picture's width in pixels, scaled.             */
+    uint32_t  h;     /**< Its height, scaled.                                */
+} glass_jpeg_t;
+
+/** @brief The scale a request gets: SCALE_HALF as asked, anything else SCALE_WHOLE. */
+static uint8_t glass_scale(uint8_t asked)
+{
+    uint8_t scale = (uint8_t)SCALE_WHOLE;
+
+    if ( SCALE_HALF == asked )
+    {
+        scale = (uint8_t)SCALE_HALF;
+    }
+    return scale;
+}
+
+/**
+ * @brief Encode a band of the front framebuffer, whole or halved.
+ *
+ * At SCALE_WHOLE the band is encoded where it lies: the encoder takes any
+ * alignment, and the framebuffer cannot change before this step ends, since
+ * only this AO flips it. At SCALE_HALF the PPA halves it first, into a buffer
+ * of its own.
+ *
+ * @param y       First panel row.
+ * @param h       Panel rows.
+ * @param scale   SCALE_WHOLE or SCALE_HALF.
+ * @param quality JPEG quality, 1..100.
+ * @param out     Receives the JPEG when KODE_OK is returned.
+ * @return KODE_OK; KODE_DENIED when the codec is busy or the PPA refused;
+ *         KODE_NO_RESOURCES with no framebuffer or an engine that refused;
+ *         KODE_ERROR when the JPEG is larger than the encoder's buffer.
+ */
+static kode_status_t glass_encode(uint32_t y, uint32_t h, uint8_t scale,
+                                  uint8_t quality, glass_jpeg_t * const out)
+{
+    kode_status_t  st     = KODE_OK;
+    const uint8_t *pixels = NULL;
+    uint8_t       *halved = NULL;
+    size_t         len    = 0U;
+
+    out->w = (uint32_t)KBSP_LCD_H_RES;
+    out->h = h;
+    if ( kdrv_display_band(y, h, &pixels, &len) != KODE_OK )
+    {
+        st = KODE_NO_RESOURCES;
+    }
+    else if ( SCALE_HALF == scale )
+    {
+        if ( kdrv_ppa_prepare(pixels, (uint32_t)KBSP_LCD_H_RES, h, (uint32_t)scale,
+                              &halved, &out->w, &out->h) != KODE_OK )
+        {
+            st = KODE_DENIED;
+        }
+        pixels = halved;
+    }
+    else
+    {
+        /* Whole: encoded where it lies. */
+    }
+
+    if ( KODE_OK == st )
+    {
+        st = kdrv_jpeg_encode(pixels, out->w, out->h, (uint32_t)quality,
+                              &out->jpg, &out->len);
+        if ( KODE_NO_RESOURCES == st )
+        {
+            st = KODE_ERROR;
+        }
+        else if ( (KODE_OK != st) && (KODE_DENIED != st) )
+        {
+            st = KODE_NO_RESOURCES;
+        }
+        else
+        {
+            /* Encoded, or the ordinary busy codec: st says which. */
+        }
+    }
+    return st;
+}
+
 /**
  * @brief Encode one frame, copy it whole out of the borrowed driver buffers,
  *        and hand it to mirror_send_slice() to start leaving in slices.
@@ -2194,63 +2301,27 @@ static mirror_step_t mirror_try_start(Display * const me)
     /* The band is read at full size and scaled after: it is the panel's own
      * framebuffer, and halving it is this pass's business, not the flush
      * path's. */
-    const uint8_t *rows = NULL;
-    size_t         len  = 0U;
-    if ( kdrv_display_band(y * me->scale, h * me->scale, &rows, &len)
-        != KODE_OK )
+    glass_jpeg_t enc = { .jpg = NULL, .len = 0U, .w = 0U, .h = 0U };
+    if ( glass_encode(y * me->scale, h * me->scale, me->scale, me->quality,
+                      &enc) != KODE_OK )
     {
-        me->pend_y1 = y1;
-        me->pend_y2 = y2;            /* remembered; try again next tick */
-        /* Permanent in practice (a panel with no framebuffer), so it counts
-         * as a stall and the session stops with a reason (mirror_pass()). */
-        return MIRROR_BLOCKED;
-    }
-
-    /* At scale 1 the band is encoded where it lies, in the framebuffer: the
-     * encoder takes any alignment, and the framebuffer cannot change before
-     * this step ends, since only this AO flips it. At scale 2 the PPA halves
-     * it first, into a buffer of its own. */
-    uint32_t const w      = (uint32_t)KBSP_LCD_H_RES;
-    uint32_t const rh     = h * me->scale;
-    const uint8_t *pixels = rows;
-    uint8_t       *halved = NULL;
-    uint32_t       fw     = w;
-    uint32_t       fh     = rh;
-    if ( (1U != me->scale)
-        && (kdrv_ppa_prepare(rows, w, rh, (uint32_t)me->scale, &halved,
-                             &fw, &fh) != KODE_OK) )
-    {
-        me->pend_y1 = y1;
-        me->pend_y2 = y2;
-        /* Transient when another caller holds the PPA, permanent when it
-         * never registered; the stall counter tells the two apart. */
-        return MIRROR_BLOCKED;
-    }
-
-    uint8_t  *jpg  = NULL;
-    uint32_t  jlen = 0U;
-    if ( NULL != halved )
-    {
-        pixels = halved;
-    }
-    if ( kdrv_jpeg_encode(pixels, fw, fh, me->quality, &jpg, &jlen)
-        != KODE_OK )
-    {
-        /* KODE_DENIED is the codec busy with another caller, not a fault.
-         * The band is kept for a retry, and given up on after 5 s. */
+        /* Transient when another caller holds the codec or the PPA, permanent
+         * with no framebuffer or a PPA that never registered. The band is
+         * kept for a retry next tick, and the stall counter tells the two
+         * apart (mirror_pass()). */
         me->pend_y1 = y1;
         me->pend_y2 = y2;
         return MIRROR_BLOCKED;
     }
 
-    if ( (KMIRROR_HDR_LEN + jlen) > KMIRROR_FRAME_CAP )
+    if ( (KMIRROR_HDR_LEN + enc.len) > KMIRROR_FRAME_CAP )
     {
         /* No retry would fit it, so it is dropped and logged: silent drops
          * would look like an idle mirror. me->first is cleared so the next
          * tick encodes only what is dirty instead of the same oversized
          * whole panel forever. */
         KLOG_W(TAG, "mirror frame %u B would not fit the %u B buffer; dropped",
-               (unsigned)jlen, (unsigned)KMIRROR_FRAME_CAP);
+               (unsigned)enc.len, (unsigned)KMIRROR_FRAME_CAP);
         me->first   = false;
         me->pend_y1 = 0;
         me->pend_y2 = 0;
@@ -2264,14 +2335,14 @@ static mirror_step_t mirror_try_start(Display * const me)
         .seq = kmirror_sent(&me->credit),
         .x   = 0U,
         .y   = (uint16_t)y,
-        .w   = (uint16_t)fw,
-        .h   = (uint16_t)fh,
-        .len = jlen,
+        .w   = (uint16_t)enc.w,
+        .h   = (uint16_t)enc.h,
+        .len = enc.len,
     };
     kmirror_hdr_put(me->frame, &hdr);
-    (void)memcpy(&me->frame[KMIRROR_HDR_LEN], jpg, (size_t)jlen);
+    (void)memcpy(&me->frame[KMIRROR_HDR_LEN], enc.jpg, (size_t)enc.len);
 
-    me->frame_len = KMIRROR_HDR_LEN + jlen;
+    me->frame_len = KMIRROR_HDR_LEN + enc.len;
     me->frame_pos = 0U;
     me->sending   = true;
     ++me->sent;                      /* mirror_info's own counter */
@@ -3022,28 +3093,25 @@ static void bright_config(Display * const me, KodeConfigReqEvt const * const r)
 /**
  * @brief Encode the whole front framebuffer as one JPEG and lend it.
  *
- * The glass is read in one band and encoded where it lies, as the mirror does
- * at scale 1, then copied into the shot buffer in this step (the codec's output
- * is borrowed). The mirror's state is not touched. The buffer is taken on the
- * first shot and kept.
+ * Copied into the shot buffer in this step (the codec's output is borrowed).
+ * The mirror's state is not touched. The buffer is taken on the first call and
+ * kept.
  *
  * @param me      The AO.
+ * @param scale   SCALE_WHOLE or SCALE_HALF.
  * @param quality JPEG quality, 1..100.
  * @param len     Receives the JPEG's length when KODE_OK is returned.
- * @return KODE_OK with the buffer lent; KODE_DENIED when the codec is busy or
- *         a shot is already lent; KODE_NO_RESOURCES with no codec, no
- *         framebuffer or no PSRAM; KODE_ERROR when the frame does not fit
- *         KSHOT_JPEG_CAP. Nothing is lent on any failure.
+ * @return KODE_OK with the buffer lent; KODE_DENIED when the codec is busy, the
+ *         PPA refused or the buffer is already lent; KODE_NO_RESOURCES with no
+ *         codec, no framebuffer or no PSRAM; KODE_ERROR when the JPEG does not
+ *         fit KSHOT_JPEG_CAP. Nothing is lent on any failure.
  */
-static kode_status_t shot_take(const Display * const me, uint8_t quality,
-                               uint32_t * const len)
+static kode_status_t shot_take(const Display * const me, uint8_t scale,
+                               uint8_t quality, uint32_t * const len)
 {
 #if CONFIG_KODEOS_MIRROR
-    kode_status_t  st   = KODE_OK;
-    const uint8_t *rows = NULL;
-    size_t         blen = 0U;
-    uint8_t       *jpg  = NULL;
-    uint32_t       jlen = 0U;
+    kode_status_t st  = KODE_OK;
+    glass_jpeg_t  enc = { .jpg = NULL, .len = 0U, .w = 0U, .h = 0U };
 
     if ( s_shot_lent )
     {
@@ -3068,51 +3136,94 @@ static kode_status_t shot_take(const Display * const me, uint8_t quality,
         /* Taken already: nothing to allocate. */
     }
 
-    if ( (KODE_OK == st)
-        && (kdrv_display_band(0U, (uint32_t)KBSP_LCD_V_RES, &rows, &blen)
-            != KODE_OK) )
-    {
-        st = KODE_NO_RESOURCES;
-    }
-
     if ( KODE_OK == st )
     {
-        st = kdrv_jpeg_encode(rows, (uint32_t)KBSP_LCD_H_RES,
-                              (uint32_t)KBSP_LCD_V_RES, (uint32_t)quality,
-                              &jpg, &jlen);
-        if ( KODE_NO_RESOURCES == st )
-        {
-            st = KODE_ERROR;
-        }
-        else if ( (KODE_OK != st) && (KODE_DENIED != st) )
-        {
-            st = KODE_NO_RESOURCES;
-        }
-        else
-        {
-            /* Encoded, or the ordinary busy codec: st says which. */
-        }
+        st = glass_encode(0U, (uint32_t)KBSP_LCD_V_RES, scale, quality, &enc);
     }
 
-    if ( (KODE_OK == st) && (KSHOT_JPEG_CAP < jlen) )
+    if ( (KODE_OK == st) && (KSHOT_JPEG_CAP < enc.len) )
     {
         st = KODE_ERROR;
     }
 
     if ( KODE_OK == st )
     {
-        (void)memcpy(s_shot_buf, jpg, (size_t)jlen);
+        (void)memcpy(s_shot_buf, enc.jpg, (size_t)enc.len);
         s_shot_lent = true;
-        *len        = jlen;
+        *len        = enc.len;
     }
     return st;
 #else
     (void)me;
+    (void)scale;
     (void)quality;
     (void)len;
     return KODE_NO_RESOURCES;
 #endif
 }
+
+/**
+ * @brief Let go of a loan whose answer had no event: nobody is coming to
+ *        release it, and a loan never released refuses every one after it.
+ */
+static void shot_drop(void)
+{
+    s_shot_lent = false;
+    KLOG_E(TAG, "out of events; the shot was dropped");
+}
+
+#if CONFIG_KODEOS_MIRROR
+/**
+ * @brief Make the frame asked for, if one is due, and answer.
+ *
+ * The change stays owed until an answer says it was lent or is too big, so a
+ * loan let go for want of an event is made again.
+ *
+ * @param me  The AO.
+ * @param req The request.
+ */
+static void frame_answer(Display * const me, DisplayFrameReqEvt const * const req)
+{
+    int32_t            y1  = 0;
+    int32_t            y2  = 0;
+    uint32_t           len = 0U;
+    kode_status_t      st  = KODE_OK;
+    bool               due;
+    DisplayFrameRspEvt *rsp;
+
+    kdrv_display_dirty_take(&y1, &y2);
+    if ( y2 > y1 )
+    {
+        me->frame_owed = true;
+    }
+    due = me->frame_owed || req->always;
+    if ( due )
+    {
+        st = shot_take(me, glass_scale(req->scale), req->quality, &len);
+    }
+
+    rsp = Q_NEW_X(DisplayFrameRspEvt, 0U, DISPLAY_FRAME_RSP_SIG);
+    if ( NULL != rsp )
+    {
+        if ( (KODE_OK == st) || (KODE_ERROR == st) )
+        {
+            me->frame_owed = false;
+        }
+        rsp->len     = len;
+        rsp->status  = (uint8_t)st;
+        rsp->changed = due;
+        QACTIVE_POST(req->who, &rsp->super, &me->super);
+    }
+    else if ( due && (KODE_OK == st) )
+    {
+        shot_drop();
+    }
+    else
+    {
+        /* Nothing lent and unreportable: nothing to undo. */
+    }
+}
+#endif /* CONFIG_KODEOS_MIRROR */
 
 /**
  * @brief Encode a worker's RGB565 into its own buffer: display_jpeg_request().
@@ -3297,7 +3408,8 @@ static QState Display_active(Display * const me, QEvt const * const e)
         case DISPLAY_SHOT_REQ_SIG: {
             DisplayShotReqEvt const * const req = Q_EVT_CAST(DisplayShotReqEvt);
             uint32_t              len = 0U;
-            kode_status_t const   st  = shot_take(me, req->quality, &len);
+            kode_status_t const   st  = shot_take(me, (uint8_t)SCALE_WHOLE,
+                                                  req->quality, &len);
 
             DisplayShotRspEvt *rsp = Q_NEW_X(DisplayShotRspEvt, 0U,
                                              DISPLAY_SHOT_RSP_SIG);
@@ -3309,10 +3421,7 @@ static QState Display_active(Display * const me, QEvt const * const e)
             }
             else if ( KODE_OK == st )
             {
-                /* Nobody is coming to release it, so let it go here: a shot
-                 * never released refuses every shot after it. */
-                s_shot_lent = false;
-                KLOG_E(TAG, "out of events; the shot was dropped");
+                shot_drop();
             }
             else
             {
@@ -3457,6 +3566,11 @@ static QState Display_active(Display * const me, QEvt const * const e)
             break;
         }
 #if CONFIG_KODEOS_MIRROR
+        case DISPLAY_FRAME_REQ_SIG: {
+            frame_answer(me, Q_EVT_CAST(DisplayFrameReqEvt));
+            status = Q_HANDLED();
+            break;
+        }
         case DISPLAY_MIRROR_START_SIG: {
             MirrorStartEvt const * const req = Q_EVT_CAST(MirrorStartEvt);
 
@@ -3476,7 +3590,7 @@ static QState Display_active(Display * const me, QEvt const * const e)
 
             /* kdrv_ppa_prepare() refuses any scale but 1 or 2, so anything
              * else becomes 1 here, once, not on every pass. */
-            me->scale   = (2U == req->scale) ? 2U : 1U;
+            me->scale   = glass_scale(req->scale);
             uint8_t const q = ((1U <= req->quality) && (100U >= req->quality))
                              ? req->quality : 70U;   /* the spec's own default */
             /* Clamped as well as range-checked: a legal q=100 would drop every
@@ -3489,6 +3603,7 @@ static QState Display_active(Display * const me, QEvt const * const e)
             me->frame_len   = 0U;
             me->pend_y1     = 0;
             me->pend_y2     = 0;
+            me->frame_owed  = false;
             me->stall_ticks = 0U;
             me->sent        = 0U;
             me->stalls      = 0U;
