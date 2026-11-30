@@ -92,9 +92,8 @@ RENAMED = {
 }
 
 # The functions with no method, as function -> what a sketch uses instead.
-# kode_pin_*() takes the header's position (1 to 14) where the board's
-# Arduino names (EXP1, SDA, TX...) hold GPIO numbers, so a method would take
-# one for the other with no error. kode_random(1, 6) includes 6 where
+# Arduino's own pin calls already reach the header by the same GPIO numbers
+# kode_pin_*() takes, so a method would only say it twice. kode_random(1, 6) includes 6 where
 # Arduino's random(1, 6) stops at 5. The rest are Arduino's own calls again.
 LEFT_OUT = {
     "kode_delay":           "Arduino's delay()",
@@ -107,8 +106,7 @@ LEFT_OUT = {
 }
 
 # The groups with no method, every function of the group, as group -> what a
-# sketch uses instead: they take the header's position, as kode_pin_*() does,
-# and Arduino's own buses do the job.
+# sketch uses instead: Arduino's own buses do the job.
 LEFT_OUT_GROUPS = {
     "i2c":  "Arduino's Wire",
     "spi":  "Arduino's SPI",

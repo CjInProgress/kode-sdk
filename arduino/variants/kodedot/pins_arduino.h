@@ -8,28 +8,28 @@
 // The Kode Dot with the Kode SDK in its libraries. The board's own buses and pins (its I2C bus, the NFC
 // reader, the buttons, the card, the RFID front end, the display) are the SDK's; a sketch reaches them
 // through Kode. The names below are the expansion header's, J3, and hold GPIO numbers, for Arduino's own
-// calls (digitalWrite(), Wire, SPI, Serial1); PIN<n> is the connector's own pin number. The SDK numbers
-// the header by position, 1 to 14 (the n of EXP<n>), where a sketch still meets it: the pin_<n>_changed
-// events and a rest's wake pin.
+// calls (digitalWrite(), Wire, SPI, Serial1); PIN<n> is the connector's own pin number. The SDK names
+// the header's pins by the same numbers, the IO the case prints (IO8 is 8): the pin_<n>_changed events
+// and a rest's wake pin use them too.
 //
 // BOARD_HAS_PIN_REMAP is never defined here: with it Arduino makes tone() a macro, which breaks
 // Kode.audio.tone().
 
-// Serial is the USB-Serial/JTAG. UART0 (Serial0) is on J3 positions 1 and 2:
+// Serial is the USB-Serial/JTAG. UART0 (Serial0) is on J3's IO8 and IO9:
 // SOC_TX0/SOC_RX0 are what the core reads for it (the P4 defaults, GPIO37/38, are the codec's I2S pins here).
 #define SOC_TX0 (gpio_num_t)8
 #define SOC_RX0 (gpio_num_t)9
-// UART1 has no default pins: position 3, GPIO10, is the ESP32-C5's download strap. Pass pins to Serial1.begin().
+// UART1 has no default pins: IO10 is the ESP32-C5's download strap. Pass pins to Serial1.begin().
 #define TX1 (gpio_num_t)(-1)
 #define RX1 (gpio_num_t)(-1)
 static const uint8_t TX = 8;
 static const uint8_t RX = 9;
 
-// Wire on J3 positions 4 and 5. The SDK keeps the other I2C controller for the board's bus.
+// Wire on J3's IO11 and IO12. The SDK keeps the other I2C controller for the board's bus.
 static const uint8_t SDA = 11;
 static const uint8_t SCL = 12;
 
-// SPI on J3 positions 6 (SCK), 7 (MOSI), 13 (MISO) and 14 (SS). The SDK keeps the other SPI controller for
+// SPI on J3's IO13 (SCK), IO14 (MOSI), IO15 (MISO) and IO16 (SS). The SDK keeps the other SPI controller for
 // the NFC reader.
 static const uint8_t SCK = 13;
 static const uint8_t MOSI = 14;

@@ -34,11 +34,13 @@
 #include "qf_support.h"
 #include "standard_ao_support.h"
 
-#define PIN_POS        5U               /**< The pin the cases listen to: EXP5.      */
+#define PIN_POS        12U              /**< The pin the cases listen to, IO12.      */
 #define PIN_GPIO       12U              /**< The GPIO behind it.                     */
-#define PIN_EVENT      "pin_5_changed"  /**< Its event.                              */
-#define PIN_OTHER      6U               /**< A second pin: EXP6.                     */
+#define PIN_IO         12U              /**< Its IO number, the one an app types.    */
+#define PIN_EVENT      "pin_12_changed" /**< Its event.                              */
+#define PIN_OTHER      13U              /**< A second pin, IO13.                     */
 #define PIN_OTHER_GPIO 13U              /**< The GPIO behind it.                     */
+#define PIN_OTHER_IO   13U              /**< Its IO number.                          */
 #define PIN_LENT_TAG   "i2c"            /**< Who holds the pin in the lent case.     */
 #define GPIO_SLOTS     64U              /**< Room for every GPIO number.             */
 #define TEST_WAIT_MS   4000U            /**< Longest a case waits for a listener.    */
@@ -302,7 +304,7 @@ TEST_CASE("a listener on a pin makes it an input with no pull and attaches its i
     TEST_ASSERT_EQUAL_UINT(1U, atomic_load(&s_enable_n[PIN_GPIO]));
 
     /* A second listener on the same pin asks nothing more of it. */
-    TEST_ASSERT_TRUE(kode_event_add_listener("PIN_5_CHANGED", &listener_two));
+    TEST_ASSERT_TRUE(kode_event_add_listener("PIN_12_CHANGED", &listener_two));
     TEST_ASSERT_EQUAL_UINT(1U, atomic_load(&s_attach_n[PIN_GPIO]));
 
     /* Removing one leaves the pin listened to; removing the last detaches. */
@@ -316,7 +318,7 @@ TEST_CASE("a listener on a pin makes it an input with no pull and attaches its i
     pin_event_done();
 }
 
-TEST_CASE("an edge, then 30 ms, pushes the settled level as pin_5_changed, and re-arms the pin",
+TEST_CASE("an edge, then 30 ms, pushes the settled level as pin_12_changed, and re-arms the pin",
           "[kode_pin_event]")
 {
     pin_event_fresh();
@@ -399,32 +401,32 @@ TEST_CASE("a listened pin refuses a write, PWM, an analog read and a bus, and re
     pin_event_fresh();
     TEST_ASSERT_TRUE(kode_event_add_listener(PIN_EVENT, &listener_rec));
 
-    TEST_ASSERT_FALSE(kode_pin_write(PIN_POS, true));
-    TEST_ASSERT_EQUAL_STRING("pin 5 is listened to", kode_error());
-    TEST_ASSERT_FALSE(kode_pin_write_pwm(PIN_POS, 1000U, 50U));
-    TEST_ASSERT_EQUAL_STRING("pin 5 is listened to", kode_error());
-    TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(PIN_POS));
-    TEST_ASSERT_EQUAL_STRING("pin 5 is listened to", kode_error());
+    TEST_ASSERT_FALSE(kode_pin_write(PIN_IO, true));
+    TEST_ASSERT_EQUAL_STRING("pin 12 is listened to", kode_error());
+    TEST_ASSERT_FALSE(kode_pin_write_pwm(PIN_IO, 1000U, 50U));
+    TEST_ASSERT_EQUAL_STRING("pin 12 is listened to", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(PIN_IO));
+    TEST_ASSERT_EQUAL_STRING("pin 12 is listened to", kode_error());
     TEST_ASSERT_TRUE(kode_pin_lock_take("kode_i2c_begin"));
-    const uint8_t pins[] = { PIN_OTHER, PIN_POS };
+    const uint8_t pins[] = { PIN_OTHER_IO, PIN_IO };
     const bool ready = kode_pin_ready_for_bus(pins, sizeof(pins));
     kode_pin_lock_give();
     TEST_ASSERT_FALSE(ready);
-    TEST_ASSERT_EQUAL_STRING("pin 5 is listened to", kode_error());
+    TEST_ASSERT_EQUAL_STRING("pin 12 is listened to", kode_error());
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_IN, pin_mode(PIN_POS));
 
     /* Reading is what a listened pin is for. */
     atomic_store(&s_level[PIN_GPIO], true);
-    TEST_ASSERT_TRUE(kode_pin_read(PIN_POS));
+    TEST_ASSERT_TRUE(kode_pin_read(PIN_IO));
     TEST_ASSERT_EQUAL_STRING("", kode_error());
     atomic_store(&s_level[PIN_GPIO], false);
 
     /* Another pin is not touched by it. */
-    TEST_ASSERT_TRUE(kode_pin_write(PIN_OTHER, true));
+    TEST_ASSERT_TRUE(kode_pin_write(PIN_OTHER_IO, true));
 
     /* Once nothing listens, the write goes through. */
     TEST_ASSERT_TRUE(kode_event_remove_listener(PIN_EVENT, &listener_rec));
-    TEST_ASSERT_TRUE(kode_pin_write(PIN_POS, true));
+    TEST_ASSERT_TRUE(kode_pin_write(PIN_IO, true));
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_OUT, pin_mode(PIN_POS));
     pin_event_done();
 }
@@ -437,7 +439,7 @@ TEST_CASE("a pin lent to a bus cannot be listened to, and nothing is registered"
 
     TEST_ASSERT_EQUAL(KODE_OK, kode_sys_exp_lend(&pos, 1U, PIN_LENT_TAG, &gpio));
     TEST_ASSERT_FALSE(kode_event_add_listener(PIN_EVENT, &listener_rec));
-    TEST_ASSERT_EQUAL_STRING("'pin_5_changed' cannot be heard: pin 5 is lent to i2c", kode_error());
+    TEST_ASSERT_EQUAL_STRING("'pin_12_changed' cannot be heard: pin 12 is lent to i2c", kode_error());
     TEST_ASSERT_EQUAL_UINT(0U, atomic_load(&s_attach_n[PIN_GPIO]));
     TEST_ASSERT_FALSE(kode_event_remove_listener(PIN_EVENT, &listener_rec));
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_LENT, pin_mode(PIN_POS));
@@ -449,12 +451,12 @@ TEST_CASE("a pin lent to a bus cannot be listened to, and nothing is registered"
     pin_event_done();
 }
 
-TEST_CASE("pin_0_changed, pin_15_changed and other near names are refused as unknown",
+TEST_CASE("pin_7_changed, pin_22_changed and other near names are refused as unknown",
           "[kode_pin_event]")
 {
     static const char *const bad[] = {
-        "pin_0_changed", "pin_15_changed", "pin_05_changed", "pin__changed", "pin_5",
-        "pin_5_changed_", "pin_5_change", "pin_x_changed", "pin_100_changed",
+        "pin_7_changed", "pin_22_changed", "pin_012_changed", "pin_1_changed", "pin_05_changed", "pin__changed", "pin_5",
+        "pin_12_changed_", "pin_5_change", "pin_x_changed", "pin_100_changed",
     };
     kode_event_t out;
 
@@ -470,7 +472,7 @@ TEST_CASE("pin_0_changed, pin_15_changed and other near names are refused as unk
         TEST_ASSERT_EQUAL_STRING(want, kode_error());
     }
 
-    /* Every pin from 1 to 14 has its event. */
+    /* Every pin from IO8 to IO21 has its event. */
     for ( uint8_t pin = KODE_PIN_FIRST; KODE_PIN_LAST >= pin; pin++ )
     {
         char name[KODE_EVENT_NAME_MAX];
@@ -488,18 +490,19 @@ typedef struct {
     const char *name;   /**< Its event's constant.                      */
 } pin_name_row_t;
 
-TEST_CASE("pin_1_changed and pin_14_changed are known and pushed for their own pins",
+TEST_CASE("each pin pushes the event of its own number: IO8 pin_8_changed, IO21 pin_21_changed, IO16 pin_16_changed",
           "[kode_pin_event]")
 {
     static const pin_name_row_t rows[] = {
-        { KODE_PIN_FIRST, KODE_EVENT_PIN_1_CHANGED },
-        { KODE_PIN_LAST, KODE_EVENT_PIN_14_CHANGED },
+        { KODE_PIN_FIRST, KODE_EVENT_PIN_8_CHANGED },
+        { KODE_PIN_LAST, KODE_EVENT_PIN_21_CHANGED },
+        { 16U, KODE_EVENT_PIN_16_CHANGED },
     };
 
     pin_event_fresh();
     for ( uint32_t i = 0U; (sizeof(rows) / sizeof(rows[0])) > i; i++ )
     {
-        const uint8_t gpio = KBSP_EXP[rows[i].pin - KODE_PIN_FIRST].gpio;
+        const uint8_t gpio = rows[i].pin;
 
         TEST_ASSERT_TRUE_MESSAGE(kode_event_add_listener(rows[i].name, &listener_rec), kode_error());
         atomic_store(&s_level[gpio], true);
@@ -534,7 +537,7 @@ static int32_t       s_waited_value;
 static char          s_waited_name[REC_TEXT];
 static SemaphoreHandle_t s_waiter_done;
 
-/** @brief Wait for pin_5_changed, then say so. */
+/** @brief Wait for pin_12_changed, then say so. */
 static void waiter_task(void *arg)
 {
     (void)arg;
@@ -607,7 +610,7 @@ TEST_CASE("a wait that times out lets the pin go, and a listener keeps it past a
 
     pin_event_fresh();
     TEST_ASSERT_FALSE(kode_event_wait(PIN_EVENT, 1U, &out));
-    TEST_ASSERT_EQUAL_STRING("no 'pin_5_changed' event within 1 ms", kode_error());
+    TEST_ASSERT_EQUAL_STRING("no 'pin_12_changed' event within 1 ms", kode_error());
     TEST_ASSERT_EQUAL_UINT(1U, atomic_load(&s_attach_n[PIN_GPIO]));
     TEST_ASSERT_EQUAL_UINT(1U, atomic_load(&s_release_n[PIN_GPIO]));
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_FREE, pin_mode(PIN_POS));
@@ -649,7 +652,7 @@ TEST_CASE("an interrupt that will not attach refuses the listener, names the eve
     pin_event_fresh();
     atomic_store(&s_attach_fail, 1U);
     TEST_ASSERT_FALSE(kode_event_add_listener(PIN_EVENT, &listener_rec));
-    TEST_ASSERT_EQUAL_STRING("'pin_5_changed' cannot be heard: pin 5's interrupt could not be attached",
+    TEST_ASSERT_EQUAL_STRING("'pin_12_changed' cannot be heard: pin 12's interrupt could not be attached",
                              kode_error());
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_FREE, pin_mode(PIN_POS));
     TEST_ASSERT_EQUAL_UINT(0U, atomic_load(&s_attach_n[PIN_GPIO]));
@@ -658,7 +661,7 @@ TEST_CASE("an interrupt that will not attach refuses the listener, names the eve
                               "a refused listener was registered");
 
     /* Nothing of the refusal is left: the pin drives, then listens. */
-    TEST_ASSERT_TRUE(kode_pin_write(PIN_POS, true));
+    TEST_ASSERT_TRUE(kode_pin_write(PIN_IO, true));
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_OUT, pin_mode(PIN_POS));
     TEST_ASSERT_TRUE(kode_event_add_listener(PIN_EVENT, &listener_rec));
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_IN, pin_mode(PIN_POS));
@@ -689,7 +692,7 @@ TEST_CASE("one listener added twice and removed once leaves the pin free", "[kod
 TEST_CASE("a pin with a listener is refused as what wakes a rest, at once and untouched",
           "[kode_pin_event]")
 {
-    kode_rest_wake_t const wake = { .pin = PIN_POS, .pin_level = true };
+    kode_rest_wake_t const wake = { .pin = PIN_IO, .pin_level = true };
 
     pin_event_fresh();
     TEST_ASSERT_TRUE(kode_event_add_listener(PIN_EVENT, &listener_rec));

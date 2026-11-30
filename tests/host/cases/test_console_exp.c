@@ -91,7 +91,7 @@ static bool replied(const char *needle)
     return false;
 }
 
-TEST_CASE("exp with no keys prints fourteen positions and >ok", "[console_exp]")
+TEST_CASE("exp with no keys prints fourteen pins and >ok", "[console_exp]")
 {
     console_up();
     Mockkhal_gpio_Init();
@@ -101,8 +101,8 @@ TEST_CASE("exp with no keys prints fourteen positions and >ok", "[console_exp]")
     khal_gpio_level_IgnoreAndReturn(false);
 
     type_line("exp");
-    TEST_ASSERT_TRUE(replied(">|exp=1 gpio=8 caps=dml mode=free"));
-    TEST_ASSERT_TRUE(replied(">|exp=14 gpio=16 caps=dma mode=free"));
+    TEST_ASSERT_TRUE(replied(">|exp=8 gpio=8 caps=dml mode=free"));
+    TEST_ASSERT_TRUE(replied(">|exp=16 gpio=16 caps=dma mode=free"));
     TEST_ASSERT_TRUE(replied(">ok"));
     Mockkhal_gpio_Destroy();
     Mockkhal_exp_port_Destroy();
@@ -118,8 +118,8 @@ TEST_CASE("an exp write claims the header for the bench when nobody owns it",
     (void)khal_exp_init();
     kbsp_release(KBSP_RES_EXP, &s_owner);
 
-    khal_gpio_output_ExpectAndReturn(10U, true, KODE_OK);   /* EXP3 */
-    type_line("exp pos=3 mode=out level=1");
+    khal_gpio_output_ExpectAndReturn(10U, true, KODE_OK);   /* IO10 */
+    type_line("exp io=10 mode=out level=1");
     TEST_ASSERT_TRUE(replied(">ok"));
     TEST_ASSERT_EQUAL_STRING("console (bench)", kbsp_owner_name(KBSP_RES_EXP));
     Mockkhal_gpio_Verify();
@@ -142,7 +142,7 @@ TEST_CASE("an exp write is refused naming the owner when an AO holds the header"
     /* A board where an AO got there first. */
     TEST_ASSERT_TRUE(kbsp_claim(KBSP_RES_EXP, &s_owner, "AO_Tenant"));
 
-    type_line("exp pos=3 mode=in");
+    type_line("exp io=10 mode=in");
     TEST_ASSERT_TRUE(replied(">err"));
     TEST_ASSERT_TRUE(replied("owned by AO_Tenant"));
     Mockkhal_gpio_Verify();   /* no gpio call was made */
@@ -167,28 +167,28 @@ TEST_CASE("an adc row under another owner prints ? rather than converting",
     khal_gpio_release_Ignore();
     (void)khal_exp_init();
     khal_gpio_level_IgnoreAndReturn(false);
-    khal_exp_port_adc_open_ExpectAndReturn(0U, KODE_OK);   /* EXP14 = ch0 */
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_adc(14U));
-    /* The tenant arrives after the position was configured, which is the
+    khal_exp_port_adc_open_ExpectAndReturn(0U, KODE_OK);   /* IO16 = ch0 */
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_adc(16U));
+    /* The tenant arrives after the pin was configured, which is the
      * order that matters: the table still says adc. */
     TEST_ASSERT_TRUE(kbsp_claim(KBSP_RES_EXP, &s_owner, "AO_Tenant"));
 
     type_line("exp");
     TEST_ASSERT_TRUE(
-        replied(">|exp=14 gpio=16 caps=dma mode=adc raw=? mv=? cal=?"));
+        replied(">|exp=16 gpio=16 caps=dma mode=adc raw=? mv=? cal=?"));
     TEST_ASSERT_TRUE(replied(">ok"));
 
     /* That the port was never reached is the assertion: CMock fails an
      * unexpected call, and no adc_read was expected above. */
     kbsp_release(KBSP_RES_EXP, &s_owner);
     khal_exp_port_adc_close_Expect(0U);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_release(14U));
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_release(16U));
     Mockkhal_exp_port_Verify();
     Mockkhal_gpio_Destroy();
     Mockkhal_exp_port_Destroy();
 }
 
-TEST_CASE("exp refuses a mode the position cannot take", "[console_exp]")
+TEST_CASE("exp refuses a mode the pin cannot take", "[console_exp]")
 {
     console_up();
     Mockkhal_gpio_Init();
@@ -196,7 +196,7 @@ TEST_CASE("exp refuses a mode the position cannot take", "[console_exp]")
     khal_gpio_release_Ignore();
     (void)khal_exp_init();
 
-    type_line("exp pos=1 mode=adc");
+    type_line("exp io=8 mode=adc");
     TEST_ASSERT_TRUE(replied(">err"));
     Mockkhal_exp_port_Verify();   /* the port was not called */
     Mockkhal_gpio_Destroy();
@@ -206,7 +206,7 @@ TEST_CASE("exp refuses a mode the position cannot take", "[console_exp]")
     kbsp_release(KBSP_RES_EXP, AO_Console);
 }
 
-TEST_CASE("a pos with no mode is refused, and nothing is touched",
+TEST_CASE("an io with no mode is refused, and nothing is touched",
           "[console_exp]")
 {
     console_up();
@@ -215,10 +215,10 @@ TEST_CASE("a pos with no mode is refused, and nothing is touched",
     khal_gpio_release_Ignore();
     (void)khal_exp_init();
 
-    /* Naming a position is not asking for anything yet - the mode is the
+    /* Naming a pin is not asking for anything yet - the mode is the
      * verb of this sentence - so the refusal names the key that is missing
      * rather than the one that is present. */
-    type_line("exp pos=3");
+    type_line("exp io=10");
     TEST_ASSERT_TRUE(replied(">err code=2 msg=mode"));
     Mockkhal_gpio_Verify();
     Mockkhal_exp_port_Verify();
@@ -258,7 +258,7 @@ TEST_CASE("a pwm with no hz or duty runs at the defaults help prints",
      * it prints, so a handler that read `hz` straight would ask for 0 Hz and
      * be refused. The numbers here are the ones `exp_help` promises. */
     khal_pwm_open_Stub(&open_stub);
-    type_line("exp pos=4 mode=pwm");        /* EXP4 is GPIO11 */
+    type_line("exp io=11 mode=pwm");        /* IO11 */
     TEST_ASSERT_TRUE(replied(">ok"));
     TEST_ASSERT_EQUAL_UINT8(11U, s_open_cfg.gpio);
     TEST_ASSERT_EQUAL_UINT32(1000U, s_open_cfg.hz);
@@ -268,7 +268,7 @@ TEST_CASE("a pwm with no hz or duty runs at the defaults help prints",
      * next case's khal_exp_init() from having to know about it. */
     khal_pwm_close_Expect(0U);
     fake_klog_reset();
-    type_line("exp pos=4 mode=free");
+    type_line("exp io=11 mode=free");
     TEST_ASSERT_TRUE(replied(">ok"));
 
     Mockkhal_gpio_Verify();
@@ -280,7 +280,7 @@ TEST_CASE("a pwm with no hz or duty runs at the defaults help prints",
     kbsp_release(KBSP_RES_EXP, AO_Console);
 }
 
-TEST_CASE("a mode with no pos is refused rather than printing the table",
+TEST_CASE("a mode with no io is refused rather than printing the table",
           "[console_exp]")
 {
     console_up();
@@ -290,11 +290,11 @@ TEST_CASE("a mode with no pos is refused rather than printing the table",
     (void)khal_exp_init();
 
     /* The mirror of the case above. `exp` with no keys at all is the table,
-     * but a key that only means anything with a position is a write that
+     * but a key that only means anything with a pin is a write that
      * named no pin - and answering it with the table would put `>ok` in
      * front of a script that believes it just drove something. */
     type_line("exp mode=out level=1");
-    TEST_ASSERT_TRUE(replied(">err code=2 msg=pos"));
+    TEST_ASSERT_TRUE(replied(">err code=2 msg=io"));
     TEST_ASSERT_FALSE(replied(">ok"));
     TEST_ASSERT_FALSE(replied("gpio="));   /* no table row was printed */
     Mockkhal_gpio_Verify();                /* and no pin was touched */
@@ -306,7 +306,7 @@ TEST_CASE("a mode with no pos is refused rather than printing the table",
 TEST_CASE("a loan tag with a space reaches the wire as one token",
           "[console_exp]")
 {
-    static const uint8_t one[1] = { 5U };
+    static const uint8_t one[1] = { 12U };
     uint8_t gpio[1];
 
     console_up();
@@ -333,7 +333,7 @@ TEST_CASE("a loan tag with a space reaches the wire as one token",
     Mockkhal_exp_port_Destroy();
 }
 
-TEST_CASE("exp_help names every position and the grammar of the keys",
+TEST_CASE("exp_help names every pin and the grammar of the keys",
           "[console_exp]")
 {
     console_up();
@@ -343,20 +343,20 @@ TEST_CASE("exp_help names every position and the grammar of the keys",
     (void)khal_exp_init();
 
     type_line("exp_help");
-    /* What a position MAY be is kbsp's capability bits read back out, so a
+    /* What a pin MAY be is kbsp's capability bits read back out, so a
      * table edit that dropped a channel would show up here rather than on a
-     * meter: EXP1 has no ADC, EXP8 has one. */
-    TEST_ASSERT_TRUE(replied(">|exp=1 gpio=8 caps=dml may=in,out,pwm"));
-    TEST_ASSERT_TRUE(replied(">|exp=8 gpio=21 caps=dma may=in,out,adc,pwm"));
-    TEST_ASSERT_TRUE(replied(">|syntax=exp pos=1..14 mode=free|in|out|adc|pwm"));
+     * meter: IO8 has no ADC, IO21 has one. */
+    TEST_ASSERT_TRUE(replied(">|exp=8 gpio=8 caps=dml may=in,out,pwm"));
+    TEST_ASSERT_TRUE(replied(">|exp=21 gpio=21 caps=dma may=in,out,adc,pwm"));
+    TEST_ASSERT_TRUE(replied(">|syntax=exp io=8..21 mode=free|in|out|adc|pwm"));
     TEST_ASSERT_TRUE(replied(">ok"));
     Mockkhal_gpio_Destroy();
     Mockkhal_exp_port_Destroy();
 }
 
-TEST_CASE("ps lists only the positions that are not free", "[console_exp]")
+TEST_CASE("ps lists only the pins that are not free", "[console_exp]")
 {
-    static const uint8_t two[2] = { 5U, 6U };
+    static const uint8_t two[2] = { 12U, 13U };
     uint8_t gpio[2];
 
     console_up();
@@ -366,9 +366,9 @@ TEST_CASE("ps lists only the positions that are not free", "[console_exp]")
     (void)khal_exp_init();
     TEST_ASSERT_EQUAL(KODE_OK, khal_exp_lend(two, 2U, "ov5640", gpio));
 
-    /* ONE record for the whole header, not one per position: fourteen `free`
-     * entries would bury the two that matter. A free position contributes no
-     * entry, so EXP1 is simply absent.
+    /* ONE record for the whole header, not one per pin: fourteen `free`
+     * entries would bury the two that matter. A free pin contributes no
+     * entry, so IO8 is simply absent.
      *
      * `ps` is paced - the whole listing outgrew the large event pool - so the
      * first KAOS_WIRE_SLICE records go out with the command and the rest
@@ -379,8 +379,8 @@ TEST_CASE("ps lists only the positions that are not free", "[console_exp]")
     {
         (void)qf_support_tick(AO_Console, 1U);
     }
-    TEST_ASSERT_TRUE(replied(">|exp=\"5:lent:ov5640,6:lent:ov5640\""));
-    TEST_ASSERT_FALSE(replied(">|exp=\"1:"));
+    TEST_ASSERT_TRUE(replied(">|exp=\"12:lent:ov5640,13:lent:ov5640\""));
+    TEST_ASSERT_FALSE(replied(">|exp=\"8:"));
     TEST_ASSERT_TRUE(replied(">ok"));
 
     /* And with the loan returned the record is gone entirely rather than
@@ -398,7 +398,7 @@ TEST_CASE("ps lists only the positions that are not free", "[console_exp]")
     Mockkhal_exp_port_Destroy();
 }
 
-TEST_CASE("exp lists the app's controllers after the positions", "[console_exp]")
+TEST_CASE("exp lists the app's controllers after the pins", "[console_exp]")
 {
     uint8_t id = 0xFFU;
 

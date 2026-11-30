@@ -170,13 +170,6 @@ typedef struct {
 /** @brief Each pin's edge, the static event its interrupt posts; in flash, as the interrupt runs with the cache on. */
 /* cppcheck-suppress misra-c2012-8.9 ; also sized by the _Static_assert below it, at file scope, so one function is not its only user */
 static const PinEdgeEvt s_pin_edge[] = {
-    { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 1U },
-    { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 2U },
-    { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 3U },
-    { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 4U },
-    { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 5U },
-    { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 6U },
-    { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 7U },
     { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 8U },
     { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 9U },
     { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 10U },
@@ -184,10 +177,18 @@ static const PinEdgeEvt s_pin_edge[] = {
     { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 12U },
     { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 13U },
     { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 14U },
+    { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 15U },
+    { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 16U },
+    { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 17U },
+    { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 18U },
+    { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 19U },
+    { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 20U },
+    { QEVT_INITIALIZER(KODE_PIN_EDGE_SIG), 21U },
 };
 
 _Static_assert((sizeof(s_pin_edge) / sizeof(s_pin_edge[0])) == KODE_PIN_COUNT,
                "s_pin_edge holds one event per pin");
+_Static_assert(KODE_PIN_FIRST == 8U, "s_pin_edge starts at IO8: renumber it with the pins");
 
 /** @brief What one try of kode_standard_ao_screen_attach() posts. */
 typedef struct {

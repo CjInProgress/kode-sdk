@@ -29,11 +29,11 @@
 #include "kode_sys.h"
 #include "kode_sys_priv.h"
 
-#define BUS_SDA        3U       /**< The data pin: EXP3.                          */
+#define BUS_SDA        10U      /**< The data pin: IO10.                          */
 #define BUS_SDA_GPIO   10U      /**< The GPIO behind it.                          */
-#define BUS_SCL        4U       /**< The clock pin: EXP4.                         */
+#define BUS_SCL        11U      /**< The clock pin: IO11.                         */
 #define BUS_SCL_GPIO   11U      /**< The GPIO behind it.                          */
-#define BUS_OTHER      5U       /**< A third pin, for a bus begun elsewhere.      */
+#define BUS_OTHER      12U      /**< A third pin, for a bus begun elsewhere.      */
 #define BUS_OTHER_GPIO 12U      /**< The GPIO behind it.                          */
 #define BUS_HZ         100000U  /**< A clock inside the range.                    */
 #define BUS_I2C_ID     1U       /**< I2C1, the controller an app may take.        */
@@ -48,21 +48,21 @@
 #define BUS_WAIT_MS    4000U    /**< Longest the case waits for the second task.  */
 #define BUS_HOLD_MS    50U      /**< How long the case holds the lock against it. */
 #define BUS_ORDER_MAX  4U       /**< Events the order log keeps.                  */
-#define SPI_SCK        5U       /**< The SPI clock pin: EXP5.                     */
+#define SPI_SCK        12U      /**< The SPI clock pin: IO12.                     */
 #define SPI_SCK_GPIO   12U      /**< The GPIO behind it.                          */
-#define SPI_MOSI       6U       /**< The SPI data-out pin: EXP6.                  */
+#define SPI_MOSI       13U      /**< The SPI data-out pin: IO13.                  */
 #define SPI_MOSI_GPIO  13U      /**< The GPIO behind it.                          */
-#define SPI_MISO       7U       /**< The SPI data-in pin: EXP7.                   */
+#define SPI_MISO       14U      /**< The SPI data-in pin: IO14.                   */
 #define SPI_MISO_GPIO  14U      /**< The GPIO behind it.                          */
-#define SPI_CS         8U       /**< The SPI chip-select pin: EXP8.               */
+#define SPI_CS         21U      /**< The SPI chip-select pin: IO21.               */
 #define SPI_CS_GPIO    21U      /**< The GPIO behind it.                          */
 #define SPI_HZ         1000000U /**< A clock inside the range.                    */
 #define SPI_MODE       3U       /**< A mode inside the range.                     */
 #define SPI_LEN        3U       /**< Bytes a transfer moves.                      */
 #define SPI_ANSWER     0x5AU    /**< What the device answers.                     */
-#define UART_TX        9U       /**< The UART transmit pin: EXP9.                 */
+#define UART_TX        19U      /**< The UART transmit pin: IO19.                 */
 #define UART_TX_GPIO   19U      /**< The GPIO behind it.                          */
-#define UART_RX        10U      /**< The UART receive pin: EXP10.                 */
+#define UART_RX        20U      /**< The UART receive pin: IO20.                 */
 #define UART_RX_GPIO   20U      /**< The GPIO behind it.                          */
 #define UART_BAUD      115200U  /**< A rate inside the range.                     */
 #define UART_MS        250U     /**< How long a read waits.                       */
@@ -237,7 +237,7 @@ static void bus_done(void)
 static void bus_begin(void)
 {
     kdrv_exp_i2c_open_ExpectAndReturn(BUS_I2C_ID, BUS_SDA_GPIO, BUS_SCL_GPIO, BUS_HZ, KODE_OK);
-    TEST_ASSERT_TRUE(kode_i2c_begin(BUS_SDA, BUS_SCL, BUS_HZ));
+    TEST_ASSERT_TRUE(kode_i2c_begin(BUS_SDA_GPIO, BUS_SCL_GPIO, BUS_HZ));
     TEST_ASSERT_EQUAL_STRING("", kode_error());
 }
 
@@ -281,7 +281,7 @@ TEST_CASE("a second i2c begin fails until the bus is ended", "[kode_bus]")
 {
     bus_fresh();
     bus_begin();
-    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_OTHER, BUS_OTHER + 1U, BUS_HZ));
+    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_OTHER_GPIO, BUS_OTHER_GPIO + 1U, BUS_HZ));
     TEST_ASSERT_EQUAL_STRING("the I2C bus is already begun", kode_error());
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_FREE, pin_mode(BUS_OTHER));
 
@@ -294,32 +294,32 @@ TEST_CASE("a second i2c begin fails until the bus is ended", "[kode_bus]")
 TEST_CASE("i2c begin refuses a clock out of range, a pin off the header and one pin twice", "[kode_bus]")
 {
     bus_fresh();
-    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_SDA, BUS_SCL, KODE_I2C_HZ_MIN - 1U));
+    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_SDA_GPIO, BUS_SCL_GPIO, KODE_I2C_HZ_MIN - 1U));
     TEST_ASSERT_EQUAL_STRING("frequency 9999 Hz is out of range: use 10000 to 400000", kode_error());
     expect_nothing_held();
 
-    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_SDA, BUS_SCL, KODE_I2C_HZ_MAX + 1U));
+    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_SDA_GPIO, BUS_SCL_GPIO, KODE_I2C_HZ_MAX + 1U));
     TEST_ASSERT_EQUAL_STRING("frequency 400001 Hz is out of range: use 10000 to 400000", kode_error());
     expect_nothing_held();
 
-    TEST_ASSERT_FALSE(kode_i2c_begin(0U, BUS_SCL, BUS_HZ));
-    TEST_ASSERT_EQUAL_STRING("pin 0 does not exist: use 1 to 14", kode_error());
+    TEST_ASSERT_FALSE(kode_i2c_begin(0U, BUS_SCL_GPIO, BUS_HZ));
+    TEST_ASSERT_EQUAL_STRING("pin 0 does not exist: use 8 to 21, the IO numbers printed on the case", kode_error());
     expect_nothing_held();
 
-    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_SDA, 15U, BUS_HZ));
-    TEST_ASSERT_EQUAL_STRING("pin 15 does not exist: use 1 to 14", kode_error());
+    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_SDA_GPIO, 22U, BUS_HZ));
+    TEST_ASSERT_EQUAL_STRING("pin 22 does not exist: use 8 to 21, the IO numbers printed on the case", kode_error());
     expect_nothing_held();
 
-    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_SDA, BUS_SDA, BUS_HZ));
-    TEST_ASSERT_EQUAL_STRING("pin 3 is named twice: each line needs a pin of its own", kode_error());
+    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_SDA_GPIO, BUS_SDA_GPIO, BUS_HZ));
+    TEST_ASSERT_EQUAL_STRING("pin 10 is named twice: each line needs a pin of its own", kode_error());
     expect_nothing_held();
 
     /* The edges of the range are taken. */
     kdrv_exp_i2c_open_ExpectAndReturn(BUS_I2C_ID, BUS_SDA_GPIO, BUS_SCL_GPIO, KODE_I2C_HZ_MAX, KODE_OK);
-    TEST_ASSERT_TRUE(kode_i2c_begin(BUS_SDA, BUS_SCL, KODE_I2C_HZ_MAX));
+    TEST_ASSERT_TRUE(kode_i2c_begin(BUS_SDA_GPIO, BUS_SCL_GPIO, KODE_I2C_HZ_MAX));
     bus_end();
     kdrv_exp_i2c_open_ExpectAndReturn(BUS_I2C_ID, BUS_SDA_GPIO, BUS_SCL_GPIO, KODE_I2C_HZ_MIN, KODE_OK);
-    TEST_ASSERT_TRUE(kode_i2c_begin(BUS_SDA, BUS_SCL, KODE_I2C_HZ_MIN));
+    TEST_ASSERT_TRUE(kode_i2c_begin(BUS_SDA_GPIO, BUS_SCL_GPIO, KODE_I2C_HZ_MIN));
     bus_end();
     bus_done();
 }
@@ -331,8 +331,8 @@ TEST_CASE("i2c begin refuses a pin another module holds, naming it, and lends no
 
     bus_fresh();
     TEST_ASSERT_EQUAL(KODE_OK, kode_sys_exp_lend(&pos, 1U, BUS_LENT_TAG, &gpio));
-    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_SDA, BUS_SCL, BUS_HZ));
-    TEST_ASSERT_EQUAL_STRING("pin 4 is lent to mesh", kode_error());
+    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_SDA_GPIO, BUS_SCL_GPIO, BUS_HZ));
+    TEST_ASSERT_EQUAL_STRING("pin 11 is lent to mesh", kode_error());
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_FREE, pin_mode(BUS_SDA));
     TEST_ASSERT_NULL(i2c_holder());
 
@@ -345,7 +345,7 @@ TEST_CASE("a pin the app drove is released by i2c begin, then lent", "[kode_bus]
 {
     bus_fresh();
     khal_gpio_output_ExpectAndReturn(BUS_SDA_GPIO, true, KODE_OK);
-    TEST_ASSERT_TRUE(kode_pin_write(BUS_SDA, true));
+    TEST_ASSERT_TRUE(kode_pin_write(BUS_SDA_GPIO, true));
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_OUT, pin_mode(BUS_SDA));
 
     khal_gpio_release_Expect(BUS_SDA_GPIO);
@@ -359,10 +359,10 @@ TEST_CASE("a pin lent to the I2C bus refuses kode_pin, naming i2c", "[kode_bus]"
 {
     bus_fresh();
     bus_begin();
-    TEST_ASSERT_FALSE(kode_pin_read(BUS_SDA));
-    TEST_ASSERT_EQUAL_STRING("pin 3 is lent to i2c", kode_error());
-    TEST_ASSERT_FALSE(kode_pin_write(BUS_SCL, true));
-    TEST_ASSERT_EQUAL_STRING("pin 4 is lent to i2c", kode_error());
+    TEST_ASSERT_FALSE(kode_pin_read(BUS_SDA_GPIO));
+    TEST_ASSERT_EQUAL_STRING("pin 10 is lent to i2c", kode_error());
+    TEST_ASSERT_FALSE(kode_pin_write(BUS_SCL_GPIO, true));
+    TEST_ASSERT_EQUAL_STRING("pin 11 is lent to i2c", kode_error());
     bus_end();
     bus_done();
 }
@@ -389,8 +389,8 @@ TEST_CASE("a driver that will not open makes i2c begin give the loan back", "[ko
     kdrv_exp_i2c_open_ExpectAndReturn(BUS_I2C_ID, BUS_SDA_GPIO, BUS_SCL_GPIO, BUS_HZ, KODE_ERROR);
     khal_gpio_release_Expect(BUS_SDA_GPIO);
     khal_gpio_release_Expect(BUS_SCL_GPIO);
-    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_SDA, BUS_SCL, BUS_HZ));
-    TEST_ASSERT_EQUAL_STRING("the I2C bus could not be opened on pins 3 and 4", kode_error());
+    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_SDA_GPIO, BUS_SCL_GPIO, BUS_HZ));
+    TEST_ASSERT_EQUAL_STRING("the I2C bus could not be opened on pins 10 and 11", kode_error());
     expect_nothing_held();
 
     /* Nothing was begun, so the next begin goes ahead. */
@@ -500,7 +500,7 @@ static void spi_begin(void)
 {
     kdrv_exp_spi_open_ExpectAndReturn(KBSP_EXP_SPI_ID, SPI_SCK_GPIO, SPI_MOSI_GPIO, SPI_MISO_GPIO,
                                       SPI_CS_GPIO, SPI_HZ, SPI_MODE, KODE_OK);
-    TEST_ASSERT_TRUE(kode_spi_begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_CS, SPI_HZ, SPI_MODE));
+    TEST_ASSERT_TRUE(kode_spi_begin(SPI_SCK_GPIO, SPI_MISO_GPIO, SPI_MOSI_GPIO, SPI_CS_GPIO, SPI_HZ, SPI_MODE));
     TEST_ASSERT_EQUAL_STRING("", kode_error());
 }
 
@@ -522,7 +522,7 @@ static void spi_end(void)
 static void uart_begin(uint8_t port)
 {
     kdrv_exp_uart_open_ExpectAndReturn(port, UART_TX_GPIO, UART_RX_GPIO, UART_BAUD, KODE_OK);
-    TEST_ASSERT_TRUE(kode_uart_begin(UART_TX, UART_RX, UART_BAUD));
+    TEST_ASSERT_TRUE(kode_uart_begin(UART_TX_GPIO, UART_RX_GPIO, UART_BAUD));
     TEST_ASSERT_EQUAL_STRING("", kode_error());
 }
 
@@ -625,7 +625,7 @@ TEST_CASE("spi begin lends four pins under spi, takes SPI3 and opens the driver 
     TEST_ASSERT_EQUAL_STRING(KODE_BUS_TAG_SPI, pin_tag(SPI_CS));
     TEST_ASSERT_EQUAL_STRING(KODE_BUS_TAG_SPI, ctrl_holder(KBSP_EXP_SPI, (uint8_t)KBSP_EXP_SPI_ID));
 
-    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_CS, SPI_HZ, SPI_MODE));
+    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK_GPIO, SPI_MISO_GPIO, SPI_MOSI_GPIO, SPI_CS_GPIO, SPI_HZ, SPI_MODE));
     TEST_ASSERT_EQUAL_STRING("the SPI bus is already begun", kode_error());
 
     spi_end();
@@ -638,30 +638,30 @@ TEST_CASE("spi begin lends four pins under spi, takes SPI3 and opens the driver 
 TEST_CASE("spi begin refuses mode 4, a clock under 100 kHz or over 10 MHz and one pin twice, and lends nothing", "[kode_bus]")
 {
     bus_fresh();
-    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_CS, SPI_HZ, KODE_SPI_MODE_MAX + 1U));
+    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK_GPIO, SPI_MISO_GPIO, SPI_MOSI_GPIO, SPI_CS_GPIO, SPI_HZ, KODE_SPI_MODE_MAX + 1U));
     TEST_ASSERT_EQUAL_STRING("mode 4 is out of range: use 0 to 3", kode_error());
     expect_no_spi();
 
-    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_CS, KODE_SPI_HZ_MIN - 1U, SPI_MODE));
+    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK_GPIO, SPI_MISO_GPIO, SPI_MOSI_GPIO, SPI_CS_GPIO, KODE_SPI_HZ_MIN - 1U, SPI_MODE));
     TEST_ASSERT_EQUAL_STRING("frequency 99999 Hz is out of range: use 100000 to 10000000", kode_error());
     expect_no_spi();
 
-    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_CS, KODE_SPI_HZ_MAX + 1U, SPI_MODE));
+    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK_GPIO, SPI_MISO_GPIO, SPI_MOSI_GPIO, SPI_CS_GPIO, KODE_SPI_HZ_MAX + 1U, SPI_MODE));
     TEST_ASSERT_EQUAL_STRING("frequency 10000001 Hz is out of range: use 100000 to 10000000", kode_error());
     expect_no_spi();
 
-    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_MOSI, SPI_HZ, SPI_MODE));
-    TEST_ASSERT_EQUAL_STRING("pin 6 is named twice: each line needs a pin of its own", kode_error());
+    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK_GPIO, SPI_MISO_GPIO, SPI_MOSI_GPIO, SPI_MOSI_GPIO, SPI_HZ, SPI_MODE));
+    TEST_ASSERT_EQUAL_STRING("pin 13 is named twice: each line needs a pin of its own", kode_error());
     expect_no_spi();
 
     /* The edges are taken: mode 0 at the fastest clock, mode 3 at the slowest. */
     kdrv_exp_spi_open_ExpectAndReturn(KBSP_EXP_SPI_ID, SPI_SCK_GPIO, SPI_MOSI_GPIO, SPI_MISO_GPIO,
                                       SPI_CS_GPIO, KODE_SPI_HZ_MAX, 0U, KODE_OK);
-    TEST_ASSERT_TRUE(kode_spi_begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_CS, KODE_SPI_HZ_MAX, 0U));
+    TEST_ASSERT_TRUE(kode_spi_begin(SPI_SCK_GPIO, SPI_MISO_GPIO, SPI_MOSI_GPIO, SPI_CS_GPIO, KODE_SPI_HZ_MAX, 0U));
     spi_end();
     kdrv_exp_spi_open_ExpectAndReturn(KBSP_EXP_SPI_ID, SPI_SCK_GPIO, SPI_MOSI_GPIO, SPI_MISO_GPIO,
                                       SPI_CS_GPIO, KODE_SPI_HZ_MIN, KODE_SPI_MODE_MAX, KODE_OK);
-    TEST_ASSERT_TRUE(kode_spi_begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_CS, KODE_SPI_HZ_MIN,
+    TEST_ASSERT_TRUE(kode_spi_begin(SPI_SCK_GPIO, SPI_MISO_GPIO, SPI_MOSI_GPIO, SPI_CS_GPIO, KODE_SPI_HZ_MIN,
                                     KODE_SPI_MODE_MAX));
     spi_end();
     bus_done();
@@ -678,16 +678,16 @@ TEST_CASE("spi and uart begin give the loan back when the driver will not open o
     khal_gpio_release_Expect(SPI_MOSI_GPIO);
     khal_gpio_release_Expect(SPI_MISO_GPIO);
     khal_gpio_release_Expect(SPI_CS_GPIO);
-    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_CS, SPI_HZ, SPI_MODE));
-    TEST_ASSERT_EQUAL_STRING("the SPI bus could not be opened on pins 5, 6, 7 and 8", kode_error());
+    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK_GPIO, SPI_MISO_GPIO, SPI_MOSI_GPIO, SPI_CS_GPIO, SPI_HZ, SPI_MODE));
+    TEST_ASSERT_EQUAL_STRING("the SPI bus could not be opened on pins 12, 13, 14 and 21", kode_error());
     expect_no_spi();
 
     kdrv_exp_uart_open_ExpectAndReturn(KBSP_EXP_UART_FIRST, UART_TX_GPIO, UART_RX_GPIO, UART_BAUD,
                                        KODE_ERROR);
     khal_gpio_release_Expect(UART_TX_GPIO);
     khal_gpio_release_Expect(UART_RX_GPIO);
-    TEST_ASSERT_FALSE(kode_uart_begin(UART_TX, UART_RX, UART_BAUD));
-    TEST_ASSERT_EQUAL_STRING("the UART could not be opened on pins 9 and 10", kode_error());
+    TEST_ASSERT_FALSE(kode_uart_begin(UART_TX_GPIO, UART_RX_GPIO, UART_BAUD));
+    TEST_ASSERT_EQUAL_STRING("the UART could not be opened on pins 19 and 20", kode_error());
     expect_no_uart();
 
     /* SPI3 held under another tag: the four pins are lent, then given back. */
@@ -696,7 +696,7 @@ TEST_CASE("spi and uart begin give the loan back when the driver will not open o
     khal_gpio_release_Expect(SPI_MOSI_GPIO);
     khal_gpio_release_Expect(SPI_MISO_GPIO);
     khal_gpio_release_Expect(SPI_CS_GPIO);
-    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_CS, SPI_HZ, SPI_MODE));
+    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK_GPIO, SPI_MISO_GPIO, SPI_MOSI_GPIO, SPI_CS_GPIO, SPI_HZ, SPI_MODE));
     TEST_ASSERT_EQUAL_STRING("the SPI controller is held by something else in this app", kode_error());
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_FREE, pin_mode(SPI_SCK));
     TEST_ASSERT_EQUAL_STRING(BUS_LENT_TAG, ctrl_holder(KBSP_EXP_SPI, (uint8_t)KBSP_EXP_SPI_ID));
@@ -757,7 +757,7 @@ TEST_CASE("uart begin takes the lowest free UART", "[kode_bus]")
     TEST_ASSERT_EQUAL_STRING(KODE_BUS_TAG_UART, pin_tag(UART_TX));
     TEST_ASSERT_EQUAL_STRING(KODE_BUS_TAG_UART, pin_tag(UART_RX));
     TEST_ASSERT_EQUAL_STRING(KODE_BUS_TAG_UART, ctrl_holder(KBSP_EXP_UART, (uint8_t)KBSP_EXP_UART_FIRST));
-    TEST_ASSERT_FALSE(kode_uart_begin(UART_TX, UART_RX, UART_BAUD));
+    TEST_ASSERT_FALSE(kode_uart_begin(UART_TX_GPIO, UART_RX_GPIO, UART_BAUD));
     TEST_ASSERT_EQUAL_STRING("the UART is already begun", kode_error());
     uart_end();
     expect_no_uart();
@@ -774,25 +774,25 @@ TEST_CASE("uart begin takes the lowest free UART", "[kode_bus]")
 TEST_CASE("uart begin refuses a rate out of range and one pin twice, and lends nothing", "[kode_bus]")
 {
     bus_fresh();
-    TEST_ASSERT_FALSE(kode_uart_begin(UART_TX, UART_RX, KODE_UART_BAUD_MIN - 1U));
+    TEST_ASSERT_FALSE(kode_uart_begin(UART_TX_GPIO, UART_RX_GPIO, KODE_UART_BAUD_MIN - 1U));
     TEST_ASSERT_EQUAL_STRING("baud 1199 is out of range: use 1200 to 921600", kode_error());
     expect_no_uart();
 
-    TEST_ASSERT_FALSE(kode_uart_begin(UART_TX, UART_RX, KODE_UART_BAUD_MAX + 1U));
+    TEST_ASSERT_FALSE(kode_uart_begin(UART_TX_GPIO, UART_RX_GPIO, KODE_UART_BAUD_MAX + 1U));
     TEST_ASSERT_EQUAL_STRING("baud 921601 is out of range: use 1200 to 921600", kode_error());
     expect_no_uart();
 
-    TEST_ASSERT_FALSE(kode_uart_begin(UART_TX, UART_TX, UART_BAUD));
-    TEST_ASSERT_EQUAL_STRING("pin 9 is named twice: each line needs a pin of its own", kode_error());
+    TEST_ASSERT_FALSE(kode_uart_begin(UART_TX_GPIO, UART_TX_GPIO, UART_BAUD));
+    TEST_ASSERT_EQUAL_STRING("pin 19 is named twice: each line needs a pin of its own", kode_error());
     expect_no_uart();
 
     kdrv_exp_uart_open_ExpectAndReturn(KBSP_EXP_UART_FIRST, UART_TX_GPIO, UART_RX_GPIO,
                                        KODE_UART_BAUD_MIN, KODE_OK);
-    TEST_ASSERT_TRUE(kode_uart_begin(UART_TX, UART_RX, KODE_UART_BAUD_MIN));
+    TEST_ASSERT_TRUE(kode_uart_begin(UART_TX_GPIO, UART_RX_GPIO, KODE_UART_BAUD_MIN));
     uart_end();
     kdrv_exp_uart_open_ExpectAndReturn(KBSP_EXP_UART_FIRST, UART_TX_GPIO, UART_RX_GPIO,
                                        KODE_UART_BAUD_MAX, KODE_OK);
-    TEST_ASSERT_TRUE(kode_uart_begin(UART_TX, UART_RX, KODE_UART_BAUD_MAX));
+    TEST_ASSERT_TRUE(kode_uart_begin(UART_TX_GPIO, UART_RX_GPIO, KODE_UART_BAUD_MAX));
     uart_end();
     bus_done();
 }
@@ -900,20 +900,20 @@ TEST_CASE("a pin one bus holds fails the second bus's begin, naming the first", 
 {
     bus_fresh();
     bus_begin();
-    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK, SPI_MISO, BUS_SCL, SPI_CS, SPI_HZ, SPI_MODE));
-    TEST_ASSERT_EQUAL_STRING("pin 4 is lent to i2c", kode_error());
+    TEST_ASSERT_FALSE(kode_spi_begin(SPI_SCK_GPIO, SPI_MISO_GPIO, BUS_SCL_GPIO, SPI_CS_GPIO, SPI_HZ, SPI_MODE));
+    TEST_ASSERT_EQUAL_STRING("pin 11 is lent to i2c", kode_error());
     expect_no_spi();
     TEST_ASSERT_EQUAL_STRING(KODE_BUS_TAG_I2C, pin_tag(BUS_SCL));
 
-    TEST_ASSERT_FALSE(kode_uart_begin(UART_TX, BUS_SDA, UART_BAUD));
-    TEST_ASSERT_EQUAL_STRING("pin 3 is lent to i2c", kode_error());
+    TEST_ASSERT_FALSE(kode_uart_begin(UART_TX_GPIO, BUS_SDA_GPIO, UART_BAUD));
+    TEST_ASSERT_EQUAL_STRING("pin 10 is lent to i2c", kode_error());
     expect_no_uart();
 
     spi_begin();
-    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_OTHER + 1U, SPI_CS, BUS_HZ));
+    TEST_ASSERT_FALSE(kode_i2c_begin(BUS_OTHER_GPIO + 1U, SPI_CS_GPIO, BUS_HZ));
     TEST_ASSERT_EQUAL_STRING("the I2C bus is already begun", kode_error());
-    TEST_ASSERT_FALSE(kode_uart_begin(SPI_CS, UART_RX, UART_BAUD));
-    TEST_ASSERT_EQUAL_STRING("pin 8 is lent to spi", kode_error());
+    TEST_ASSERT_FALSE(kode_uart_begin(SPI_CS_GPIO, UART_RX_GPIO, UART_BAUD));
+    TEST_ASSERT_EQUAL_STRING("pin 21 is lent to spi", kode_error());
     expect_no_uart();
     spi_end();
     bus_end();
@@ -933,7 +933,7 @@ static void other_begins(void *arg)
 {
     other_t *const o = (other_t *)arg;
 
-    o->begun = kode_i2c_begin(BUS_SDA, BUS_SCL, BUS_HZ);
+    o->begun = kode_i2c_begin(BUS_SDA_GPIO, BUS_SCL_GPIO, BUS_HZ);
     (void)xSemaphoreGive(o->done);
 }
 
@@ -1027,7 +1027,7 @@ TEST_CASE("a uart read waiting in one task holds up neither kode_pin_read nor an
     TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreTake(s_read_in, pdMS_TO_TICKS(BUS_WAIT_MS)));
 
     /* While it waits, a pin read and an I2C transfer go ahead and finish. */
-    TEST_ASSERT_TRUE(kode_pin_read(BUS_OTHER));
+    TEST_ASSERT_TRUE(kode_pin_read(BUS_OTHER_GPIO));
     TEST_ASSERT_TRUE(kode_i2c_write(BUS_ADDR, &reg, 1U));
     TEST_ASSERT_EQUAL_UINT32(1U, s_xfers);
     TEST_ASSERT_EQUAL_INT(pdFALSE, xSemaphoreTake(r.done, 0U));
