@@ -69,6 +69,7 @@ static struct {
     char           url[KDRV_NET_PUT_URL_MAX];
     char           type[KDRV_NET_PUT_TYPE_MAX];
     char           auth[KDRV_NET_AUTH_MAX];
+    int            tx_bytes;         /**< The client's request buffer.               */
     bool           held_at_open;
     kode_log_lvl_t held_min;
     bool           held_at_write;
@@ -92,11 +93,19 @@ static struct {
     bool           stall;            /**< A write waits its whole timeout for nothing. */
     int64_t        fetch_rc;
     int            status;
+    bool           header_stall;     /**< The open's headers wait to the end.        */
+    int            fd_closed;        /**< The socket's descriptor, closed; 0: s_sv's. */
+    unsigned       interims;         /**< The 1xx that come before the answer,       */
+    int            interim;          /**< and their status.                          */
+    uint32_t       fetch_ms;         /**< What each fetch takes.                     */
+    bool           after_interim;    /**< Another byte of the peer's follows a 100.  */
+    int            status_now;       /**< The status of the answer fetched last.     */
     bool           write_zero;       /**< A write answers 0 at once.                 */
     bool           unread;           /**< A byte of the peer's is there.             */
     bool           answer_on_fail;   /**< The peer's byte comes with the failure.    */
     /* The other client's, a GET's or a PUT's. */
     unsigned       other_inits;
+    int            other_tx_bytes;
     size_t         other_len;
     bool           other_held;
     uint8_t        other[OTHER_LEN * 2U];
@@ -157,6 +166,9 @@ static bool block_holds_body(size_t from, size_t n)
     return held;
 }
 
+/** @brief The peer writes a byte: an answer, or a record that is none. */
+static void peer_says(void);
+
 /* ---- The client ------------------------------------------------------------ */
 
 static kode_status_t run(kdrv_net_job_t type)
@@ -175,6 +187,7 @@ static esp_http_client_handle_t mock_init(const esp_http_client_config_t *cfg, i
     if ( strcmp(cfg->url, FEED_URL) != 0 )
     {
         s_f.other_inits++;
+        s_f.other_tx_bytes = cfg->buffer_size_tx;
         return (esp_http_client_handle_t)&s_other_tok;
     }
     s_f.inits++;
@@ -184,6 +197,7 @@ static esp_http_client_handle_t mock_init(const esp_http_client_config_t *cfg, i
     s_f.first_timeout_ms = cfg->timeout_ms;
     s_f.timeout_ms       = cfg->timeout_ms;
     s_f.handler          = cfg->event_handler;
+    s_f.tx_bytes         = cfg->buffer_size_tx;
     (void)strncpy(s_f.url, cfg->url, sizeof(s_f.url) - 1U);
     return s_f.init_null ? NULL : feed_h();
 }
@@ -224,6 +238,10 @@ static int mock_socket(esp_http_client_handle_t h, int n)
 {
     (void)n;
     TEST_ASSERT_TRUE(feed_h() == h);
+    if ( 0 != s_f.fd_closed )
+    {
+        return s_f.fd_closed;
+    }
     return s_sv[0];
 }
 
@@ -258,6 +276,11 @@ static esp_err_t mock_open(esp_http_client_handle_t h, int len, int n)
             TEST_ASSERT_EQUAL_INT(ESP_OK, s_f.handler(&e));
         }
         s_f.open_timeout_ms = s_f.timeout_ms;
+        if ( s_f.header_stall )
+        {
+            time_stub_advance_ms((uint32_t)s_f.timeout_ms);
+            return ESP_ERR_HTTP_WRITE_DATA;
+        }
     }
     return s_f.open_rc;
 }
@@ -289,11 +312,20 @@ static void wire_put(const void *p, size_t n)
     s_wire_len += n;
 }
 
-/** @brief The peer writes a byte: an answer, or a record that is none. */
 static void peer_says(void)
 {
     TEST_ASSERT_EQUAL_INT(1, (int)send(s_sv[1], "H", 1U, 0));
     s_f.unread = true;
+}
+
+/** @brief The socket's descriptor is closed under the client. */
+static void socket_lost(void)
+{
+    int const fd = dup(s_sv[0]);
+
+    TEST_ASSERT_GREATER_THAN_INT(0, fd);
+    (void)close(fd);
+    s_f.fd_closed = fd;
 }
 
 static void peer_goes(void)
@@ -400,6 +432,18 @@ static int64_t mock_fetch(esp_http_client_handle_t h, int n)
                                       "the look took the answer's first byte");
         s_f.unread = false;
     }
+    time_stub_advance_ms(s_f.fetch_ms);
+    s_f.status_now = s_f.status;
+    if ( 0U < s_f.interims )
+    {
+        s_f.interims--;
+        s_f.status_now = s_f.interim;
+        if ( s_f.after_interim )
+        {
+            peer_says();
+        }
+        return 0;
+    }
     if ( (int64_t)(-ESP_ERR_HTTP_EAGAIN) == s_f.fetch_rc )
     {
         time_stub_advance_ms((uint32_t)s_f.timeout_ms);
@@ -410,7 +454,7 @@ static int64_t mock_fetch(esp_http_client_handle_t h, int n)
 static int mock_status(esp_http_client_handle_t h, int n)
 {
     (void)n;
-    return (feed_h() == h) ? s_f.status : 200;
+    return (feed_h() == h) ? s_f.status_now : 200;
 }
 
 static int mock_read(esp_http_client_handle_t h, char *buf, int len, int n)
@@ -507,6 +551,7 @@ static void feed_fresh(void)
     s_f.open_rc       = ESP_OK;
     s_f.fetch_rc      = ESP_FAIL;
     s_f.status        = -1;
+    s_f.interim       = 100;
     s_wire_len        = 0U;
     s_want_len        = 0U;
     /* Bytes that repeat nowhere: a run of them found in the block is that run. */
@@ -623,6 +668,34 @@ TEST_CASE("an open sends a chunked POST with its type and bearer, and no redirec
     TEST_ASSERT_EQUAL_UINT(0U, s_f.fetches);
     TEST_ASSERT_EQUAL_UINT(0U, s_wire_len);
     TEST_ASSERT_EQUAL_UINT(0U, s_f.closes);
+    feed_done();
+}
+
+TEST_CASE("the longest bearer fits a feed's and a PUT's request buffer", "[kdrv_net][feed]")
+{
+    /* What esp_http_client puts in it: the name, ": ", the value, the CRLF, and
+     * 3 bytes it keeps free. */
+    size_t const auth_bytes = strlen("Authorization: \r\n") + (KDRV_NET_AUTH_MAX - 1U) + 3U;
+    char         bearer[KDRV_NET_AUTH_MAX - 7U];
+
+    (void)memset(bearer, 'b', sizeof(bearer));
+    bearer[sizeof(bearer) - 1U] = '\0';
+
+    feed_fresh();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_net_feed_prepare(FEED_URL, FEED_TYPE, bearer));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, run(KDRV_NET_JOB_FEED_OPEN));
+    TEST_ASSERT_EQUAL_UINT(KDRV_NET_AUTH_MAX - 1U, strlen(s_f.auth));
+    TEST_ASSERT_TRUE_MESSAGE((int)auth_bytes <= s_f.tx_bytes, "the feed's bearer does not fit");
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_net_http_put_prepare(OTHER_URL, s_body, OTHER_LEN,
+                                                             OTHER_TYPE, bearer));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, run(KDRV_NET_JOB_HTTP_PUT));
+    TEST_ASSERT_TRUE_MESSAGE((int)auth_bytes <= s_f.other_tx_bytes,
+                             "the PUT's bearer does not fit");
+
+    /* A request with no bearer of the driver's takes the client's own buffer. */
+    TEST_ASSERT_EQUAL_INT(KODE_OK, run(KDRV_NET_JOB_HTTP_GET));
+    TEST_ASSERT_EQUAL_INT(0, s_f.other_tx_bytes);
     feed_done();
 }
 
@@ -963,6 +1036,147 @@ TEST_CASE("a peer that closed is a failure, or the answer it left", "[kdrv_net][
     feed_done();
 }
 
+TEST_CASE("a socket that cannot be read is the end, or the answer already held",
+          "[kdrv_net][feed]")
+{
+    static const struct {
+        int64_t       rc;
+        int           status;
+        kode_status_t want;
+        uint16_t      said;
+    } looks[] = {
+        { ESP_FAIL, -1, KODE_ERROR, 0U },
+        { (int64_t)(-ESP_ERR_HTTP_EAGAIN), -1, KODE_ERROR, 0U },
+        { 0, 410, KODE_OK, 410U },
+    };
+
+    for ( unsigned i = 0U; (sizeof(looks) / sizeof(looks[0])) > i; ++i )
+    {
+        feed_up();
+        socket_lost();
+        s_f.fetch_rc = looks[i].rc;
+        s_f.status   = looks[i].status;
+        TEST_ASSERT_EQUAL_INT(looks[i].want, part(1000U));
+        TEST_ASSERT_EQUAL_UINT16(looks[i].said, status_now());
+        TEST_ASSERT_EQUAL_UINT(1U, s_f.fetches);
+        TEST_ASSERT_EQUAL_UINT(0U, s_f.begins);
+        TEST_ASSERT_EQUAL_UINT(0U, s_wire_len);
+        s_f.fd_closed = 0;
+        feed_done();
+    }
+}
+
+TEST_CASE("a 100 is no answer: the part is written", "[kdrv_net][feed]")
+{
+    static const int interims[] = { 100, 103, 199 };
+
+    for ( unsigned i = 0U; (sizeof(interims) / sizeof(interims[0])) > i; ++i )
+    {
+        feed_up();
+        peer_says();
+        s_f.interims = 1U;
+        s_f.interim  = interims[i];
+        s_f.fetch_rc = ESP_FAIL;
+        TEST_ASSERT_EQUAL_INT(KODE_OK, part(1000U));
+        TEST_ASSERT_EQUAL_UINT16(0U, status_now());
+        TEST_ASSERT_EQUAL_UINT(1U, s_f.fetches);
+        want_part(1000U);
+        wire_is_wanted();
+
+        /* The request is alive: the next part goes too. */
+        TEST_ASSERT_EQUAL_INT(KODE_OK, part(10U));
+        want_part(10U);
+        wire_is_wanted();
+        feed_done();
+    }
+}
+
+TEST_CASE("a 200 is an answer", "[kdrv_net][feed]")
+{
+    feed_up();
+    peer_says();
+    s_f.fetch_rc = 0;
+    s_f.status   = 200;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, part(1000U));
+    TEST_ASSERT_EQUAL_UINT16(200U, status_now());
+    TEST_ASSERT_EQUAL_UINT(0U, s_wire_len);
+    feed_done();
+}
+
+TEST_CASE("a 100 then a 410 is a 410", "[kdrv_net][feed]")
+{
+    /* The 410 is there behind it: no part is written to a service that answered. */
+    feed_up();
+    peer_says();
+    s_f.interims      = 1U;
+    s_f.after_interim = true;
+    s_f.fetch_rc      = 0;
+    s_f.status        = 410;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, part(1000U));
+    TEST_ASSERT_EQUAL_UINT16(410U, status_now());
+    TEST_ASSERT_EQUAL_UINT(2U, s_f.fetches);
+    TEST_ASSERT_EQUAL_UINT(0U, s_wire_len);
+    feed_done();
+
+    /* It comes before the next part. */
+    feed_up();
+    peer_says();
+    s_f.interims = 1U;
+    s_f.fetch_rc = 0;
+    s_f.status   = 410;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, part(1000U));
+    TEST_ASSERT_EQUAL_UINT16(0U, status_now());
+    want_part(1000U);
+    peer_says();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, part(1000U));
+    TEST_ASSERT_EQUAL_UINT16(410U, status_now());
+    wire_is_wanted();
+    feed_done();
+
+    /* Both behind a write that fails. */
+    feed_up();
+    s_f.interims       = 1U;
+    s_f.after_interim  = true;
+    s_f.fetch_rc       = 0;
+    s_f.status         = 410;
+    s_f.fail_at        = 4096U;
+    s_f.answer_on_fail = true;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, part(20000U));
+    TEST_ASSERT_EQUAL_UINT16(410U, status_now());
+    feed_done();
+
+    /* A 100 alone behind a write that fails is no answer. */
+    feed_up();
+    s_f.interims       = 1U;
+    s_f.fetch_rc       = 0;
+    s_f.status         = 410;
+    s_f.fail_at        = 4096U;
+    s_f.answer_on_fail = true;
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, part(20000U));
+    TEST_ASSERT_EQUAL_UINT16(0U, status_now());
+    feed_done();
+}
+
+TEST_CASE("a service that answers 100 without end holds a look no longer than one",
+          "[kdrv_net][feed]")
+{
+    kode_status_t rc;
+
+    feed_up();
+    peer_says();
+    s_f.interims      = 1000U;
+    s_f.after_interim = true;
+    s_f.fetch_ms      = 50U;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, store(10U));
+    TEST_ASSERT_EQUAL_UINT32(FEED_LOOK_MS, timed(KDRV_NET_JOB_FEED_PART, &rc));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, rc);
+    TEST_ASSERT_EQUAL_UINT(4U, s_f.fetches);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(50, s_f.fetch_timeout_ms, "the last was not given what was left");
+    want_part(10U);
+    wire_is_wanted();
+    feed_done();
+}
+
 TEST_CASE("a write that fails reads the answer that ended it", "[kdrv_net][feed]")
 {
     feed_up();
@@ -1103,10 +1317,16 @@ TEST_CASE("no part, open or close waits past KDRV_NET_FEED_TIMEOUT_MS", "[kdrv_n
 
     TEST_ASSERT_EQUAL_UINT32(15000U, KDRV_NET_FEED_TIMEOUT_MS);
 
-    /* The open's connection, then its headers. */
-    feed_up();
-    TEST_ASSERT_LESS_OR_EQUAL_INT((int)KDRV_NET_FEED_TIMEOUT_MS, s_f.first_timeout_ms);
+    /* The open's connection, then headers the socket never takes. */
+    feed_fresh();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, prepare());
+    s_f.connect_ms   = 9000U;
+    s_f.header_stall = true;
+    TEST_ASSERT_EQUAL_UINT32(KDRV_NET_FEED_TIMEOUT_MS, timed(KDRV_NET_JOB_FEED_OPEN, &rc));
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, rc);
+    feed_done();
 
+    feed_up();
     /* A byte that is no answer before, a socket that takes nothing, and a byte
      * that is no answer after: every wait there is, each to its end. */
     peer_says();
@@ -1139,6 +1359,53 @@ TEST_CASE("no part, open or close waits past KDRV_NET_FEED_TIMEOUT_MS", "[kdrv_n
     TEST_ASSERT_EQUAL_UINT32(FEED_END_MS, timed(KDRV_NET_JOB_FEED_CLOSE, &rc));
     TEST_ASSERT_EQUAL_INT(KODE_OK, rc);
     TEST_ASSERT_EQUAL_UINT(1U, s_f.cleanups);
+    feed_done();
+}
+
+TEST_CASE("a part's time and an open's cross the wrap of the clock", "[kdrv_net][feed]")
+{
+    uint32_t const t0 = UINT32_MAX - 5000U;
+
+    /* The open: 9,000 ms of connection end past the wrap. */
+    feed_fresh();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, prepare());
+    s_f.connect_ms   = 9000U;
+    s_f.header_stall = true;
+    time_stub_set_ms(t0);
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, run(KDRV_NET_JOB_FEED_OPEN));
+    TEST_ASSERT_EQUAL_UINT32(t0 + KDRV_NET_FEED_TIMEOUT_MS, khal_time_ms());
+    feed_done();
+
+    /* A part: 4,000 ms a piece. */
+    feed_up();
+    s_f.write_ms = 4000U;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, store(60000U));
+    time_stub_set_ms(t0);
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, run(KDRV_NET_JOB_FEED_PART));
+    TEST_ASSERT_EQUAL_UINT(4U, s_f.writes);
+    TEST_ASSERT_EQUAL_INT(2800, s_f.timeout_ms);
+    feed_done();
+
+    /* One that fits its time, the wrap in it. */
+    feed_up();
+    s_f.write_ms = 1500U;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, store(16000U));
+    time_stub_set_ms(t0);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, run(KDRV_NET_JOB_FEED_PART));
+    want_part(16000U);
+    wire_is_wanted();
+    feed_done();
+
+    /* The look, when a 100 comes with the wrap behind it. */
+    feed_up();
+    peer_says();
+    s_f.interims      = 1000U;
+    s_f.after_interim = true;
+    s_f.fetch_ms      = 50U;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, store(10U));
+    time_stub_set_ms(UINT32_MAX - 99U);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, run(KDRV_NET_JOB_FEED_PART));
+    TEST_ASSERT_EQUAL_UINT(4U, s_f.fetches);
     feed_done();
 }
 

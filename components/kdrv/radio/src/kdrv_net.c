@@ -139,8 +139,8 @@
 #define NET_HEADER_NAME_STOP  ":\r\n"
 /** What a header's value may not hold: a CR or a LF would end the line there. */
 #define NET_HEADER_VALUE_STOP "\r\n"
-/** The client's request buffer for a request with headers of the caller's
- *  own: it writes each header whole into it, and with
+/** The client's request buffer for a request with a bearer of this driver's,
+ *  or with headers of the caller's own: it writes each header whole into it, and with
  *  CONFIG_ESP_HTTP_CLIENT_STRICT_HEADER_BUFFER fails a request whose header
  *  does not fit. Taken from the heap for the request alone. */
 #define NET_HEADER_TX_BYTES   4096U
@@ -150,6 +150,9 @@
 
 _Static_assert((KDRV_NET_HEADER_MAX + NET_HEADER_OVERHEAD) <= NET_HEADER_TX_BYTES,
                "the longest header kdrv_net_headers_ok() lets through fits the client's buffer");
+_Static_assert((KDRV_NET_AUTH_MAX + sizeof("Authorization") + NET_HEADER_OVERHEAD)
+               <= NET_HEADER_TX_BYTES,
+               "the longest bearer a PUT or a feed takes fits the client's buffer");
 
 /** What tells ESP-IDF's client that a body goes out in chunks. */
 #define NET_BODY_CHUNKED       (-1)
@@ -161,6 +164,9 @@ _Static_assert((KDRV_NET_HEADER_MAX + NET_HEADER_OVERHEAD) <= NET_HEADER_TX_BYTE
  *  the room lwIP's poll says a socket has (TCP_SNDLOWAT, half its buffer), so
  *  the send after the poll has nothing to wait for. */
 #define NET_FEED_PIECE         2048U
+/** The most a TLS record adds to what it carries: its header of 5, an IV of 16,
+ *  a MAC of 48 and 16 of padding. */
+#define NET_TLS_RECORD_EXTRA   85U
 /** How long an answer's headers are waited for once there is a byte to read,
  *  which need not be an answer: with TLS 1.3 a session ticket is one. */
 #define NET_FEED_LOOK_MS       200U
@@ -174,6 +180,15 @@ _Static_assert((KDRV_NET_HEADER_MAX + NET_HEADER_OVERHEAD) <= NET_HEADER_TX_BYTE
 
 /** What a part has to write in: a look may run to its end after it. */
 #define NET_FEED_WRITE_MS      (KDRV_NET_FEED_TIMEOUT_MS - NET_FEED_LOOK_MS)
+
+#if defined(TCP_SNDLOWAT)
+/* The host's sockets.h is not lwIP's and has no such name. */
+_Static_assert((NET_FEED_PIECE + NET_TLS_RECORD_EXTRA) <= (uint32_t)TCP_SNDLOWAT,
+               "a piece of a part fits what the poll before it waits for");
+#endif
+
+/** The first status that is an answer: a 1xx comes before one. */
+#define NET_STATUS_FINAL_MIN   200
 
 /** The last job's results. Written by the job, read by AO_Net between the
  *  done event and the next job - a window the AO controls. */
@@ -872,12 +887,12 @@ typedef enum {
  *  only while its worker is idle. What one setter stored over another's is the
  *  last one's alone, by @c holds: the other's job finds none of its own. */
 typedef struct {
-    uint8_t body[KDRV_NET_PUT_MAX + KDRV_NET_FEED_EXTRA_MAX];
-    size_t  len;
+    uint8_t     body[KDRV_NET_PUT_MAX + KDRV_NET_FEED_EXTRA_MAX];
+    size_t      len;
     put_holds_t holds;
-    char    url[KDRV_NET_PUT_URL_MAX];
-    char    type[KDRV_NET_PUT_TYPE_MAX];
-    char    auth[KDRV_NET_AUTH_MAX];          /**< "Bearer <jwt>", wiped by the
+    char        url[KDRV_NET_PUT_URL_MAX];
+    char        type[KDRV_NET_PUT_TYPE_MAX];
+    char        auth[KDRV_NET_AUTH_MAX];      /**< "Bearer <jwt>", wiped by the
                                                *   job that used it.           */
 } net_put_t;
 
@@ -1191,6 +1206,7 @@ static void net_client_cfg(esp_http_client_config_t *cfg, const char *url,
          * max_redirection_count = 0 does not mean none: esp_http_client
          * reads it as its default of ten. */
         cfg->disable_auto_redirect = true;
+        cfg->buffer_size_tx        = (int)NET_HEADER_TX_BYTES;
     }
     /* The Mozilla bundle, so https:// against a public host works with no
      * certificate to ship. Harmless on plain http, which never asks for
@@ -1622,6 +1638,7 @@ static uint32_t                 s_feed_t0;
 /** What is there to read on the feed's connection. */
 typedef enum {
     FEED_QUIET = 0,   /**< No answer yet: the request goes on.                */
+    FEED_INTERIM,     /**< A 1xx, which comes before an answer.               */
     FEED_ANSWER,      /**< The service's answer; the client has its status.   */
     FEED_END          /**< The connection is over, with no answer.            */
 } feed_look_t;
@@ -1682,11 +1699,13 @@ static void feed_wait(esp_http_client_handle_t h, uint32_t ms)
         bound = NET_FEED_WAIT_MIN_MS;
     }
     (void)memset(&tv, 0, sizeof(tv));
-    tv.tv_sec  = (time_t)(bound / NET_MS_PER_S);
-    tv.tv_usec = (suseconds_t)((bound % NET_MS_PER_S) * NET_US_PER_MS);
 
-    int const fd = esp_http_client_get_socket(h);
+    uint32_t const s  = bound / NET_MS_PER_S;
+    uint32_t const us = (bound % NET_MS_PER_S) * NET_US_PER_MS;
+    int const      fd = esp_http_client_get_socket(h);
 
+    tv.tv_sec  = (time_t)s;
+    tv.tv_usec = (suseconds_t)us;
     (void)esp_http_client_set_timeout_ms(h, (int)bound);
     if ( 0 <= fd )
     {
@@ -1794,15 +1813,16 @@ static kode_status_t net_do_feed_open(void)
 }
 
 /**
- * @brief Look for the service's answer, with no wait when nothing came.
+ * @brief Read what is on the feed's connection, with no wait when nothing is.
  *
  * A byte on the socket need not be an answer (NET_FEED_LOOK_MS): one whose
  * headers do not follow is none yet, and the request goes on. A socket that
- * ended is looked at too, for an answer read before its end.
+ * ended is read too, for an answer that came before its end.
  *
+ * @param ms How long the headers are waited for.
  * @return What there is.
  */
-static feed_look_t feed_look(void)
+static feed_look_t feed_read(uint32_t ms)
 {
     feed_look_t look = FEED_END;
     uint8_t     byte = 0U;
@@ -1813,21 +1833,32 @@ static feed_look_t feed_look(void)
         ssize_t const n     = recv(fd, &byte, sizeof(byte), MSG_PEEK | MSG_DONTWAIT);
         int const     error = errno;
 
+        /* cppcheck-suppress misra-config ; the toolchain's errno.h names it, cppcheck does not read it */
         if ( (0 > n) && (EWOULDBLOCK == error) )
         {
             look = FEED_QUIET;
         }
         else
         {
-            feed_wait(s_feed_h, NET_FEED_LOOK_MS);
+            feed_wait(s_feed_h, ms);
 
             int64_t const got = esp_http_client_fetch_headers(s_feed_h);
 
             if ( 0 <= got )
             {
-                if ( esp_http_client_get_status_code(s_feed_h) > 0 )
+                int const status = esp_http_client_get_status_code(s_feed_h);
+
+                if ( NET_STATUS_FINAL_MIN <= status )
                 {
                     look = FEED_ANSWER;
+                }
+                else if ( 0 < status )
+                {
+                    look = FEED_INTERIM;
+                }
+                else
+                {
+                    /* No status: no answer. */
                 }
             }
             else if ( (0 < n) && ((int64_t)(-ESP_ERR_HTTP_EAGAIN) == got) )
@@ -1838,6 +1869,34 @@ static feed_look_t feed_look(void)
             {
                 /* The end, or an error: no answer. */
             }
+        }
+    }
+    return look;
+}
+
+/**
+ * @brief Look for the service's answer, past any 1xx that comes before it.
+ *
+ * NET_FEED_LOOK_MS bounds the whole look, however many come.
+ *
+ * @return FEED_QUIET, FEED_ANSWER or FEED_END.
+ */
+static feed_look_t feed_look(void)
+{
+    uint32_t const t0   = khal_time_ms();
+    feed_look_t    look = FEED_INTERIM;
+
+    while ( FEED_INTERIM == look )
+    {
+        uint32_t const left = net_time_left(t0, NET_FEED_LOOK_MS);
+
+        if ( 0U < left )
+        {
+            look = feed_read(left);
+        }
+        else
+        {
+            look = FEED_QUIET;
         }
     }
     return look;
@@ -1974,8 +2033,9 @@ static kode_status_t net_do_feed_close(void)
         feed_wait(s_feed_h, NET_FEED_END_MS);
         if ( s_feed_live )
         {
-            (void)esp_http_client_write(s_feed_h, NET_CHUNKS_END,
-                                        (int)(sizeof(NET_CHUNKS_END) - 1U));
+            size_t const len = sizeof(NET_CHUNKS_END) - 1U;
+
+            (void)esp_http_client_write(s_feed_h, NET_CHUNKS_END, (int)len);
         }
         (void)esp_http_client_close(s_feed_h);
         (void)esp_http_client_cleanup(s_feed_h);

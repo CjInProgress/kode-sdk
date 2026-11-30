@@ -91,7 +91,9 @@ extern "C" {
  *  guard on the job is past it. What ESP-IDF's client does not let it bound: in
  *  FEED_OPEN the name's lookup, and the connection's TCP and TLS steps, which
  *  wait this long each; in FEED_PART an answer's headers that come a few bytes
- *  at a time, and a socket with room but no memory to send with. */
+ *  at a time, an answer that never reads as headers for as long as its bytes
+ *  come, and a socket with room but no memory to send with; in all three the
+ *  client's own events, which wait on a default event loop that is full. */
 /* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c and by AO_Net's assert against KODE_NET_GUARD_MS */
 #define KDRV_NET_FEED_TIMEOUT_MS  15000U
 
@@ -385,12 +387,14 @@ typedef enum {
                                 *   named, its body to come in parts. The
                                 *   server's answer is not waited for.
                                 *   KODE_DENIED: one is open, and stays so;
-                                *   KODE_ERROR: nothing is, or could be.     */
+                                *   KODE_ERROR: nothing was prepared, or it
+                                *   could not be opened.                     */
     KDRV_NET_JOB_FEED_PART,    /**< Write what kdrv_net_feed_part() stored
                                 *   into the open request. KODE_OK with a
                                 *   status of 0 (kdrv_net_http_result()): it
                                 *   is written; KODE_OK with any other: the
-                                *   server answered, which ends the request;
+                                *   server answered, which ends the request
+                                *   (a 1xx is no answer);
                                 *   KODE_ERROR: the connection failed, the
                                 *   request was over or not open, or no part
                                 *   was there.                               */
