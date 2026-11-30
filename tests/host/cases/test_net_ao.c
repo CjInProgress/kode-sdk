@@ -778,12 +778,6 @@ static unsigned             s_nput;
 static kode_status_t        s_put_rc;
 static bool                 s_put_released;
 
-/* Every job's kind and keep flag, in order, past the REC_MAX whole copies: a
- * stream submits hundreds. */
-#define JOB_LOG_MAX  1024U
-static uint8_t              s_job_type[JOB_LOG_MAX];
-static bool                 s_job_keep[JOB_LOG_MAX];
-
 static bool display_end_waiting(void);
 
 /** @brief kdrv_net_run(): records the job the worker has run. */
@@ -793,11 +787,6 @@ static kode_status_t stub_run(const kdrv_net_req_t *req, int n)
     if ( REC_MAX > s_nreq )
     {
         s_reqs[s_nreq] = *req;
-    }
-    if ( JOB_LOG_MAX > s_nreq )
-    {
-        s_job_type[s_nreq] = (uint8_t)req->type;
-        s_job_keep[s_nreq] = req->keep;
     }
     s_nreq++;
     if ( KDRV_NET_JOB_HTTP_PUT == req->type )
@@ -1118,7 +1107,7 @@ static void job_done(kdrv_net_job_t type, kode_status_t rc)
 
 /**
  * @brief The HTTP job the worker holds ends with @p rc, whichever kind it is
- *        (a GET, a POST, a PUT or the close of a kept one).
+ *        (a GET, a POST or a PUT).
  *
  * @param rc What it returned.
  */
@@ -1127,8 +1116,7 @@ static void job_done_http(kode_status_t rc)
     TEST_ASSERT_NOT_NULL_MESSAGE(s_held, "no job is with the worker");
     TEST_ASSERT_TRUE_MESSAGE(((int)KDRV_NET_JOB_HTTP_GET == s_ran_job)
                              || ((int)KDRV_NET_JOB_HTTP_POST == s_ran_job)
-                             || ((int)KDRV_NET_JOB_HTTP_PUT == s_ran_job)
-                             || ((int)KDRV_NET_JOB_HTTP_CLOSE == s_ran_job),
+                             || ((int)KDRV_NET_JOB_HTTP_PUT == s_ran_job),
         "the job the worker holds is not an HTTP one");
     deliver_held(rc);
 }
@@ -6719,7 +6707,7 @@ static void display_answer(kode_status_t st, uint32_t len)
 /** @brief Ask for one capture, through the front door, answered to the spy. */
 static void shot_ask(const char *token)
 {
-    net_shot_request(ao_spy(), token, 0U, 0U);
+    net_shot_request(ao_spy(), token);
     (void)net_settle();
 }
 
@@ -6802,7 +6790,6 @@ TEST_CASE("a capture asks the display, PUTs the JPEG to shots+token with the "
     TEST_ASSERT_EQUAL_STRING(jwt, s_put.bearer);
     TEST_ASSERT_EQUAL_UINT(jobs + 1U, s_nreq);
     TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_HTTP_PUT, (int)req_at(jobs)->type);
-    TEST_ASSERT_FALSE(req_at(jobs)->keep);
     TEST_ASSERT_TRUE_MESSAGE(s_put_released,
                              "the job went out with the display's shot still lent");
     TEST_ASSERT_EQUAL_INT(DISPLAY_SHOT_END_SIG, (int)display_take(NULL, 0U));
@@ -7202,7 +7189,7 @@ TEST_CASE("the longest link and the longest token go out whole", "[net_ao][shot]
     drive_to_up();
     ao_spy_drain();
 
-    net_shot_request(ao_spy(), token, 0U, 0U);
+    net_shot_request(ao_spy(), token);
     (void)net_settle();
     TEST_ASSERT_EQUAL_INT(DISPLAY_SHOT_REQ_SIG, (int)display_take(NULL, 0U));
     display_answer(KODE_OK, 700U);
@@ -7218,15 +7205,54 @@ TEST_CASE("the longest link and the longest token go out whole", "[net_ao][shot]
     net_done();
 }
 
-/* ---- Streams ---------------------------------------------------------------
- * The same order with a rate and a length: AO_Net answers at once, then
- * uploads one frame per tick of its own timer, one at a time and never
- * queued, until an end. Time moves here in steps of 10 ms, the clock and the
- * QP tick together, so a frame's tick can be pinned to the step.
- * ======================================================================== */
+TEST_CASE("any 2xx is a capture taken", "[net_ao][shot]")
+{
+    NetShotRspEvt r;
 
-/** @brief Where the api says this unit's captures go after a renewal. */
-#define SHOT_LINK2 "https://api.kode.diy/kodes/KODE0001F00MR1C/shots/v2/"
+    shot_fresh();
+    drive_to_up();
+    ao_spy_drain();
+
+    shot_to_put(700U);
+    http_reply(200U, "{\"ok\":true,\"id\":\"c2\",\"seq\":7}");
+    TEST_ASSERT_EQUAL_UINT(1U, shot_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_OK, r.result);
+    TEST_ASSERT_EQUAL_UINT16(200U, r.http);
+    TEST_ASSERT_EQUAL_STRING("c2", r.id);
+    TEST_ASSERT_EQUAL_UINT32(7U, r.seq);
+
+    shot_to_put(700U);
+    http_reply(204U, "");
+    TEST_ASSERT_EQUAL_UINT(1U, shot_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_OK, r.result);
+    TEST_ASSERT_EQUAL_UINT16(204U, r.http);
+    TEST_ASSERT_EQUAL_STRING("", r.id);
+
+    net_done();
+}
+
+TEST_CASE("channel_info's state says whether a capture is under way",
+          "[net_ao][shot]")
+{
+    NetShotRspEvt r;
+
+    shot_fresh();
+    drive_to_up();
+    ao_spy_drain();
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_IDLE, chan_now().shot);
+
+    shot_ask(SHOT_TOKEN);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_ONE, chan_now().shot);
+    TEST_ASSERT_EQUAL_INT(DISPLAY_SHOT_REQ_SIG, (int)display_take(NULL, 0U));
+    display_answer(KODE_OK, 900U);
+    display_drain();
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_ONE, chan_now().shot);
+    http_reply(201U, "{\"ok\":true,\"id\":\"one\",\"seq\":1}");
+    TEST_ASSERT_EQUAL_UINT(1U, shot_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_IDLE, chan_now().shot);
+
+    net_done();
+}
 
 /** @brief Simulated milliseconds, in steps of 10: the clock and the QP tick. */
 static void ms(unsigned n)
@@ -7238,162 +7264,11 @@ static void ms(unsigned n)
     }
 }
 
-/** @brief How many shots AO_Net asked AO_Display for; the mailbox is emptied. */
-static unsigned display_asks(void)
-{
-    const QEvt *e = NULL;
-    unsigned    n = 0U;
-
-    while ( xQueueReceive(AO_Display->eQueue, &e, 0U) == pdTRUE )
-    {
-        if ( (QSignal)DISPLAY_SHOT_REQ_SIG == e->sig )
-        {
-            n++;
-        }
-        QF_gc(e);
-    }
-    return n;
-}
-
 /** @brief The kind of the last job submitted. */
 static int last_job(void)
 {
     TEST_ASSERT_TRUE(0U < s_nreq);
-    TEST_ASSERT_TRUE(JOB_LOG_MAX >= s_nreq);
-    return (int)s_job_type[s_nreq - 1U];
-}
-
-/** @brief Jobs of @p type submitted from index @p from on. */
-static unsigned jobs_of(kdrv_net_job_t type, unsigned from)
-{
-    unsigned n = 0U;
-
-    for ( unsigned i = from; (i < s_nreq) && (JOB_LOG_MAX > i); i++ )
-    {
-        if ( (uint8_t)type == s_job_type[i] )
-        {
-            n++;
-        }
-    }
-    return n;
-}
-
-/** @brief The frame asked for lands with @p len bytes, and its PUT goes out. */
-static void frame_lands(uint32_t len)
-{
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, display_asks(), "no frame was asked for");
-    display_answer(KODE_OK, len);
-    display_drain();   /* the release */
-    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_HTTP_PUT, last_job());
-}
-
-/** @brief The server takes the frame in flight. */
-static void frame_taken(void)
-{
-    http_reply(201U, "{\"ok\":true,\"id\":\"f\",\"seq\":1}");
-}
-
-/** @brief Ask for a stream through the front door, answered to the spy. */
-static void stream_ask(uint8_t fps, uint16_t secs)
-{
-    net_shot_request(ao_spy(), SHOT_TOKEN, fps, secs);
-    (void)net_settle();
-}
-
-/** @brief A joined channel, nothing waiting in any mailbox, the log empty. */
-static void stream_fresh(void)
-{
-    shot_fresh();
-    drive_to_up();
-    ao_spy_drain();
-    display_drain();
-    radio_drain();
-    fake_klog_reset();
-}
-
-/** @brief What reached the spy since the last look. */
-typedef struct {
-    unsigned      answers;  /**< NET_SHOT_RSP_SIG events.        */
-    NetShotRspEvt last;     /**< The last of them.               */
-    unsigned      states;   /**< CHANNEL_STATE_SIG publications. */
-} spied_t;
-
-/** @brief Read and empty the spy's queue. */
-static spied_t spied(void)
-{
-    spied_t     s;
-    const QEvt *e;
-
-    (void)memset(&s, 0, sizeof(s));
-    while ( (e = ao_spy_take()) != NULL )
-    {
-        if ( (QSignal)NET_SHOT_RSP_SIG == e->sig )
-        {
-            s.last = *(const NetShotRspEvt *)e;
-            s.answers++;
-        }
-        else if ( (QSignal)CHANNEL_STATE_SIG == e->sig )
-        {
-            s.states++;
-        }
-        else
-        {
-            /* Not looked at here. */
-        }
-    }
-    ao_spy_drain();
-    return s;
-}
-
-/** @brief One NOTICE says the stream ended for @p why, and the close is the
- *         last job: nothing of the stream went out after it. */
-static void assert_ended(const char *why, unsigned from)
-{
-    char want[48];
-
-    (void)snprintf(want, sizeof(want), "shot: stream ended (%s)", why);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, logged_count(want), why);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, logged_count("stream ended"), why);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, jobs_of(KDRV_NET_JOB_HTTP_CLOSE, from), why);
-    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_NET_JOB_HTTP_CLOSE, last_job(), why);
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE((uint8_t)KSHOT_IDLE, chan_now().shot, why);
-}
-
-TEST_CASE("a stream answers at once and paces frames at 1000/fps ms",
-          "[net_ao][shot]")
-{
-    spied_t  s;
-    unsigned from;
-
-    stream_fresh();
-    from = s_nreq;
-    stream_ask(4U, 60U);
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT(1U, s.answers);
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_STREAM, s.last.result);
-    TEST_ASSERT_EQUAL_UINT8(4U, s.last.fps);
-    TEST_ASSERT_EQUAL_UINT16(60U, s.last.secs);
-    TEST_ASSERT_TRUE(logged("shot: stream started"));
-
-    /* The first frame at once, then one every 250 ms and never sooner. */
-    for ( unsigned i = 0U; 8U > i; i++ )
-    {
-        frame_lands(20000U);
-        TEST_ASSERT_TRUE_MESSAGE(s_job_keep[s_nreq - 1U],
-                                 "a stream's PUT closes its connection");
-        TEST_ASSERT_EQUAL_STRING(SHOT_LINK SHOT_TOKEN, s_put.url);
-        frame_taken();
-        ms(240U);
-        TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, display_asks(), "a frame came before its tick");
-        ms(10U);
-    }
-    TEST_ASSERT_EQUAL_UINT(8U, jobs_of(KDRV_NET_JOB_HTTP_PUT, from));
-    TEST_ASSERT_EQUAL_UINT(0U, jobs_of(KDRV_NET_JOB_HTTP_CLOSE, from));
-    TEST_ASSERT_EQUAL_UINT(0U, logged_count("stream ended"));
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, s.answers, "a stream is answered once");
-
-    net_done();
+    return s_ran_job;
 }
 
 TEST_CASE("a download is not held up by the channel's POST inside the other "
@@ -7424,41 +7299,6 @@ TEST_CASE("a download is not held up by the channel's POST inside the other "
     net_done();
 }
 
-TEST_CASE("a stream order fills a missing rate or length with its default and "
-          "cuts one past the most", "[net_ao][shot]")
-{
-    spied_t s;
-
-    /* No channel: refused, nothing asked. */
-    shot_fresh();
-    stream_ask(2U, 60U);
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT(1U, s.answers);
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_CHANNEL, s.last.result);
-    TEST_ASSERT_EQUAL_UINT(0U, display_asks());
-    net_done();
-
-    stream_fresh();
-    stream_ask(0U, 30U);
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_STREAM, s.last.result);
-    TEST_ASSERT_EQUAL_UINT8(KSHOT_FPS_DEFAULT, s.last.fps);
-    TEST_ASSERT_EQUAL_UINT16(30U, s.last.secs);
-
-    stream_ask((uint8_t)(KSHOT_FPS_MAX + 1U), 0U);
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_STREAM, s.last.result);
-    TEST_ASSERT_EQUAL_UINT8(KSHOT_FPS_MAX, s.last.fps);
-    TEST_ASSERT_EQUAL_UINT16(KSHOT_SECS_DEFAULT, s.last.secs);
-
-    stream_ask(3U, (uint16_t)(KSHOT_SECS_MAX + 1U));
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT8(3U, s.last.fps);
-    TEST_ASSERT_EQUAL_UINT16(KSHOT_SECS_MAX, s.last.secs);
-
-    net_done();
-}
-
 TEST_CASE("the channel's POST that outlasts its guard fails the step with a "
           "timeout and the late answer is dropped", "[net_ao]")
 {
@@ -7475,746 +7315,6 @@ TEST_CASE("the channel's POST that outlasts its guard fails the step with a "
     job_done(KDRV_NET_JOB_HTTP_POST, KODE_OK);   /* the late answer */
     TEST_ASSERT_EQUAL_UINT8_MESSAGE((uint8_t)CHAN_WAITING, chan_now().state,
         "an answer to a step that already failed moved the channel");
-
-    net_done();
-}
-TEST_CASE("a frame starts only when the tick has fired and the last PUT is done",
-          "[net_ao][shot]")
-{
-    ChannelStateEvt st;
-
-    stream_fresh();
-    stream_ask(4U, 60U);
-    (void)spied();
-    frame_lands(20000U);   /* t = 0; its PUT stays out */
-
-    ms(750U);              /* three ticks go by */
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, display_asks(),
-                                   "a frame started over the PUT in flight");
-    frame_taken();         /* t = 750: the ticks owe one frame, not three */
-    frame_lands(20000U);
-    frame_taken();
-    ms(10U);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, display_asks(), "the missed ticks queued frames");
-    ms(240U);              /* t = 1000: the next tick */
-    frame_lands(20000U);
-    frame_taken();
-
-    st = chan_now();
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_STREAM, st.shot);
-    TEST_ASSERT_EQUAL_UINT32(3U, st.shot_sent);
-    TEST_ASSERT_EQUAL_UINT16_MESSAGE(30U, st.shot_fps_x10,
-                                     "3 frames in 1 s is 3.0 fps, not the 4 asked");
-
-    net_done();
-}
-
-TEST_CASE("a stream ends at secs, on 404, on 401, 413 or 415, on channel loss, "
-          "and on three network errors in a row", "[net_ao][shot]")
-{
-    static const uint16_t refused[] = { 401U, 413U, 415U };
-    unsigned              from;
-    unsigned              stop;
-
-    /* secs ran out. */
-    stream_fresh();
-    from = s_nreq;
-    stream_ask(1U, 3U);
-    for ( unsigned i = 0U; 3U > i; i++ )
-    {
-        frame_lands(1000U);
-        frame_taken();
-        ms(1000U);
-    }
-    assert_ended("time", from);
-    TEST_ASSERT_TRUE(logged("shot: stream ended (time): 3 frames in 3 s, 1.0 fps"));
-    TEST_ASSERT_EQUAL_UINT(0U, display_asks());
-    net_done();
-
-    /* The link expired. */
-    stream_fresh();
-    from = s_nreq;
-    stream_ask(2U, 60U);
-    frame_lands(1000U);
-    http_reply(404U, "{\"error\":\"gone\"}");
-    assert_ended("expired", from);
-    ms(1000U);
-    TEST_ASSERT_EQUAL_UINT(0U, display_asks());
-    net_done();
-
-    /* Refused: no use asking again. */
-    for ( unsigned i = 0U; (sizeof(refused) / sizeof(refused[0])) > i; i++ )
-    {
-        stream_fresh();
-        from = s_nreq;
-        stream_ask(2U, 60U);
-        frame_lands(1000U);
-        http_reply(refused[i], "{\"error\":\"no\"}");
-        assert_ended("refused", from);
-        net_done();
-    }
-
-    /* The channel left between frames: its client's stop has the worker
-     * first, the close follows it. */
-    stream_fresh();
-    from = s_nreq;
-    stream_ask(2U, 60U);
-    frame_lands(1000U);
-    frame_taken();
-    go_offline();
-    stop = s_nreq;
-    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_MQTT_STOP, last_job());
-    ms(20U);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, jobs_of(KDRV_NET_JOB_HTTP_CLOSE, from),
-                                   "the close went out over the client's stop");
-    job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
-    TEST_ASSERT_EQUAL_UINT(stop + 1U, s_nreq);
-    assert_ended("channel", from);
-    net_done();
-
-    /* Three network errors in a row; an answer in between starts the count over. */
-    stream_fresh();
-    from = s_nreq;
-    stream_ask(2U, 60U);
-    frame_lands(1000U);
-    job_done_http(KODE_ERROR);
-    ms(500U);
-    frame_lands(1000U);
-    job_done_http(KODE_TIMEOUT);
-    ms(500U);
-    frame_lands(1000U);
-    frame_taken();
-    ms(500U);
-    frame_lands(1000U);
-    job_done_http(KODE_ERROR);
-    ms(500U);
-    frame_lands(1000U);
-    http_reply(0U, "");   /* a status line never came */
-    TEST_ASSERT_EQUAL_UINT(0U, logged_count("stream ended"));
-    ms(500U);
-    frame_lands(1000U);
-    job_done_http(KODE_ERROR);
-    assert_ended("network", from);
-    net_done();
-}
-
-TEST_CASE("a 429 drops that frame and the stream goes on", "[net_ao][shot]")
-{
-    ChannelStateEvt st;
-
-    stream_fresh();
-    stream_ask(2U, 60U);
-    (void)spied();
-    frame_lands(1000U);
-    http_reply(429U, "{\"error\":\"slow_down\"}");
-    ms(500U);
-    frame_lands(1000U);
-    frame_taken();
-
-    /* A 429 is an answer: two network errors after it are not three. */
-    ms(500U);
-    frame_lands(1000U);
-    job_done_http(KODE_ERROR);
-    ms(500U);
-    frame_lands(1000U);
-    http_reply(429U, "{\"error\":\"slow_down\"}");
-    ms(500U);
-    frame_lands(1000U);
-    job_done_http(KODE_ERROR);
-    ms(500U);
-    frame_lands(1000U);
-    job_done_http(KODE_ERROR);
-
-    TEST_ASSERT_EQUAL_UINT(0U, logged_count("stream ended"));
-    st = chan_now();
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_STREAM, st.shot);
-    TEST_ASSERT_EQUAL_UINT32(1U, st.shot_sent);
-    ms(500U);
-    TEST_ASSERT_EQUAL_UINT(1U, display_asks());
-
-    net_done();
-}
-
-TEST_CASE("a busy codec or a frame too big skips that frame and the stream goes on",
-          "[net_ao][shot]")
-{
-    ChannelStateEvt st;
-    unsigned        from;
-
-    stream_fresh();
-    from = s_nreq;
-    stream_ask(2U, 60U);
-    (void)spied();
-
-    /* The mirror holds the codec: nothing lent, nothing sent. */
-    TEST_ASSERT_EQUAL_UINT(1U, display_asks());
-    display_answer(KODE_DENIED, 0U);
-    TEST_ASSERT_EQUAL_INT(0, (int)display_take(NULL, 0U));
-    TEST_ASSERT_EQUAL_UINT(0U, jobs_of(KDRV_NET_JOB_HTTP_PUT, from));
-
-    /* A very busy screen, past KSHOT_JPEG_CAP. */
-    ms(500U);
-    TEST_ASSERT_EQUAL_UINT(1U, display_asks());
-    display_answer(KODE_ERROR, 0U);
-    TEST_ASSERT_EQUAL_UINT(0U, jobs_of(KDRV_NET_JOB_HTTP_PUT, from));
-
-    /* A display that does not answer at all: the frame is given up. */
-    ms(500U);
-    TEST_ASSERT_EQUAL_UINT(1U, display_asks());
-    ms(2000U);
-    TEST_ASSERT_TRUE(logged("the display did not answer"));
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, display_asks(),
-                                   "the next frame did not follow the lost one");
-    display_answer(KODE_OK, 1000U);
-    display_drain();
-    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_HTTP_PUT, last_job());
-    frame_taken();
-
-    TEST_ASSERT_EQUAL_UINT(0U, logged_count("stream ended"));
-    st = chan_now();
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_STREAM, st.shot);
-    TEST_ASSERT_EQUAL_UINT32(1U, st.shot_sent);
-
-    /* A second frame the display never answers: skipped, not said again. */
-    ms(500U);
-    TEST_ASSERT_EQUAL_UINT(1U, display_asks());
-    ms(2000U);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, logged_count("the display did not answer"),
-                                   "a per-frame warning was said twice in a stream");
-    (void)display_asks();
-
-    /* The end says how many went nowhere: busy, too big, two lost. */
-    go_offline();
-    TEST_ASSERT_TRUE(logged("shot: stream ended (channel): 1 frames in "));
-    TEST_ASSERT_TRUE(logged(" fps, 4 skipped"));
-
-    net_done();
-}
-
-TEST_CASE("the channel renewing mid-stream gives the next frame the new token "
-          "and shots", "[net_ao][shot]")
-{
-    static char  answer[1000];
-    IdSignReqEvt sq;
-    char         jwt[400];
-    unsigned     mark;
-
-    stream_fresh();
-    ms(500U);              /* the frames fall half a second off the renewal */
-    stream_ask(1U, 300U);
-    (void)spied();
-    radio_drain();         /* the fast mode's request */
-
-    /* Frames at 0.5 s, 1.5 s ... 119.5 s; the last one's PUT stays out. */
-    for ( unsigned i = 0U; 120U > i; i++ )
-    {
-        frame_lands(500U);
-        if ( 119U > i )
-        {
-            frame_taken();
-            ms(1000U);
-        }
-    }
-    mark = s_nreq;
-
-    /* 120 s: the renewal's challenge finds the worker taken, and polls. */
-    ms(600U);
-    TEST_ASSERT_EQUAL_UINT(0U, jobs_of(KDRV_NET_JOB_HTTP_POST, mark));
-    ms(500U);              /* a tick at 120.5 s: the frame is owed */
-    TEST_ASSERT_EQUAL_UINT(0U, display_asks());
-    frame_taken();         /* the worker is free, but the channel waits for it */
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, display_asks(),
-                                   "a frame took the worker the renewal waits for");
-    ms(250U);
-    TEST_ASSERT_EQUAL_UINT(1U, jobs_of(KDRV_NET_JOB_HTTP_POST, mark));
-    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_HTTP_POST, last_job());
-    TEST_ASSERT_EQUAL_UINT(0U, display_asks());
-
-    /* The challenge's answer: the C5 signs, and meanwhile the owed frame goes. */
-    http_reply(200U, "{\"nonce\":\"v1.connect.second\"}");
-    frame_lands(500U);
-    TEST_ASSERT_EQUAL_INT(ID_SIGN_REQ_SIG, (int)radio_take(&sq, sizeof(sq)));
-    answer_sign((uint8_t)KODE_ST_OK, 70U);   /* the connect waits for that PUT */
-    frame_taken();
-    ms(250U);              /* 121.1 s: the connect's poll finds the worker free */
-    TEST_ASSERT_EQUAL_UINT(2U, jobs_of(KDRV_NET_JOB_HTTP_POST, mark));
-    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_HTTP_POST, last_job());
-    TEST_ASSERT_EQUAL_UINT(0U, display_asks());
-
-    /* A new session, with a new token and a new link. */
-    s_token_fill = 'y';
-    s_shots_link = SHOT_LINK2;
-    s_drv_state  = KDRV_MQTT_UP;
-    connect_answer(answer, sizeof(answer));
-    http_reply(200U, answer);
-    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_MQTT_STOP, last_job());
-    job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
-    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_MQTT_START, last_job());
-    job_done(KDRV_NET_JOB_MQTT_START, KODE_OK);
-    mqtt_link(KDRV_NET_MQTT_CONNECTED);
-    TEST_ASSERT_EQUAL_UINT(0U, display_asks());
-    ms(400U);              /* 121.5 s: the next tick */
-    frame_lands(500U);
-
-    TEST_ASSERT_EQUAL_STRING(SHOT_LINK2 SHOT_TOKEN, s_put.url);
-    (void)memset(jwt, 'y', 379U);
-    jwt[379] = '\0';
-    TEST_ASSERT_EQUAL_STRING(jwt, s_put.bearer);
-    frame_taken();
-    TEST_ASSERT_EQUAL_UINT(0U, logged_count("stream ended"));
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_STREAM, chan_now().shot);
-    ms(1000U);
-    frame_lands(500U);
-    TEST_ASSERT_EQUAL_STRING(SHOT_LINK2 SHOT_TOKEN, s_put.url);
-
-    net_done();
-}
-
-TEST_CASE("a new order replaces a running stream: close first, then the new "
-          "first PUT", "[net_ao][shot]")
-{
-    spied_t       s;
-    NetShotRspEvt r;
-    unsigned      mark;
-
-    stream_fresh();
-    stream_ask(2U, 60U);
-    (void)spied();
-    frame_lands(800U);     /* the old stream's PUT is out */
-    mark = s_nreq;
-
-    /* Another stream, on another link. */
-    net_shot_request(ao_spy(), "NEWtoken_2", 4U, 30U);
-    (void)net_settle();
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT(1U, s.answers);
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_STREAM, s.last.result);
-    TEST_ASSERT_EQUAL_UINT8(4U, s.last.fps);
-    TEST_ASSERT_EQUAL_UINT16(30U, s.last.secs);
-    TEST_ASSERT_EQUAL_UINT(1U, logged_count("shot: stream ended (replaced)"));
-    TEST_ASSERT_EQUAL_UINT(mark, s_nreq);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, display_asks(), "a frame over the old PUT");
-
-    frame_taken();         /* the old PUT's answer: nobody's */
-    TEST_ASSERT_TRUE(logged("dropped"));
-    TEST_ASSERT_EQUAL_UINT(mark + 1U, s_nreq);
-    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_HTTP_CLOSE, last_job());
-    TEST_ASSERT_EQUAL_UINT(0U, display_asks());
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, s.answers, "the late answer was answered");
-
-    job_done_http(KODE_OK);   /* the close is done */
-    frame_lands(800U);
-    TEST_ASSERT_EQUAL_UINT(mark + 2U, s_nreq);
-    TEST_ASSERT_TRUE(s_job_keep[mark + 1U]);
-    TEST_ASSERT_EQUAL_STRING(SHOT_LINK "NEWtoken_2", s_put.url);
-    frame_taken();
-
-    /* A capture replaces it too, and waits for the close the same way. */
-    ms(250U);
-    frame_lands(800U);
-    mark = s_nreq;
-    shot_ask(SHOT_TOKEN);
-    TEST_ASSERT_EQUAL_UINT(2U, logged_count("shot: stream ended (replaced)"));
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_ONE, chan_now().shot);
-    TEST_ASSERT_EQUAL_UINT(0U, display_asks());
-    frame_taken();
-    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_HTTP_CLOSE, last_job());
-    TEST_ASSERT_EQUAL_UINT(0U, display_asks());
-    job_done_http(KODE_OK);
-    TEST_ASSERT_EQUAL_UINT(1U, display_asks());
-    display_answer(KODE_OK, 900U);
-    display_drain();
-    TEST_ASSERT_EQUAL_UINT(mark + 2U, s_nreq);
-    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_HTTP_PUT, last_job());
-    TEST_ASSERT_FALSE(s_job_keep[mark + 1U]);
-    TEST_ASSERT_EQUAL_STRING(SHOT_LINK SHOT_TOKEN, s_put.url);
-    http_reply(201U, "{\"ok\":true,\"id\":\"one\",\"seq\":1}");
-    TEST_ASSERT_EQUAL_UINT(1U, shot_answers(&r));
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_OK, r.result);
-    TEST_ASSERT_EQUAL_UINT32(900U, r.bytes);
-
-    net_done();
-}
-
-TEST_CASE("the stream holds the fast mode and lets it go when it ends",
-          "[net_ao][shot]")
-{
-    fast_posts_t f;
-
-    stream_fresh();
-    fast_idle();
-    stream_ask(1U, 50U);
-    (void)spied();
-    f = radio_fast_posts();
-    TEST_ASSERT_EQUAL_UINT(1U, f.on);
-    TEST_ASSERT_EQUAL_UINT(0U, f.off);
-
-    /* 50 frames, one a second: each holds the fast mode 60 s more. */
-    for ( unsigned i = 0U; 50U > i; i++ )
-    {
-        frame_lands(1000U);
-        frame_taken();
-        ms(1000U);
-    }
-    TEST_ASSERT_EQUAL_UINT(1U, logged_count("shot: stream ended (time)"));
-    job_done_http(KODE_OK);   /* the stream's close */
-    f = radio_fast_posts();
-    TEST_ASSERT_EQUAL_UINT(0U, f.on);
-    TEST_ASSERT_EQUAL_UINT(0U, f.off);
-    TEST_ASSERT_TRUE(chan_now().fast);
-
-    /* The last frame went at 49 s: held until 109 s, not 60 s. */
-    ms(58000U);
-    f = radio_fast_posts();
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, f.off, "the hold was not moved by the frames");
-    ms(2000U);
-    f = radio_fast_posts();
-    TEST_ASSERT_EQUAL_UINT(1U, f.off);
-    TEST_ASSERT_FALSE(chan_now().fast);
-
-    net_done();
-}
-
-TEST_CASE("channel_info's state carries shot, sent, fps and left",
-          "[net_ao][shot]")
-{
-    ChannelStateEvt st;
-    spied_t         s;
-    NetShotRspEvt   r;
-
-    stream_fresh();
-    st = chan_now();
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_IDLE, st.shot);
-    TEST_ASSERT_EQUAL_UINT32(0U, st.shot_sent);
-    TEST_ASSERT_EQUAL_UINT16(0U, st.shot_fps_x10);
-    TEST_ASSERT_EQUAL_UINT32(0U, st.shot_left_s);
-
-    stream_ask(2U, 10U);
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s.states, "the start was not published");
-
-    for ( unsigned i = 0U; 4U > i; i++ )
-    {
-        frame_lands(1000U);
-        frame_taken();
-        ms(500U);
-    }
-    frame_lands(1000U);
-    frame_taken();         /* 5 frames by 2 s */
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, s.states, "a frame was published");
-    st = chan_now();
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_STREAM, st.shot);
-    TEST_ASSERT_EQUAL_UINT32(5U, st.shot_sent);
-    TEST_ASSERT_EQUAL_UINT16(25U, st.shot_fps_x10);
-    TEST_ASSERT_EQUAL_UINT32(8U, st.shot_left_s);
-
-    for ( unsigned i = 0U; 15U > i; i++ )
-    {
-        ms(500U);
-        frame_lands(1000U);
-        frame_taken();
-    }
-    ms(500U);              /* 10 s: the end */
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s.states, "the end was not published once");
-    TEST_ASSERT_TRUE(logged("shot: stream ended (time): 20 frames in 10 s, 2.0 fps, "
-                            "0 skipped"));
-
-    /* After it, the last stream's numbers. */
-    st = chan_now();
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_IDLE, st.shot);
-    TEST_ASSERT_EQUAL_UINT32(20U, st.shot_sent);
-    TEST_ASSERT_EQUAL_UINT16(20U, st.shot_fps_x10);
-    TEST_ASSERT_EQUAL_UINT32(0U, st.shot_left_s);
-
-    /* A capture reads `one` while it runs. */
-    job_done_http(KODE_OK);   /* the stream's close */
-    shot_ask(SHOT_TOKEN);
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_ONE, chan_now().shot);
-    TEST_ASSERT_EQUAL_UINT(1U, display_asks());
-    display_answer(KODE_OK, 900U);
-    display_drain();
-    http_reply(201U, "{\"ok\":true,\"id\":\"one\",\"seq\":1}");
-    TEST_ASSERT_EQUAL_UINT(1U, shot_answers(&r));
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_IDLE, chan_now().shot);
-
-    net_done();
-}
-
-TEST_CASE("a display that cannot encode ends the stream with display, closes "
-          "and lets the fast mode go", "[net_ao][shot]")
-{
-    fast_posts_t f;
-    unsigned     from;
-
-    stream_fresh();
-    fast_idle();
-    from = s_nreq;
-    stream_ask(2U, 300U);
-    (void)spied();
-    TEST_ASSERT_EQUAL_UINT(1U, radio_fast_posts().on);
-
-    /* No codec, no framebuffer or no PSRAM: it will not change this boot. */
-    TEST_ASSERT_EQUAL_UINT(1U, display_asks());
-    display_answer(KODE_NO_RESOURCES, 0U);
-    TEST_ASSERT_TRUE(logged("shot: stream ended (display): 0 frames in "));
-    ms(10U);               /* the close, on the next tick */
-    assert_ended("display", from);
-    TEST_ASSERT_EQUAL_UINT(0U, jobs_of(KDRV_NET_JOB_HTTP_PUT, from));
-    ms(1000U);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, display_asks(), "the ended stream asked again");
-    job_done_http(KODE_OK);   /* the stream's close */
-
-    /* The fast mode is the hold's to end, 60 s after the frame that asked. */
-    ms(57000U);
-    f = radio_fast_posts();
-    TEST_ASSERT_EQUAL_UINT(0U, f.off);
-    ms(3000U);
-    f = radio_fast_posts();
-    TEST_ASSERT_EQUAL_UINT(1U, f.off);
-
-    net_done();
-}
-
-TEST_CASE("any 2xx is a frame or a capture taken; a 5xx is a network error",
-          "[net_ao][shot]")
-{
-    NetShotRspEvt r;
-    unsigned      from;
-
-    stream_fresh();
-    from = s_nreq;
-    stream_ask(2U, 60U);
-    (void)spied();
-    frame_lands(1000U);
-    http_reply(200U, "{\"ok\":true}");
-    ms(500U);
-    frame_lands(1000U);
-    http_reply(204U, "");
-    TEST_ASSERT_EQUAL_UINT32(2U, chan_now().shot_sent);
-
-    /* Three server errors in a row are three network errors. */
-    for ( unsigned i = 0U; 3U > i; i++ )
-    {
-        ms(500U);
-        frame_lands(1000U);
-        http_reply(503U, "{\"error\":\"later\"}");
-    }
-    assert_ended("network", from);
-    TEST_ASSERT_TRUE(logged("shot: stream ended (network): 2 frames in "));
-    job_done_http(KODE_OK);   /* the close */
-
-    /* A capture answered 200 is a capture taken. */
-    shot_to_put(700U);
-    http_reply(200U, "{\"ok\":true,\"id\":\"c2\",\"seq\":7}");
-    TEST_ASSERT_EQUAL_UINT(1U, shot_answers(&r));
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_OK, r.result);
-    TEST_ASSERT_EQUAL_UINT16(200U, r.http);
-    TEST_ASSERT_EQUAL_STRING("c2", r.id);
-    TEST_ASSERT_EQUAL_UINT32(7U, r.seq);
-
-    net_done();
-}
-
-TEST_CASE("a frame that lands while a channel step polls for the worker is not "
-          "PUT, and the step gets the worker", "[net_ao][shot]")
-{
-    unsigned mark;
-
-    stream_fresh();
-    ms(500U);
-    stream_ask(1U, 300U);
-    (void)spied();
-    radio_drain();
-
-    /* Frames at 0.5 s ... 118.5 s; the one at 119.5 s stays at the display. */
-    for ( unsigned i = 0U; 119U > i; i++ )
-    {
-        frame_lands(500U);
-        frame_taken();
-        ms(1000U);
-    }
-    ms(100U);
-    net_http_get_request("http://example.invalid/");   /* somebody's job */
-    (void)net_settle();
-    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_HTTP_GET, last_job());
-    mark = s_nreq;
-
-    ms(500U);              /* 120.1 s: the renewal finds the worker taken */
-    TEST_ASSERT_EQUAL_UINT(0U, jobs_of(KDRV_NET_JOB_HTTP_POST, mark));
-    http_reply(200U, "fine");   /* the GET is done; the challenge still polls */
-    ao_spy_drain();
-
-    TEST_ASSERT_EQUAL_UINT(1U, display_asks());
-    display_answer(KODE_OK, 500U);
-    TEST_ASSERT_EQUAL_INT_MESSAGE(DISPLAY_SHOT_END_SIG, (int)display_take(NULL, 0U),
-                                  "the frame was not given back");
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, jobs_of(KDRV_NET_JOB_HTTP_PUT, mark),
-                                   "a frame took the worker the renewal polls for");
-    TEST_ASSERT_EQUAL_UINT(mark, s_nreq);
-
-    ms(250U);              /* the poll: the challenge goes out */
-    TEST_ASSERT_EQUAL_UINT(1U, jobs_of(KDRV_NET_JOB_HTTP_POST, mark));
-    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_HTTP_POST, last_job());
-    TEST_ASSERT_EQUAL_UINT(0U, logged_count("stream ended"));
-
-    net_done();
-}
-
-TEST_CASE("a leave mid-stream ends it with channel, and the client's stop goes "
-          "before the close", "[net_ao][shot]")
-{
-    unsigned from;
-    unsigned stop;
-
-    stream_fresh();
-    qf_support_give_queue(AO_Boot);
-    (void)boot_left_taken();
-    s_drv_state = KDRV_MQTT_UP;
-    from = s_nreq;
-    stream_ask(2U, 60U);
-    (void)spied();
-    frame_lands(1000U);    /* its PUT is out when the leave comes */
-
-    leave_ask();
-    TEST_ASSERT_EQUAL_UINT(1U, logged_count("shot: stream ended (channel)"));
-    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_NET_JOB_HTTP_PUT, last_job(),
-                                  "something went over the PUT in flight");
-    ms(20U);
-    TEST_ASSERT_EQUAL_UINT(0U, jobs_of(KDRV_NET_JOB_HTTP_CLOSE, from));
-
-    frame_taken();         /* the stale PUT: the owed stop takes the worker */
-    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_MQTT_STOP, last_job());
-    stop = s_nreq;
-    TEST_ASSERT_EQUAL_UINT(0U, jobs_of(KDRV_NET_JOB_HTTP_CLOSE, from));
-    job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
-    TEST_ASSERT_EQUAL_UINT(1U, boot_left_taken());
-    TEST_ASSERT_EQUAL_UINT(stop + 1U, s_nreq);
-    assert_ended("channel", from);
-
-    net_done();
-}
-
-TEST_CASE("a stream that ends while its frame is at the display gives the late "
-          "frame back and sends nothing", "[net_ao][shot]")
-{
-    unsigned from;
-
-    stream_fresh();
-    from = s_nreq;
-    stream_ask(2U, 60U);
-    (void)spied();
-    TEST_ASSERT_EQUAL_UINT(1U, display_asks());   /* at the display */
-
-    go_offline();
-    TEST_ASSERT_EQUAL_UINT(1U, logged_count("shot: stream ended (channel)"));
-    display_answer(KODE_OK, 1000U);
-    TEST_ASSERT_EQUAL_INT_MESSAGE(DISPLAY_SHOT_END_SIG, (int)display_take(NULL, 0U),
-                                  "the late frame was never given back");
-    TEST_ASSERT_EQUAL_UINT(0U, jobs_of(KDRV_NET_JOB_HTTP_PUT, from));
-    TEST_ASSERT_EQUAL_UINT(0U, s_nput);
-
-    net_done();
-}
-
-/** @brief Ask AO_Net to stop the uploads, answered to the spy. */
-static void stream_stop(void)
-{
-    net_shot_stop_request(ao_spy());
-    (void)net_settle();
-}
-
-TEST_CASE("a stop ends a running stream with stopped and answers it; its PUT "
-          "out is dropped and the close follows", "[net_ao][shot]")
-{
-    spied_t  s;
-    unsigned from;
-    unsigned mark;
-
-    stream_fresh();
-    from = s_nreq;
-    stream_ask(2U, 60U);
-    (void)spied();
-    frame_lands(800U);     /* its PUT is out */
-    mark = s_nreq;
-
-    stream_stop();
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT(1U, s.answers);
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_STOPPED, s.last.result);
-    TEST_ASSERT_EQUAL_UINT(1U, logged_count("shot: stream ended (stopped)"));
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_IDLE, chan_now().shot);
-    TEST_ASSERT_EQUAL_UINT(mark, s_nreq);   /* the worker still has the PUT */
-
-    frame_taken();         /* its answer is nobody's */
-    TEST_ASSERT_TRUE(logged("dropped"));
-    assert_ended("stopped", from);
-    job_done_http(KODE_OK);
-    ms(1000U);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, display_asks(), "a frame after the stop");
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, s.answers, "the stop was answered twice");
-
-    net_done();
-}
-
-TEST_CASE("a stop between frames closes the stream's connection on the next "
-          "tick", "[net_ao][shot]")
-{
-    spied_t  s;
-    unsigned from;
-
-    stream_fresh();
-    from = s_nreq;
-    stream_ask(2U, 60U);
-    (void)spied();
-    frame_lands(800U);
-    frame_taken();         /* nothing out now */
-
-    stream_stop();
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_STOPPED, s.last.result);
-    ms(10U);
-    assert_ended("stopped", from);
-    job_done_http(KODE_OK);
-    ms(1000U);
-    TEST_ASSERT_EQUAL_UINT(0U, display_asks());
-
-    net_done();
-}
-
-TEST_CASE("a stop with no stream running is refused and touches a capture in "
-          "hand not at all", "[net_ao][shot]")
-{
-    spied_t  s;
-    unsigned from;
-
-    /* Nothing runs. */
-    stream_fresh();
-    from = s_nreq;
-    stream_stop();
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT(1U, s.answers);
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_NO_STREAM, s.last.result);
-    TEST_ASSERT_EQUAL_UINT(from, s_nreq);
-    TEST_ASSERT_EQUAL_UINT(0U, logged_count("stream ended"));
-
-    /* A capture at the display: not a stream, so it goes on. */
-    shot_ask(SHOT_TOKEN);
-    TEST_ASSERT_EQUAL_UINT(1U, display_asks());
-    stream_stop();
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT(1U, s.answers);
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_NO_STREAM, s.last.result);
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_ONE, chan_now().shot);
-    display_answer(KODE_OK, 900U);
-    display_drain();
-    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_HTTP_PUT, last_job());
-    http_reply(201U, "{\"ok\":true,\"id\":\"one\",\"seq\":1}");
-    s = spied();
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_OK, s.last.result);
 
     net_done();
 }
@@ -8256,31 +7356,6 @@ TEST_CASE("a PUT that outlasts its guard answers the capture with no answer, "
     http_reply(201U, "{\"ok\":true,\"id\":\"a\",\"seq\":1}");
     TEST_ASSERT_EQUAL_UINT(1U, shot_answers(&r));
     TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_OK, r.result);
-
-    net_done();
-}
-
-TEST_CASE("a stream's PUT that outlasts its guard costs the frame, not the "
-          "stream", "[net_ao][shot]")
-{
-    unsigned from;
-
-    stream_fresh();
-    from = s_nreq;
-    stream_ask(1U, 300U);
-    (void)spied();
-
-    frame_lands(20000U);
-    secs(GUARD_STEPS(KODE_NET_GUARD_MS) / 100U + 1U);
-    TEST_ASSERT_EQUAL_UINT8_MESSAGE((uint8_t)KSHOT_STREAM, chan_now().shot,
-        "one frame lost to the guard ended the stream");
-    TEST_ASSERT_EQUAL_UINT(0U, logged_count("stream ended"));
-
-    s_nforget = 0U;
-    frame_taken();   /* the late end of the PUT */
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_nforget,
-        "the late answer was left in the driver");
-    TEST_ASSERT_EQUAL_UINT(1U, jobs_of(KDRV_NET_JOB_HTTP_PUT, from));
 
     net_done();
 }
@@ -8635,7 +7710,6 @@ TEST_CASE("test_the_dump_goes_to_the_link_under_its_name: the bytes read, as "
     TEST_ASSERT_EQUAL_STRING(jwt, s_put.bearer);
     TEST_ASSERT_EQUAL_UINT(DUMP_LEN, s_put.len);
     TEST_ASSERT_TRUE_MESSAGE(put_holds_the_dump(), "the body is not the dump read");
-    TEST_ASSERT_FALSE(req_at(s_nreq - 1U)->keep);
     TEST_ASSERT_EQUAL_UINT_MESSAGE(fake_psram_alloc_count() - taken,
                                    fake_psram_free_count() - freed,
                                    "the dump's buffer outlived the copy kdrv_net took");
@@ -8972,7 +8046,7 @@ TEST_CASE("test_an_answer_that_finds_no_room_is_lost_with_a_warning: no "
 }
 
 TEST_CASE("test_a_request_while_an_upload_runs_answers_busy: a dump, a "
-          "capture, a stream or another job", "[net_ao][dump]")
+          "capture or another job", "[net_ao][dump]")
 {
     NetDumpRspEvt     r;
     NetShotRspEvt     sr;
@@ -9018,14 +8092,6 @@ TEST_CASE("test_a_request_while_an_upload_runs_answers_busy: a dump, a "
     TEST_ASSERT_EQUAL_UINT8((uint8_t)KDUMP_R_BUSY, r.result);
     http_reply(200U, "fine");
     ao_spy_drain();
-
-    /* A stream under way. */
-    stream_ask(1U, 300U);
-    ao_spy_drain();
-    display_drain();
-    dump_ask();
-    TEST_ASSERT_EQUAL_UINT(1U, dump_answers(&r));
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KDUMP_R_BUSY, r.result);
 
     TEST_ASSERT_EQUAL_UINT(1U, s_dump.reads);
     TEST_ASSERT_EQUAL_UINT(1U, s_dump.erases);
@@ -9144,15 +8210,13 @@ typedef struct {
 } refused_put_t;
 
 TEST_CASE("test_a_put_the_worker_refuses_leaves_no_copy_in_kdrv_net: a "
-          "capture, a stream's frame and a dump", "[net_ao][dump][shot]")
+          "capture and a dump", "[net_ao][dump][shot]")
 {
     refused_put_t     capture;
-    refused_put_t     frame;
     refused_put_t     dump;
     DisplayShotReqEvt q;
     NetShotRspEvt     sr;
     NetDumpRspEvt     dr;
-    spied_t           s;
 
     /* A capture: prepared, then the worker will not take its PUT. */
     shot_fresh();
@@ -9169,20 +8233,6 @@ TEST_CASE("test_a_put_the_worker_refuses_leaves_no_copy_in_kdrv_net: a "
     capture.result  = sr.result;
     net_done();
 
-    /* A stream's frame: the same refusal costs the frame alone. */
-    stream_fresh();
-    stream_ask(2U, 60U);
-    (void)spied();
-    (void)display_take(&q, sizeof(q));
-    s_nforget = 0U;
-    fake_khal_worker_refuse_for(WORKER_NAME, true);
-    display_answer(KODE_OK, 1000U);
-    fake_khal_worker_refuse_for(WORKER_NAME, false);
-    frame.forgets = s_nforget;
-    s             = spied();
-    frame.answers = s.answers;
-    net_done();
-
     /* A dump. */
     dump_up();
     s_nforget = 0U;
@@ -9197,8 +8247,6 @@ TEST_CASE("test_a_put_the_worker_refuses_leaves_no_copy_in_kdrv_net: a "
     TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, capture.forgets, "a capture's copy stayed in kdrv_net");
     TEST_ASSERT_EQUAL_UINT(1U, capture.answers);
     TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_BUSY, capture.result);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, frame.forgets, "a frame's copy stayed in kdrv_net");
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, frame.answers, "a skipped frame ended the stream");
     TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, dump.forgets, "a dump's copy stayed in kdrv_net");
     TEST_ASSERT_EQUAL_UINT(1U, dump.answers);
     TEST_ASSERT_EQUAL_UINT8((uint8_t)KDUMP_R_BUSY, dump.result);

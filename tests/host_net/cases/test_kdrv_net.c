@@ -470,6 +470,17 @@ static uint32_t s_xchg_read_ms;     /**< How long each read waits. */
 static int      s_xchg_read_bytes;  /**< What each read hands back. */
 static int      s_xchg_reads;       /**< Reads the case allows; one more fails it. */
 
+static esp_http_client_handle_t s_xchg_client;   /**< The client init hands out. */
+
+/** @brief Stands in for init: the client is made with the whole budget. */
+static esp_http_client_handle_t xchg_init(const esp_http_client_config_t *cfg,
+                                          int num_calls)
+{
+    (void)num_calls;
+    TEST_ASSERT_EQUAL_INT((int)XCHG_BUDGET_MS, cfg->timeout_ms);
+    return s_xchg_client;
+}
+
 /** @brief Stands in for the connect: it takes its time and succeeds. */
 static esp_err_t xchg_open(esp_http_client_handle_t client, int write_len,
                            int num_calls)
@@ -506,7 +517,8 @@ static void xchg_start(esp_http_client_handle_t h)
     time_stub_set_ms(XCHG_T0_MS);
     log_stub_forget();
     Mockesp_http_client_Init();
-    esp_http_client_init_ExpectAnyArgsAndReturn(h);
+    s_xchg_client = h;
+    esp_http_client_init_Stub(xchg_init);
     esp_http_client_open_Stub(xchg_open);
 }
 
@@ -529,7 +541,6 @@ TEST_CASE("a GET whose body stops after some bytes ends when its budget is spent
     s_xchg_reads      = 1;
 
     xchg_start(h);
-    esp_http_client_set_timeout_ms_ExpectAndReturn(h, 15000, ESP_OK);
     esp_http_client_set_timeout_ms_ExpectAndReturn(h, 14000, ESP_OK);
     esp_http_client_fetch_headers_Stub(xchg_headers);
     esp_http_client_get_status_code_ExpectAndReturn(h, 200);
@@ -570,7 +581,6 @@ TEST_CASE("a body that comes too slowly gives each read only what is left",
 
     xchg_start(h);
     esp_http_client_set_timeout_ms_ExpectAndReturn(h, 15000, ESP_OK);
-    esp_http_client_set_timeout_ms_ExpectAndReturn(h, 15000, ESP_OK);
     esp_http_client_fetch_headers_Stub(xchg_headers);
     esp_http_client_get_status_code_ExpectAndReturn(h, 200);
     esp_http_client_set_timeout_ms_ExpectAndReturn(h, 15000, ESP_OK);
@@ -602,7 +612,6 @@ TEST_CASE("a GET whose connect spent the budget waits for no headers",
     s_xchg_open_ms = XCHG_BUDGET_MS;
 
     xchg_start(h);
-    esp_http_client_set_timeout_ms_ExpectAndReturn(h, 15000, ESP_OK);
     esp_http_client_get_and_clear_last_tls_error_ExpectAnyArgsAndReturn(ESP_FAIL);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
 
@@ -629,7 +638,6 @@ TEST_CASE("a POST whose connect spent the budget writes no body", "[kdrv_net]")
     xchg_start(h);
     esp_http_client_set_header_ExpectAndReturn(h, "Content-Type",
                                                "application/json", ESP_OK);
-    esp_http_client_set_timeout_ms_ExpectAndReturn(h, 15000, ESP_OK);
     esp_http_client_get_and_clear_last_tls_error_ExpectAnyArgsAndReturn(ESP_FAIL);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
 
@@ -649,7 +657,6 @@ TEST_CASE("a POST whose connect spent the budget writes no body", "[kdrv_net]")
  * job. Every case below sets them again, because the bearer is wiped once the
  * job is done. */
 #define PUT_URL        "https://api.example.invalid/kodes/X/shots/up/tok"
-#define PUT_OTHER_URL  "https://api.example.invalid/kodes/Y/shots/up/tok"
 #define PUT_TYPE       "image/jpeg"
 #define PUT_BEARER     "abc"
 #define PUT_BODY_LEN   300U
@@ -663,7 +670,6 @@ static kode_status_t           s_rc;          /**< What the last job answered. *
 static int                     s_put_token;
 static uint8_t                 s_put_body[PUT_BODY_LEN];
 static const char              s_put_answer[] = "{\"ok\":true,\"id\":\"x\",\"seq\":1}";
-static esp_http_client_handle_t s_put_h2;
 
 /** What the init stub saw. */
 static struct {
@@ -712,46 +718,24 @@ static void put_expect_answer(esp_http_client_handle_t h, int status)
 }
 
 /** @brief The two headers a PUT sets, every time. */
-static void put_expect_headers_for(esp_http_client_handle_t h,
-                                   const char *authorization)
+static void put_expect_headers(esp_http_client_handle_t h)
 {
     esp_http_client_set_header_ExpectAndReturn(h, "Content-Type", PUT_TYPE, ESP_OK);
     esp_http_client_set_header_ExpectAndReturn(h, "Authorization",
-                                               authorization, ESP_OK);
+                                               "Bearer " PUT_BEARER, ESP_OK);
 }
 
-static void put_expect_headers(esp_http_client_handle_t h)
-{
-    put_expect_headers_for(h, "Bearer " PUT_BEARER);
-}
-
-/** @brief Prepare with @p bearer, run the job. */
-static void put_run_with(const char *url, bool keep, const char *bearer)
+/** @brief Prepare a PUT with the usual bearer, run the job. */
+static void put_run(const char *url)
 {
     kdrv_net_req_t req;
 
     TEST_ASSERT_EQUAL_INT(KODE_OK,
         kdrv_net_http_put_prepare(url, s_put_body, PUT_BODY_LEN, PUT_TYPE,
-                                  bearer));
+                                  PUT_BEARER));
     (void)memset(&req, 0, sizeof(req));
     req.type = KDRV_NET_JOB_HTTP_PUT;
-    req.keep = keep;
 
-    s_rc = kdrv_net_run(&req);
-}
-
-/** @brief Prepare with the usual bearer, run the job. */
-static void put_run(const char *url, bool keep)
-{
-    put_run_with(url, keep, PUT_BEARER);
-}
-
-static void put_close_run(void)
-{
-    kdrv_net_req_t req;
-
-    (void)memset(&req, 0, sizeof(req));
-    req.type = KDRV_NET_JOB_HTTP_CLOSE;
     s_rc = kdrv_net_run(&req);
 }
 
@@ -882,7 +866,7 @@ TEST_CASE("a PUT sends the body with its type and the bearer, and follows no "
     esp_http_client_close_ExpectAndReturn(h, ESP_OK);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
 
-    put_run(PUT_URL, false);
+    put_run(PUT_URL);
 
     TEST_ASSERT_EQUAL_UINT(1U, s_init_seen.calls);
     TEST_ASSERT_EQUAL_INT((int)HTTP_METHOD_PUT, s_init_seen.method);
@@ -898,243 +882,6 @@ TEST_CASE("a PUT sends the body with its type and the bearer, and follows no "
     TEST_ASSERT_EQUAL_UINT32(sizeof(s_put_answer) - 1U,
                              kdrv_net_http_body(0U, got, sizeof(got)));
     TEST_ASSERT_EQUAL_MEMORY(s_put_answer, got, sizeof(s_put_answer) - 1U);
-
-    Mockesp_http_client_Verify();
-    Mockesp_http_client_Destroy();
-}
-
-TEST_CASE("a kept PUT leaves the handle open and the next PUT to the same URL "
-          "reuses it", "[kdrv_net]")
-{
-    esp_http_client_handle_t const h = (esp_http_client_handle_t)&s_put_token;
-
-    (void)memset(s_put_body, 0x5A, sizeof(s_put_body));
-    (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
-    s_init_seen.hand_out = h;
-
-    exchange_mock_init();
-
-    /* First: opened, answered, and NOT closed. */
-    esp_http_client_init_Stub(put_init_stub);
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    esp_http_client_write_Stub(put_write_checked);
-    put_expect_answer(h, 201);
-    esp_http_client_is_persistent_connection_ExpectAndReturn(h, true);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    TEST_ASSERT_EQUAL_UINT(1U, s_init_seen.calls);
-
-    /* Second, same URL: the same handle, no init, no set_url - the headers
-     * are set again, because the bearer may have been renewed in between. */
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h, 201);
-    esp_http_client_is_persistent_connection_ExpectAndReturn(h, true);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_init_seen.calls,
-        "a second init means the connection was not reused");
-
-    /* The close job lets go of it, and answers like any HTTP job. */
-    esp_http_client_close_ExpectAndReturn(h, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_close_run();
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    {
-        kdrv_net_http_result_t res;
-        kdrv_net_http_result(&res);
-        TEST_ASSERT_EQUAL_UINT16(0U, res.status);
-    }
-
-    /* And a close with nothing kept touches nothing. */
-    put_close_run();
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-
-    Mockesp_http_client_Verify();
-    Mockesp_http_client_Destroy();
-}
-
-TEST_CASE("a PUT to another URL closes the kept handle first", "[kdrv_net]")
-{
-    esp_http_client_handle_t const h  = (esp_http_client_handle_t)&s_put_token;
-    esp_http_client_handle_t const h2 = (esp_http_client_handle_t)&s_put_h2;
-
-    (void)memset(s_put_body, 0x3C, sizeof(s_put_body));
-    (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
-    s_init_seen.hand_out = h;
-
-    exchange_mock_init();
-    esp_http_client_init_Stub(put_init_stub);
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    esp_http_client_write_Stub(put_write_checked);
-    put_expect_answer(h, 201);
-    esp_http_client_is_persistent_connection_ExpectAndReturn(h, true);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-
-    /* The old one goes before the new one is made. */
-    esp_http_client_close_ExpectAndReturn(h, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    s_init_seen.hand_out = h2;
-    put_expect_headers(h2);
-    esp_http_client_open_ExpectAndReturn(h2, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h2, 201);
-    esp_http_client_close_ExpectAndReturn(h2, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h2, ESP_OK);
-    put_run(PUT_OTHER_URL, false);
-
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    TEST_ASSERT_EQUAL_UINT(2U, s_init_seen.calls);
-    TEST_ASSERT_EQUAL_STRING(PUT_OTHER_URL, s_init_seen.url);
-
-    Mockesp_http_client_Verify();
-    Mockesp_http_client_Destroy();
-}
-
-TEST_CASE("a kept PUT that fails does not keep its handle", "[kdrv_net]")
-{
-    esp_http_client_handle_t const h = (esp_http_client_handle_t)&s_put_token;
-
-    (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
-    s_init_seen.hand_out = h;
-
-    exchange_mock_init();
-    esp_http_client_init_Stub(put_init_stub);
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_FAIL);
-    esp_http_client_get_and_clear_last_tls_error_ExpectAnyArgsAndReturn(TLS_LAST_ERROR);
-    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_ERROR, s_rc);
-
-    /* Nothing is kept, so the close job has nothing to close. */
-    put_close_run();
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-
-    Mockesp_http_client_Verify();
-    Mockesp_http_client_Destroy();
-}
-
-TEST_CASE("a kept PUT whose connection died is an error, not a kept success",
-          "[kdrv_net]")
-{
-    kdrv_net_http_result_t res;
-    esp_http_client_handle_t const h  = (esp_http_client_handle_t)&s_put_token;
-    esp_http_client_handle_t const h2 = (esp_http_client_handle_t)&s_put_h2;
-
-    (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
-    s_init_seen.hand_out = h;
-
-    exchange_mock_init();
-    esp_http_client_init_Stub(put_init_stub);
-    esp_http_client_write_Stub(put_write_checked);
-
-    /* Kept. */
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h, 201);
-    esp_http_client_is_persistent_connection_ExpectAndReturn(h, true);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-
-    /* The server closed it meanwhile: open() takes the request, the answer
-     * never comes. No status is read, no body, and nothing is kept. */
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    esp_http_client_fetch_headers_ExpectAndReturn(h, (int64_t)-1);
-    esp_http_client_close_ExpectAndReturn(h, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_ERROR, s_rc);
-    kdrv_net_http_result(&res);
-    TEST_ASSERT_EQUAL_UINT16(0U, res.status);
-
-    /* So the next PUT starts a connection of its own. */
-    s_init_seen.hand_out = h2;
-    put_expect_headers(h2);
-    esp_http_client_open_ExpectAndReturn(h2, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h2, 201);
-    esp_http_client_close_ExpectAndReturn(h2, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h2, ESP_OK);
-    put_run(PUT_URL, false);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(2U, s_init_seen.calls,
-        "the dead handle was reused instead of replaced");
-
-    Mockesp_http_client_Verify();
-    Mockesp_http_client_Destroy();
-}
-
-TEST_CASE("a kept PUT is closed when the server does not keep the connection",
-          "[kdrv_net]")
-{
-    esp_http_client_handle_t const h  = (esp_http_client_handle_t)&s_put_token;
-    esp_http_client_handle_t const h2 = (esp_http_client_handle_t)&s_put_h2;
-
-    (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
-    s_init_seen.hand_out = h;
-
-    exchange_mock_init();
-    esp_http_client_init_Stub(put_init_stub);
-    esp_http_client_write_Stub(put_write_checked);
-
-    /* keep = true, but the server answered Connection: close. */
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h, 401);
-    esp_http_client_is_persistent_connection_ExpectAndReturn(h, false);
-    esp_http_client_close_ExpectAndReturn(h, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-
-    /* Nothing is kept: the close job has nothing to close, and the next PUT
-     * inits. */
-    put_close_run();
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    s_init_seen.hand_out = h2;
-    put_expect_headers(h2);
-    esp_http_client_open_ExpectAndReturn(h2, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h2, 201);
-    esp_http_client_close_ExpectAndReturn(h2, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h2, ESP_OK);
-    put_run(PUT_URL, false);
-    TEST_ASSERT_EQUAL_UINT(2U, s_init_seen.calls);
-
-    Mockesp_http_client_Verify();
-    Mockesp_http_client_Destroy();
-}
-
-TEST_CASE("a renewed bearer reaches the request on a kept connection",
-          "[kdrv_net]")
-{
-    esp_http_client_handle_t const h = (esp_http_client_handle_t)&s_put_token;
-
-    (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
-    s_init_seen.hand_out = h;
-
-    exchange_mock_init();
-    esp_http_client_init_Stub(put_init_stub);
-    esp_http_client_write_Stub(put_write_checked);
-
-    put_expect_headers_for(h, "Bearer first");
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h, 201);
-    esp_http_client_is_persistent_connection_ExpectAndReturn(h, true);
-    put_run_with(PUT_URL, true, "first");
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-
-    /* The mock fails the case if the second request carries the old one. */
-    put_expect_headers_for(h, "Bearer second");
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h, 201);
-    esp_http_client_close_ExpectAndReturn(h, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run_with(PUT_URL, false, "second");
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    TEST_ASSERT_EQUAL_UINT(1U, s_init_seen.calls);
 
     Mockesp_http_client_Verify();
     Mockesp_http_client_Destroy();
@@ -1194,7 +941,7 @@ TEST_CASE("a PUT holds the HTTP client's log at INFO while it runs, and lets "
     esp_http_client_close_ExpectAndReturn(h, ESP_OK);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
     (void)memset(&s_open_saw, 0, sizeof(s_open_saw));
-    put_run(PUT_URL, false);
+    put_run(PUT_URL);
     TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
 
     TEST_ASSERT_TRUE_MESSAGE(s_open_saw.held,
@@ -1216,7 +963,7 @@ TEST_CASE("a PUT whose log cannot be held quiet is not sent", "[kdrv_net]")
 
     /* No expectation at all: any call into the HTTP client fails the case. */
     Mockesp_http_client_Init();
-    put_run(PUT_URL, false);
+    put_run(PUT_URL);
     log_stub_refuse_holds(false);
 
     TEST_ASSERT_EQUAL_INT(KODE_ERROR, s_rc);
@@ -1230,10 +977,8 @@ TEST_CASE("a PUT whose log cannot be held quiet is not sent", "[kdrv_net]")
 }
 
 /* The URL carries the token in its path. Once a job is over nothing needs it:
- * the next PUT is prepared again (its bearer is gone), and a kept handle is
- * matched on its own copy, which goes with the handle. */
-TEST_CASE("no copy of the link stays in PSRAM after a PUT that keeps nothing",
-          "[kdrv_net]")
+ * the next PUT is prepared again (its bearer is gone). */
+TEST_CASE("no copy of the link stays in PSRAM after a PUT", "[kdrv_net]")
 {
     esp_http_client_handle_t const h = (esp_http_client_handle_t)&s_put_token;
 
@@ -1249,18 +994,18 @@ TEST_CASE("no copy of the link stays in PSRAM after a PUT that keeps nothing",
     put_expect_answer(h, 201);
     esp_http_client_close_ExpectAndReturn(h, ESP_OK);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run(PUT_URL, false);
+    put_run(PUT_URL);
     TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
     TEST_ASSERT_FALSE_MESSAGE(put_block_holds(PUT_URL),
         "the link, token and all, outlived the PUT in PSRAM");
     TEST_ASSERT_FALSE(put_block_holds("Bearer " PUT_BEARER));
 
-    /* A PUT that failed keeps nothing either. */
+    /* Nor after one that failed. */
     put_expect_headers(h);
     esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_FAIL);
     esp_http_client_get_and_clear_last_tls_error_ExpectAnyArgsAndReturn(TLS_LAST_ERROR);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run(PUT_URL, true);
+    put_run(PUT_URL);
     TEST_ASSERT_EQUAL_INT(KODE_ERROR, s_rc);
     TEST_ASSERT_FALSE(put_block_holds(PUT_URL));
 
@@ -1313,7 +1058,7 @@ TEST_CASE("no copy of the body stays in PSRAM after a PUT, whatever it came to",
     put_expect_answer(h, 201);
     esp_http_client_close_ExpectAndReturn(h, ESP_OK);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run(PUT_URL, false);
+    put_run(PUT_URL);
     after_stored = put_block_holds_body();
 
     /* Refused. */
@@ -1322,7 +1067,7 @@ TEST_CASE("no copy of the body stays in PSRAM after a PUT, whatever it came to",
     put_expect_answer(h, 403);
     esp_http_client_close_ExpectAndReturn(h, ESP_OK);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run(PUT_URL, false);
+    put_run(PUT_URL);
     after_refused = put_block_holds_body();
 
     /* Failed. */
@@ -1330,12 +1075,12 @@ TEST_CASE("no copy of the body stays in PSRAM after a PUT, whatever it came to",
     esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_FAIL);
     esp_http_client_get_and_clear_last_tls_error_ExpectAnyArgsAndReturn(TLS_LAST_ERROR);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run(PUT_URL, true);
+    put_run(PUT_URL);
     after_failed = put_block_holds_body();
 
     /* Never sent: the HTTP client's log could not be held quiet. */
     log_stub_refuse_holds(true);
-    put_run(PUT_URL, false);
+    put_run(PUT_URL);
     log_stub_refuse_holds(false);
     after_unsent = put_block_holds_body();
 
@@ -1356,37 +1101,6 @@ TEST_CASE("no copy of the body stays in PSRAM after a PUT, whatever it came to",
     TEST_ASSERT_FALSE_MESSAGE(after_unsent, "a PUT never sent left its body in PSRAM");
     TEST_ASSERT_TRUE_MESSAGE(prepared, "the search cannot see the body at all");
     TEST_ASSERT_FALSE_MESSAGE(after_forget, "a forgotten PUT left its body in PSRAM");
-}
-
-TEST_CASE("a kept PUT keeps the link only with its handle, until the close",
-          "[kdrv_net]")
-{
-    esp_http_client_handle_t const h = (esp_http_client_handle_t)&s_put_token;
-
-    (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
-    s_init_seen.hand_out = h;
-
-    exchange_mock_init();
-    esp_http_client_init_Stub(put_init_stub);
-    esp_http_client_write_Stub(put_write_checked);
-
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h, 201);
-    esp_http_client_is_persistent_connection_ExpectAndReturn(h, true);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    /* The handle's own copy: what the next frame is matched against. */
-    TEST_ASSERT_TRUE(put_block_holds(PUT_URL));
-
-    esp_http_client_close_ExpectAndReturn(h, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_close_run();
-    TEST_ASSERT_FALSE_MESSAGE(put_block_holds(PUT_URL),
-        "the close let go of the handle but not of the link");
-
-    Mockesp_http_client_Verify();
-    Mockesp_http_client_Destroy();
 }
 
 /* ---- The MQTT session, in a build without MQTT ----------------------------- */
@@ -1541,7 +1255,7 @@ static void cert_put_refused(int stack_err)
     esp_http_client_get_and_clear_last_tls_error_ReturnThruPtr_esp_tls_error_code(&s_code);
     esp_http_client_get_and_clear_last_tls_error_ReturnThruPtr_esp_tls_flags(&s_flags);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run(PUT_URL, false);
+    put_run(PUT_URL);
     TEST_ASSERT_EQUAL_INT(KODE_ERROR, s_rc);
 
     Mockesp_http_client_Verify();

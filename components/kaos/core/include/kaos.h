@@ -3424,10 +3424,6 @@ void net_line_busy(void);
  * AO_Net PUTs the glass as JPEG to `shots` + token with the channel's JWT
  * (CONFIG_KODEOS_SHOT_HTTP). KSHOT_TOKEN_MAX and KSHOT_ID_MAX are in kqp_config.h.
  */
-#define KSHOT_FPS_MAX       10U   /**< Most frames a second a stream asks for. */
-#define KSHOT_FPS_DEFAULT    2U   /**< A stream's rate when the order names none. */
-#define KSHOT_SECS_MAX     300U   /**< Longest stream, in seconds.             */
-#define KSHOT_SECS_DEFAULT  60U   /**< A stream's length when the order names none. */
 #define KSHOT_QUALITY       80U   /**< JPEG quality of every upload.           */
 
 /** @brief How an upload ended (NetShotRspEvt.result). */
@@ -3439,19 +3435,15 @@ typedef enum {
     KSHOT_R_BUSY,        /**< The codec or the network worker was taken, or
                           *   an upload is already under way.                */
     KSHOT_R_SIZE,        /**< The glass encodes past KSHOT_JPEG_CAP.        */
-    KSHOT_R_CHANNEL,     /**< Channel down, no `shots` link, or link and
+    KSHOT_R_CHANNEL      /**< Channel down, no `shots` link, or link and
                           *   token too long for one URL.                    */
-    KSHOT_R_STREAM,      /**< A stream was accepted and runs on its own.     */
-    KSHOT_R_STOPPED,     /**< A stop order ended the running stream.         */
-    KSHOT_R_NO_STREAM    /**< A stop order found no stream running.          */
 } kshot_result_t;
 
 /** @brief Which upload runs now (ChannelStateEvt.shot). */
 /* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t event field, which keeps ChannelStateEvt small */
 typedef enum {
     KSHOT_IDLE = 0,      /**< None.                                          */
-    KSHOT_ONE,           /**< A capture, until it is answered.               */
-    KSHOT_STREAM         /**< A stream, until it ends.                       */
+    KSHOT_ONE            /**< A capture, until it is answered.               */
 /* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t event field, which keeps ChannelStateEvt small */
 } kshot_mode_t;
 
@@ -3474,21 +3466,8 @@ bool kshot_token_valid(const char *token);
  *
  * @param who   The AO the answer goes to.
  * @param token The upload token (kshot_token_valid()).
- * @param fps   Frames a second; 0 with @p secs 0 asks for one capture.
- * @param secs  How long a stream runs, in seconds.
  */
-void net_shot_request(QActive *who, const char *token, uint8_t fps,
-                      uint16_t secs);
-
-/**
- * @brief Ask AO_Net to end the running stream of uploads (`stopped`).
- *
- * Answered with one NET_SHOT_RSP_SIG to @p who: KSHOT_R_STOPPED or
- * KSHOT_R_NO_STREAM. A full pool drops the request with an error line.
- *
- * @param who The AO the answer goes to.
- */
-void net_shot_stop_request(QActive *who);
+void net_shot_request(QActive *who, const char *token);
 
 #if CONFIG_KODEOS_DUMP_HTTP
 /* ---- Fault reports, over the Kode channel's session ----------------------

@@ -462,8 +462,6 @@ _Static_assert(sizeof(NetShotReqEvt) <= KQP_BLOCK_MEDIUM,
                "NetShotReqEvt must fit the medium pool");
 _Static_assert(sizeof(NetShotRspEvt) <= KQP_BLOCK_MEDIUM,
                "NetShotRspEvt must fit the medium pool");
-_Static_assert(sizeof(NetShotStopEvt) <= KQP_BLOCK_SMALL,
-               "NetShotStopEvt must fit the small pool");
 _Static_assert(sizeof(ButtonsStateEvt) <= KQP_BLOCK_LARGE,
                "ButtonsStateEvt must not reach the jumbo pool");
 _Static_assert(sizeof(BootStateEvt) <= KQP_BLOCK_LARGE,

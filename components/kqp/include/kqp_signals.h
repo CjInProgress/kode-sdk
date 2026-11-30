@@ -2001,15 +2001,8 @@ enum KodeSignals {
                                  *   (NetShotReqEvt).                         */
     NET_SHOT_RSP_SIG,           /**< To the requester: how the upload ended
                                  *   (NetShotRspEvt).                         */
-    NET_SHOT_TICK_SIG,          /**< AO_Net private QTimeEvt: the pace of a
-                                 *   stream of uploads.                       */
     NET_SHOT_WAIT_SIG,          /**< AO_Net private QTimeEvt, one-shot: the
                                  *   display did not answer a shot in time.   */
-
-    NET_SHOT_STOP_SIG,          /**< AO_Net (direct post, from
-                                 *   net_shot_stop_request()): end the
-                                 *   running stream of uploads
-                                 *   (NetShotStopEvt).                        */
 
 #if CONFIG_KODEOS_DUMP_HTTP
     NET_DUMP_REQ_SIG,           /**< AO_Net (direct post, from
@@ -5879,12 +5872,6 @@ typedef struct {
     bool     fast;      /**< The fast mode is on: the station was asked for
                          *   no power save.                                 */
     uint8_t  shot;      /**< kshot_mode_t (kaos.h): the upload running now. */
-    uint32_t shot_sent; /**< Frames the server took: the running stream's,
-                         *   or the last one's once it ended.               */
-    uint16_t shot_fps_x10; /**< The frames a second that stream achieved,
-                            *   times ten.                                  */
-    uint32_t shot_left_s;  /**< Seconds the running stream has left; 0 when
-                            *   none runs.                                  */
     uint32_t keep_s;    /**< UP: the session age the connect asked the broker
                          *   for, in seconds (0xFFFFFFFF is no expiry); 0
                          *   otherwise.                                     */
@@ -6256,16 +6243,7 @@ typedef struct {
     QActive *who;                          /**< Where the answer goes.      */
     char     token[KSHOT_TOKEN_MAX + 1U];  /**< The upload token: the link's
                                             *   last path segment.          */
-    uint8_t  fps;                          /**< Frames a second; 0 with
-                                            *   @c secs 0 is one capture.   */
-    uint16_t secs;                         /**< How long a stream runs.     */
 } NetShotReqEvt;
-
-/** @brief End the running stream of uploads (NET_SHOT_STOP_SIG). */
-typedef struct {
-    QEvt     super;
-    QActive *who;      /**< Where the answer (NET_SHOT_RSP_SIG) goes.       */
-} NetShotStopEvt;
 
 /**
  * @brief How an upload ended (NET_SHOT_RSP_SIG).
@@ -6281,8 +6259,6 @@ typedef struct {
     uint32_t bytes;             /**< JPEG bytes sent; 0 when none were.     */
     char     id[KSHOT_ID_MAX];  /**< The capture's id from a 201; "" else.  */
     uint32_t seq;               /**< The capture's sequence from a 201.     */
-    uint8_t  fps;               /**< A stream's frames a second.            */
-    uint16_t secs;              /**< A stream's length in seconds.          */
 } NetShotRspEvt;
 
 #if CONFIG_KODEOS_DUMP_HTTP

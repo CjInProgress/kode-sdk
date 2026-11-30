@@ -106,9 +106,7 @@ KAOS_WEAK const uint8_t *display_capture_buf(void);
 KAOS_WEAK void display_capture_release(void);
 KAOS_WEAK void display_capture_request(QActive *who);
 #if CONFIG_KODEOS_SHOT_HTTP
-KAOS_WEAK void net_shot_stop_request(QActive *who);
-KAOS_WEAK void net_shot_request(QActive *who, const char *token, uint8_t fps,
-                                uint16_t secs);
+KAOS_WEAK void net_shot_request(QActive *who, const char *token);
 #endif
 #if CONFIG_KODEOS_NET
 KAOS_WEAK kode_status_t kdrv_net_sntp_sync_now(void);
@@ -203,8 +201,7 @@ _Static_assert(((sizeof(">|member= verb= key=") - 1U) + KARG_MEMBER_NAME_MAX
  * refuse every write before the next one is tried. See h_screenshot. */
 #define KCLI_SHOT_FILE_TIMEOUT_MS 20000U
 /* `screenshot dst=http` waits for AO_Net, which asks the display for a JPEG
- * and runs a PUT over TLS: a handshake and a frame on a slow link. A stream is
- * answered at once and never waits this long. */
+ * and runs a PUT over TLS: a handshake and a capture on a slow link. */
 #define KCLI_SHOT_HTTP_TIMEOUT_MS 20000U
 /* `cat`'s budget: AO_Storage paces the line records (cat_step() in
  * storage_ao.c). Worst case: KODE_FS_CAT_MAX_CEIL = 32768 one-byte lines at
@@ -303,8 +300,7 @@ typedef enum {
     KCLI_SHOT_FILE, /**< screenshot dst=file: closed by
                      *   STORAGE_WRITE_RSP_SIG.                            */
     KCLI_SHOT_HTTP, /**< screenshot dst=http: closed by NET_SHOT_RSP_SIG
-                     *   (a capture at the end of its upload, a stream
-                     *   when AO_Net accepts it, a stop at once).          */
+                     *   at the end of its upload.                         */
     KCLI_FILE,      /**< file_get: base64 records out of the borrowed
                      *   storage buffers, closed by this AO at EOF.        */
     KCLI_APPDATA_LS,  /**< appdata_ls: one record per project, closed by
@@ -6179,9 +6175,6 @@ static void payload_pump(Console *me)
 #define SHOT_ARG_DST    0U   /**< `dst`.                                    */
 #define SHOT_ARG_NAME   1U   /**< `name`.                                   */
 #define SHOT_ARG_TOKEN  2U   /**< `token`.                                  */
-#define SHOT_ARG_FPS    3U   /**< `fps`.                                    */
-#define SHOT_ARG_SECS   4U   /**< `secs`.                                   */
-#define SHOT_ARG_STOP   5U   /**< `stop`.                                   */
 #define SHOT_DST_FILE   1U   /**< `dst=file`.                               */
 #define SHOT_DST_HTTP   2U   /**< `dst=http`; the enum has it only when the
                               *   build has the upload.                     */
@@ -6189,34 +6182,10 @@ static void payload_pump(Console *me)
 #if CONFIG_KODEOS_SHOT_HTTP
 
 /**
- * @brief screenshot dst=http stop=on: ask AO_Net to end the running stream.
- *
- * A stop names nothing else: `token`, `fps`, `secs` and `name` with it, or
- * `stop=off`, are a bad value for `stop`. AO_Net answers at once, `>ok` when a
- * stream ended and an error when none was running.
- */
-static void shot_http_stop(Console *me, const kcmd_t *c, const karg_val_t *v)
-{
-    if ( (!v[SHOT_ARG_STOP].b) || v[SHOT_ARG_TOKEN].present
-        || v[SHOT_ARG_FPS].present || v[SHOT_ARG_SECS].present
-        || v[SHOT_ARG_NAME].present )
-    {
-        console_reply_err(KCLI_ERR_VALUE, "stop");
-    }
-    else
-    {
-        cmd_begin(me, KCLI_SHOT_HTTP, c->verb);
-        console_extend(KCLI_SHOT_HTTP_TIMEOUT_MS);
-        net_shot_stop_request(&me->super);
-    }
-}
-
-/**
  * @brief screenshot dst=http: check the order and hand it to AO_Net.
  *
  * Open to every source: the picture does not come down this wire. The token
- * is checked here too, so the caller gets a reason. `fps` or `secs` makes a
- * stream (the other takes its default); neither is one capture.
+ * is checked here too, so the caller gets a reason.
  */
 static void shot_http_order(Console *me, const kcmd_t *c, const karg_val_t *v)
 {
@@ -6234,25 +6203,9 @@ static void shot_http_order(Console *me, const kcmd_t *c, const karg_val_t *v)
     }
     else
     {
-        uint8_t  fps  = 0U;
-        uint16_t secs = 0U;
-
-        if ( v[SHOT_ARG_FPS].present || v[SHOT_ARG_SECS].present )
-        {
-            fps  = (uint8_t)KSHOT_FPS_DEFAULT;
-            secs = (uint16_t)KSHOT_SECS_DEFAULT;
-            if ( v[SHOT_ARG_FPS].present )
-            {
-                fps = (uint8_t)v[SHOT_ARG_FPS].u;
-            }
-            if ( v[SHOT_ARG_SECS].present )
-            {
-                secs = (uint16_t)v[SHOT_ARG_SECS].u;
-            }
-        }
         cmd_begin(me, KCLI_SHOT_HTTP, c->verb);
         console_extend(KCLI_SHOT_HTTP_TIMEOUT_MS);
-        net_shot_request(&me->super, v[SHOT_ARG_TOKEN].s, fps, secs);
+        net_shot_request(&me->super, v[SHOT_ARG_TOKEN].s);
     }
 }
 
@@ -6261,8 +6214,7 @@ static void shot_http_order(Console *me, const kcmd_t *c, const karg_val_t *v)
  *
  * One line a case, the spec's table: a capture taken is a record and `>ok`, a
  * refusal is a record carrying the server's code and then the error, and the
- * rest are errors on their own. A stream is accepted here, not finished: its
- * record is the rate and length AO_Net will use.
+ * rest are errors on their own.
  *
  * @param r The answer. Its id is read as a text that may lack a terminator.
  */
@@ -6299,17 +6251,6 @@ static void shot_http_answer(NetShotRspEvt const *r)
         case (uint8_t)KSHOT_R_CHANNEL:
             console_reply_err(KCLI_ERR_REJECT, "channel");
             break;
-        case (uint8_t)KSHOT_R_STREAM:
-            console_reply(">|screenshot dst=http mode=stream fps=%u secs=%u",
-                  (unsigned)r->fps, (unsigned)r->secs);
-            console_reply(">ok");
-            break;
-        case (uint8_t)KSHOT_R_STOPPED:
-            console_reply(">ok");
-            break;
-        case (uint8_t)KSHOT_R_NO_STREAM:
-            console_reply_err(KCLI_ERR_REJECT, "stream");
-            break;
         default:
             console_reply_err(KCLI_ERR_REJECT, "http");
             break;
@@ -6323,8 +6264,7 @@ static void shot_http_answer(NetShotRspEvt const *r)
  *
  * `dst=console` and `dst=file` first freeze a copy of the panel; the in-flight
  * kind says which runs. `dst=http` asks AO_Net, which gets a JPEG itself.
- * `token`, `fps`, `secs` and `stop` belong to `dst=http` alone; `stop=on` ends
- * the running stream.
+ * `token` belongs to `dst=http` alone.
  */
 static void h_screenshot(Console *me, const kcmd_t *c, const karg_val_t *v)
 {
@@ -6337,28 +6277,10 @@ static void h_screenshot(Console *me, const kcmd_t *c, const karg_val_t *v)
     bool const to_http = false;
 #endif
 
-    if ( !to_http )
+    if ( (!to_http) && v[SHOT_ARG_TOKEN].present )
     {
-        if ( v[SHOT_ARG_TOKEN].present )
-        {
-            console_reply_err(KCLI_ERR_VALUE, "token");
-            return;
-        }
-        if ( v[SHOT_ARG_FPS].present )
-        {
-            console_reply_err(KCLI_ERR_VALUE, "fps");
-            return;
-        }
-        if ( v[SHOT_ARG_SECS].present )
-        {
-            console_reply_err(KCLI_ERR_VALUE, "secs");
-            return;
-        }
-        if ( v[SHOT_ARG_STOP].present )
-        {
-            console_reply_err(KCLI_ERR_VALUE, "stop");
-            return;
-        }
+        console_reply_err(KCLI_ERR_VALUE, "token");
+        return;
     }
 #if CONFIG_KODEOS_SHOT_HTTP
     if ( to_http )
@@ -6367,14 +6289,7 @@ static void h_screenshot(Console *me, const kcmd_t *c, const karg_val_t *v)
         {
             return;
         }
-        if ( v[SHOT_ARG_STOP].present )
-        {
-            shot_http_stop(me, c, v);
-        }
-        else
-        {
-            shot_http_order(me, c, v);
-        }
+        shot_http_order(me, c, v);
         return;
     }
 #endif
@@ -6886,9 +6801,9 @@ static const char *const EN_SHOT_DST[] = {
     "http",
 #endif
 };
-/* The positions are SHOT_ARG_*'s. `token`, `fps`, `secs` and `stop` are
- * `dst=http`'s: every other destination refuses them, and a build without the
- * upload has no `http` to give them a meaning. */
+/* The positions are SHOT_ARG_*'s. `token` is `dst=http`'s: every other
+ * destination refuses it, and a build without the upload has no `http` to give
+ * it a meaning. */
 static const karg_spec_t A_SHOT[] = {
     { .key = "dst", .required = false, .type = KARG_ENUM,
       .enums = EN_SHOT_DST,
@@ -6897,11 +6812,6 @@ static const karg_spec_t A_SHOT[] = {
     { .key = "name", .required = false, .type = KARG_STRING,
       .def = "shot.bmp" },
     { .key = "token", .required = false, .type = KARG_STRING },
-    { .key = "fps", .required = false, .type = KARG_UINT,
-      .min = 1U, .max = KSHOT_FPS_MAX },
-    { .key = "secs", .required = false, .type = KARG_UINT,
-      .min = 1U, .max = KSHOT_SECS_MAX },
-    { .key = "stop", .required = false, .type = KARG_BOOL },
 };
 /* `install src= dst= [run=] [size= crc32=] [name=]`. `size`, `crc32` and
  * `name` are optional to the parser: h_install requires or refuses them by
@@ -7036,7 +6946,7 @@ static const kcmd_t CMDS[] = {
     { "file_put",   A_FILE_PUT,  3U, h_file_put   },
     { "file_get",   A_NAME,      1U, h_file_get   },
     { "file_sha",   A_NAME,      1U, h_file_sha   },
-    { "screenshot", A_SHOT,      6U, h_screenshot },
+    { "screenshot", A_SHOT,      3U, h_screenshot },
     { "install",    A_INSTALL,   6U, h_install    },
     { "appdata_ls",   NULL,      0U, h_appdata_ls   },
     { "appdata_info", A_NAME,    1U, h_appdata_info },

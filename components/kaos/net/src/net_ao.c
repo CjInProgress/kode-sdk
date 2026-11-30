@@ -304,47 +304,15 @@ typedef enum {
 /** @brief How long AO_Display has to answer a shot before the upload ends. */
 #define KSHOT_DISPLAY_MS   2000U
 
-/** @brief Network errors in a row that end a stream. */
-#define KSHOT_STREAM_ERR_MAX  3U
-
-/** @brief A stream's link expired, or names another unit: the stream ends. */
-#define SHOT_HTTP_EXPIRED       404U
-/** @brief Frames under 100 ms apart: that frame is dropped, the stream goes on. */
-#define SHOT_HTTP_TOO_MANY      429U
-/** @brief From this status up the server failed, not the frame: counted as a
- *         network error. */
-#define SHOT_HTTP_SERVER_ERROR  500U
-
-/** @brief Milliseconds in a second. */
-#define SHOT_MS_PER_S      1000U
-
-/** @brief Frames over milliseconds times this is frames a second times ten. */
-#define SHOT_FPS_X10_SCALE 10000U
-
-/** @brief Tenths in one: how `fps x10` is printed whole and tenths. */
-#define SHOT_TENTHS        10U
-
-/** @brief QP ticks to the close that follows a stream's end: the next one, so
- *         that a channel step ending the stream takes the worker first. */
-#define SHOT_CLOSE_TICKS   1U
-
-/** @brief The stream said once that the display did not answer a frame. */
-#define SHOT_SAID_DISPLAY  0x01U
-
-/** @brief The stream said once that the network driver refused a frame. */
-#define SHOT_SAID_DRIVER   0x02U
-
 /* The longest link the api may name and the longest token fit one PUT URL,
  * terminator included: shot_url_build()'s refusal is only a defence. */
 _Static_assert((KSHOT_PREFIX_MAX + KSHOT_TOKEN_MAX) < KDRV_NET_PUT_URL_MAX,
                "a shots link and a token must fit one PUT URL");
 
-/** @brief Where the upload in hand, or the stream's frame, is. */
+/** @brief Where the capture in hand is. */
 /* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t field, which keeps AO_Net's struct small */
 typedef enum {
     SP_IDLE = 0,   /**< None.                                               */
-    SP_WAIT,       /**< A capture waits for the last stream's connection to
-                    *   close before it asks for the glass.                 */
     SP_DISPLAY,    /**< AO_Display is encoding the glass.                   */
     SP_PUT         /**< The worker is sending it.                           */
 /* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t field, which keeps AO_Net's struct small */
@@ -355,9 +323,8 @@ typedef enum {
 typedef enum {
     SJ_NONE = 0,   /**< Not an upload's.                                    */
     SJ_LIVE,       /**< An upload's, and somebody waits for its answer.     */
-    SJ_STALE,      /**< An upload's that already ended: the channel left,
-                    *   or its stream ended, while it was out.              */
-    SJ_CLOSE       /**< The close of a stream's kept connection.            */
+    SJ_STALE       /**< An upload's that already ended: the channel left,
+                    *   or the guard fired, while it was out.               */
 /* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t field, which keeps AO_Net's struct small */
 } shot_job_t;
 
@@ -567,9 +534,9 @@ typedef struct {
     bool      stop_pending;  /**< The client must be stopped when the worker
                               *   is free.                                   */
     bool      cfast;         /**< The channel holds the fast mode: a cmd/in
-                              *   line, or a frame of a stream, came within
-                              *   CHAN_FAST_HOLD_MS. What `channel_info`
-                              *   reports; the jobs' hold is @c jfast.       */
+                              *   line came within CHAN_FAST_HOLD_MS. What
+                              *   `channel_info` reports; the jobs' hold is
+                              *   @c jfast.                                  */
     bool      chan_on;       /**< `chan`: join whenever there is Wi-Fi.      */
     uint32_t  keep_s;        /**< `chan_keep`, in seconds: the session age the
                               *   next connect asks for.                     */
@@ -584,31 +551,12 @@ typedef struct {
 #if CONFIG_KODEOS_SHOT_HTTP
     QTimeEvt  sdtmo;         /**< One-shot: the display's deadline for a
                               *   shot. Delivers NET_SHOT_WAIT_SIG.          */
-    QTimeEvt  stmo;          /**< One-shot, re-armed per tick: a stream's
-                              *   pace, and the close after it ends.
-                              *   Delivers NET_SHOT_TICK_SIG.                */
     QActive  *shwho;         /**< Who the upload in hand answers; NULL when
-                              *   there is none (a stream is answered at
-                              *   once).                                     */
+                              *   there is none.                             */
     uint32_t  sbytes;        /**< JPEG bytes the upload in hand sends.       */
-    uint32_t  sfrom_ms;      /**< khal_time_ms() when the stream started.    */
-    uint32_t  sran_ms;       /**< How long the last stream ran, once ended.  */
-    uint32_t  ssent;         /**< Frames the server took, this stream or the
-                              *   last one.                                  */
-    uint32_t  sskip;         /**< Frames skipped: codec busy, too big, the
-                              *   worker taken, a 429.                       */
-    uint16_t  ssecs;         /**< The stream's length, in seconds.           */
-    uint8_t   sfps;          /**< The stream's frames a second.              */
     uint8_t   smode;         /**< kshot_mode_t: which upload runs.           */
     uint8_t   sp;            /**< shot_phase_t: where that upload is.        */
     uint8_t   sjob;          /**< shot_job_t: whose PUT the worker holds.    */
-    uint8_t   serrs;         /**< The stream's network errors in a row.      */
-    uint8_t   ssaid;         /**< SHOT_SAID_*: the per-frame warnings this
-                              *   stream already wrote once.                 */
-    bool      sdue;          /**< The stream's tick fired and no frame has
-                              *   started since.                             */
-    bool      sclose;        /**< A stream ended: its kept connection is
-                              *   closed before anything else goes out.      */
 #endif
 #if CONFIG_KODEOS_DUMP_HTTP
     QActive  *dwho;          /**< Who the dump being sent answers; NULL when
@@ -952,8 +900,7 @@ bool net_check_at(int64_t due_wall_s)
 
 #if CONFIG_KODEOS_SHOT_HTTP
 /* cppcheck-suppress misra-c2012-8.7 ; kaos.h's interface: the console orders the uploads */
-void net_shot_request(QActive *who, const char *token, uint8_t fps,
-                      uint16_t secs)
+void net_shot_request(QActive *who, const char *token)
 {
     NetShotReqEvt *e = Q_NEW_X(NetShotReqEvt, 0U, NET_SHOT_REQ_SIG);
 
@@ -967,29 +914,11 @@ void net_shot_request(QActive *who, const char *token, uint8_t fps,
         {
             (void)snprintf(e->token, sizeof(e->token), "%s", token);
         }
-        e->fps  = fps;
-        e->secs = secs;
         QACTIVE_POST(AO_Net, &e->super, NULL);
     }
     else
     {
         KLOG_E(TAG, "out of events; an upload request was dropped");
-    }
-}
-
-/* cppcheck-suppress misra-c2012-8.7 ; kaos.h's interface: the console orders the stop */
-void net_shot_stop_request(QActive *who)
-{
-    NetShotStopEvt *e = Q_NEW_X(NetShotStopEvt, 0U, NET_SHOT_STOP_SIG);
-
-    if ( NULL != e )
-    {
-        e->who = who;
-        QACTIVE_POST(AO_Net, &e->super, NULL);
-    }
-    else
-    {
-        KLOG_E(TAG, "out of events; a stop of the uploads was dropped");
     }
 }
 #endif
@@ -2426,53 +2355,6 @@ static void net_ip_str(uint32_t ip4, char *out, size_t cap)
 
 #if CONFIG_KODEOS_SHOT_HTTP
 static void shot_channel_gone(Net * const me);
-
-/** @brief How long the stream has run: until now, or until it ended. */
-static uint32_t shot_ran_ms(const Net * const me)
-{
-    uint32_t ran = me->sran_ms;
-
-    if ( (uint8_t)KSHOT_STREAM == me->smode )
-    {
-        ran = khal_time_ms() - me->sfrom_ms;
-    }
-    return ran;
-}
-
-/** @brief The frames a second the stream achieved, times ten, in integers. */
-static uint16_t shot_fps_x10(const Net * const me)
-{
-    uint32_t const ran = shot_ran_ms(me);
-    uint32_t       x10 = 0U;
-
-    if ( 0U != ran )
-    {
-        x10 = (uint32_t)(((uint64_t)me->ssent * SHOT_FPS_X10_SCALE) / ran);
-    }
-    if ( (uint32_t)UINT16_MAX < x10 )
-    {
-        x10 = (uint32_t)UINT16_MAX;
-    }
-    return (uint16_t)x10;
-}
-
-/** @brief Whole seconds the running stream has left, rounded up; 0 when none runs. */
-static uint32_t shot_left_s(const Net * const me)
-{
-    uint32_t left = 0U;
-
-    if ( (uint8_t)KSHOT_STREAM == me->smode )
-    {
-        uint32_t const total = (uint32_t)me->ssecs * SHOT_MS_PER_S;
-        uint32_t const ran   = shot_ran_ms(me);
-
-        if ( ran < total )
-        {
-            left = ((total - ran) + (SHOT_MS_PER_S - 1U)) / SHOT_MS_PER_S;
-        }
-    }
-    return left;
-}
 #endif
 
 #if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP
@@ -2502,8 +2384,8 @@ static bool upload_in_hand(const Net * const me)
 }
 
 /**
- * @brief The channel's session ended: forget its bearer, end the capture or
- *        stream in hand.
+ * @brief The channel's session ended: forget its bearer, end the capture in
+ *        hand.
  *
  * A dump being sent is left to finish: kdrv_net holds its own copy of the
  * bearer, and a 201 means the service has it whatever the channel does.
@@ -2686,15 +2568,9 @@ static void chan_publish(const Net * const me)
         e->session = me->csess;
     }
 #if CONFIG_KODEOS_SHOT_HTTP
-    e->shot         = me->smode;
-    e->shot_sent    = me->ssent;
-    e->shot_fps_x10 = shot_fps_x10(me);
-    e->shot_left_s  = shot_left_s(me);
+    e->shot = me->smode;
 #else
-    e->shot         = (uint8_t)KSHOT_IDLE;
-    e->shot_sent    = 0U;
-    e->shot_fps_x10 = 0U;
-    e->shot_left_s  = 0U;
+    e->shot = (uint8_t)KSHOT_IDLE;
 #endif
     e->dumps = false;
 #if CONFIG_KODEOS_DUMP_HTTP
@@ -4493,11 +4369,6 @@ static void chan_on_cmd(Net * const me, const kdrv_mqtt_msg_t *m)
  * order's token, and the asker is answered. Link and bearer come from the live
  * session. A channel that ends answers the upload at once; a PUT that is out
  * is marked stale.
- *
- * A stream is answered at once and runs on a timer that marks a frame due; a
- * due frame starts only when the last PUT is done, the worker is free and no
- * channel step waits, so a slow link lowers the rate. Its PUTs keep the
- * connection open; when the stream ends, a close goes to the worker first.
  */
 
 /**
@@ -4515,22 +4386,6 @@ static bool shot_ready(const Net * const me)
         ready = kchan_upload_valid(me->cw->sess.shots) && ('\0' != me->cw->jwt[0]);
     }
     return ready;
-}
-
-/**
- * @brief Whether a channel step waits for the worker.
- *
- * A stop owed (the leave's, or a client that must go), or a step that found
- * the worker taken and polls for it (chan_retry()). A stream gives way: a
- * renewal that kept losing the worker to frames would fail as worker_busy.
- */
-static bool shot_chan_waits(const Net * const me)
-{
-    bool const stepping = ((uint8_t)CP_IDLE != me->cp)
-                          && ((uint8_t)CP_UP != me->cp)
-                          && ((uint8_t)CP_WAIT != me->cp);
-
-    return me->stop_pending || (stepping && (0U != me->cretry));
 }
 
 /**
@@ -4585,18 +4440,6 @@ static const char *shot_word(uint8_t result)
             word = "no channel";
             break;
         }
-        case KSHOT_R_STREAM: {
-            word = "streaming";
-            break;
-        }
-        case KSHOT_R_STOPPED: {
-            word = "stopped";
-            break;
-        }
-        case KSHOT_R_NO_STREAM: {
-            word = "no stream";
-            break;
-        }
         default: {
             break;
         }
@@ -4607,8 +4450,8 @@ static const char *shot_word(uint8_t result)
 /**
  * @brief Answer an upload order, and say how it ended in one NOTICE.
  *
- * The NOTICE names the outcome, the bytes and the status, or a stream's rate
- * and length: never the link, the token or the bearer.
+ * The NOTICE names the outcome, the bytes and the status: never the link, the
+ * token or the bearer.
  *
  * @param me  The AO.
  * @param who Who ordered it.
@@ -4619,22 +4462,8 @@ static void shot_reply(Net * const me, QActive *who, const NetShotRspEvt *a)
     NetShotRspEvt * const e = Q_NEW_X(NetShotRspEvt, 0U, NET_SHOT_RSP_SIG);
 
     (void)me;   /* the sender is only named when QP traces */
-    if ( (uint8_t)KSHOT_R_STREAM == a->result )
-    {
-        KLOG_N(TAG, "shot: stream started, %u fps for %u s", (unsigned)a->fps,
-               (unsigned)a->secs);
-    }
-    else if ( ((uint8_t)KSHOT_R_STOPPED == a->result)
-             || ((uint8_t)KSHOT_R_NO_STREAM == a->result) )
-    {
-        /* A stop moves no bytes: the stream's own end line has the numbers. */
-        KLOG_N(TAG, "shot: stop, %s", shot_word(a->result));
-    }
-    else
-    {
-        KLOG_N(TAG, "shot: %s, %u bytes, http %u", shot_word(a->result),
-               (unsigned)a->bytes, (unsigned)a->http);
-    }
+    KLOG_N(TAG, "shot: %s, %u bytes, http %u", shot_word(a->result),
+           (unsigned)a->bytes, (unsigned)a->http);
     if ( NULL == e )
     {
         KLOG_E(TAG, "no event blocks for an upload's answer; whoever asked is "
@@ -4646,8 +4475,6 @@ static void shot_reply(Net * const me, QActive *who, const NetShotRspEvt *a)
     e->bytes  = a->bytes;
     (void)snprintf(e->id, sizeof(e->id), "%s", a->id);
     e->seq    = a->seq;
-    e->fps    = a->fps;
-    e->secs   = a->secs;
     QACTIVE_POST(who, &e->super, &me->super);
 }
 
@@ -4684,68 +4511,20 @@ static void shot_end_with(Net * const me, kshot_result_t result)
 }
 
 /**
- * @brief The stream is over: say how it went, and owe its connection a close.
+ * @brief The channel's session ended: end the capture in hand.
  *
- * A PUT that is out is marked stale. The close goes out on the next tick, or
- * once the worker is free: a channel step that ended the stream takes it
- * first. The stream's numbers stay for `channel_info`.
- *
- * @param me  The AO.
- * @param why One word: time, expired, refused, channel, network, replaced,
- *            display, stopped.
- */
-static void shot_stream_end(Net * const me, const char *why)
-{
-    uint32_t x10;
-
-    (void)QTimeEvt_disarm(&me->sdtmo);
-    if ( (uint8_t)SJ_LIVE == me->sjob )
-    {
-        me->sjob = (uint8_t)SJ_STALE;
-    }
-    me->sran_ms = khal_time_ms() - me->sfrom_ms;
-    me->smode   = (uint8_t)KSHOT_IDLE;
-    me->sp      = (uint8_t)SP_IDLE;
-    me->sbytes  = 0U;
-    me->sdue    = false;
-    me->serrs   = 0U;
-    me->sclose  = true;
-    shot_wipe(me);
-    x10 = (uint32_t)shot_fps_x10(me);
-    KLOG_N(TAG, "shot: stream ended (%s): %u frames in %u s, %u.%u fps, "
-                "%u skipped", why,
-           (unsigned)me->ssent, (unsigned)(me->sran_ms / SHOT_MS_PER_S),
-           (unsigned)(x10 / SHOT_TENTHS), (unsigned)(x10 % SHOT_TENTHS),
-           (unsigned)me->sskip);
-    chan_publish(me);
-    (void)QTimeEvt_disarm(&me->stmo);
-    QTimeEvt_armX(&me->stmo, SHOT_CLOSE_TICKS, 0U);
-}
-
-/**
- * @brief The channel's session ended: end the capture or stream in hand.
- *
- * A capture is answered now, wherever it is; a PUT that is out is marked
- * stale and its answer dropped. A stream ends with `channel`. The bearer is
- * upload_channel_gone()'s to forget.
+ * It is answered now, wherever it is; a PUT that is out is marked stale and
+ * its answer dropped. The bearer is upload_channel_gone()'s to forget.
  */
 static void shot_channel_gone(Net * const me)
 {
-    if ( (uint8_t)KSHOT_STREAM == me->smode )
-    {
-        shot_stream_end(me, "channel");
-    }
-    else if ( (uint8_t)SP_IDLE != me->sp )
+    if ( (uint8_t)SP_IDLE != me->sp )
     {
         if ( (uint8_t)SJ_LIVE == me->sjob )
         {
             me->sjob = (uint8_t)SJ_STALE;
         }
         shot_end_with(me, KSHOT_R_CHANNEL);
-    }
-    else
-    {
-        /* No upload in hand. */
     }
 }
 
@@ -4759,205 +4538,27 @@ static void shot_ask_display(Net * const me)
 }
 
 /**
- * @brief Come back for the owed close in @p ticks, unless a stream runs: its
- *        own ticks kick often enough, and its timer is its pace.
- */
-static void shot_close_later(Net * const me, uint32_t ticks)
-{
-    if ( (uint8_t)KSHOT_STREAM != me->smode )
-    {
-        (void)QTimeEvt_disarm(&me->stmo);
-        QTimeEvt_armX(&me->stmo, ticks, 0U);
-    }
-}
-
-/**
- * @brief Move the uploads on, if the worker lets them: called after every
- *        worker outcome, every tick of the stream and every order.
- *
- * In this order: the close a stream owes; a capture that waited for that
- * close; a stream's due frame. Neither the close nor a frame goes while a
- * channel step waits for the worker.
- */
-static void shot_kick(Net * const me)
-{
-    kdrv_net_req_t req;
-
-    if ( me->busy )
-    {
-        return;   /* the job in flight answers, and that comes back here */
-    }
-    if ( me->sclose )
-    {
-        if ( shot_chan_waits(me) )
-        {
-            /* The channel's step goes first; its outcome kicks again. */
-            shot_close_later(me, chan_ticks(CHAN_RETRY_MS));
-        }
-        else
-        {
-            net_req_init(&req, KDRV_NET_JOB_HTTP_CLOSE);
-            if ( net_submit(me, &req) )
-            {
-                me->sclose = false;
-                me->sjob   = (uint8_t)SJ_CLOSE;
-            }
-            else
-            {
-                shot_close_later(me, SHOT_CLOSE_TICKS);
-            }
-        }
-    }
-    else if ( (uint8_t)SP_WAIT == me->sp )
-    {
-        shot_ask_display(me);
-    }
-    else if ( ((uint8_t)KSHOT_STREAM == me->smode) && me->sdue
-             && ((uint8_t)SP_IDLE == me->sp) && (!shot_chan_waits(me)) )
-    {
-        if ( !shot_ready(me) )
-        {
-            shot_stream_end(me, "channel");
-        }
-        else
-        {
-            me->sdue = false;
-            chan_fast_touch(me);   /* every frame holds the fast mode */
-            shot_ask_display(me);
-        }
-    }
-    else
-    {
-        /* Nothing is due, or a channel step goes first. */
-    }
-}
-
-/** @brief A stream's frame did not go out: count it, and try the next one. */
-static void shot_frame_skip(Net * const me)
-{
-    me->sp = (uint8_t)SP_IDLE;
-    me->sskip++;
-    shot_kick(me);
-}
-
-/**
- * @brief Start a stream: answer at once, publish the state, ask the first frame.
- *
- * A rate or a length of 0 takes its default and one past the most is cut: the
- * console checks both, this is the defence.
- */
-static void shot_stream_start(Net * const me, const NetShotReqEvt *r)
-{
-    NetShotRspEvt a;
-    uint8_t       fps  = r->fps;
-    uint16_t      secs = r->secs;
-
-    if ( 0U == fps )
-    {
-        fps = (uint8_t)KSHOT_FPS_DEFAULT;
-    }
-    if ( (uint8_t)KSHOT_FPS_MAX < fps )
-    {
-        fps = (uint8_t)KSHOT_FPS_MAX;
-    }
-    if ( 0U == secs )
-    {
-        secs = (uint16_t)KSHOT_SECS_DEFAULT;
-    }
-    if ( (uint16_t)KSHOT_SECS_MAX < secs )
-    {
-        secs = (uint16_t)KSHOT_SECS_MAX;
-    }
-    me->sfps     = fps;
-    me->ssecs    = secs;
-    me->sfrom_ms = khal_time_ms();
-    me->sran_ms  = 0U;
-    me->ssent    = 0U;
-    me->sskip    = 0U;
-    me->serrs    = 0U;
-    me->ssaid    = 0U;
-    me->sdue     = true;   /* the first frame at once */
-    me->smode    = (uint8_t)KSHOT_STREAM;
-
-    (void)memset(&a, 0, sizeof(a));
-    a.result = (uint8_t)KSHOT_R_STREAM;
-    a.fps    = fps;
-    a.secs   = secs;
-    shot_reply(me, r->who, &a);
-    chan_publish(me);
-    (void)QTimeEvt_disarm(&me->stmo);
-    QTimeEvt_armX(&me->stmo, chan_ticks(SHOT_MS_PER_S / (uint32_t)fps), 0U);
-    shot_kick(me);
-}
-
-/**
- * @brief The stream's tick: end it when its time is up, else a frame is due.
- *
- * Also the close's tick after an end, when no stream runs.
- */
-static void shot_on_tick(Net * const me)
-{
-    if ( (uint8_t)KSHOT_STREAM == me->smode )
-    {
-        if ( (khal_time_ms() - me->sfrom_ms)
-                >= ((uint32_t)me->ssecs * SHOT_MS_PER_S) )
-        {
-            shot_stream_end(me, "time");
-        }
-        else
-        {
-            /* Disarmed first: a tick already queued when an order replaced
-             * the stream arrives with the new one's timer armed. */
-            (void)QTimeEvt_disarm(&me->stmo);
-            QTimeEvt_armX(&me->stmo,
-                          chan_ticks(SHOT_MS_PER_S / (uint32_t)me->sfps), 0U);
-            me->sdue = true;
-        }
-    }
-    shot_kick(me);
-}
-
-/**
- * @brief The display did not answer in KSHOT_DISPLAY_MS.
- *
- * A capture ends as busy; a stream skips the frame and says so once. A shot
- * that lands later is given back.
+ * @brief The display did not answer in KSHOT_DISPLAY_MS: the capture ends as
+ *        busy. A shot that lands later is given back.
  */
 static void shot_on_wait(Net * const me)
 {
     if ( (uint8_t)SP_DISPLAY == me->sp )
     {
-        bool const stream = ((uint8_t)KSHOT_STREAM == me->smode);
-
-        if ( (!stream) || ((me->ssaid & SHOT_SAID_DISPLAY) == 0U) )
-        {
-            KLOG_W(TAG, "shot: the display did not answer in %u ms",
-                   (unsigned)KSHOT_DISPLAY_MS);
-        }
-        if ( stream )
-        {
-            me->ssaid |= (uint8_t)SHOT_SAID_DISPLAY;   /* once a stream */
-            shot_frame_skip(me);
-        }
-        else
-        {
-            shot_end_with(me, KSHOT_R_BUSY);
-        }
+        KLOG_W(TAG, "shot: the display did not answer in %u ms",
+               (unsigned)KSHOT_DISPLAY_MS);
+        shot_end_with(me, KSHOT_R_BUSY);
     }
 }
 
 /**
- * @brief An upload order: check it, then a capture or a stream.
+ * @brief An upload order: check it, then ask for the glass.
  *
  * One upload at a time: a capture, or a dump being sent, is answered before
- * anything else is taken (upload_in_hand()); a stream is replaced by any
- * valid order, which ends it (`replaced`). A capture that follows a stream
- * waits for that stream's close.
+ * anything else is taken (upload_in_hand()).
  */
 static void shot_on_request(Net * const me, const NetShotReqEvt *r)
 {
-    bool const stream = (0U != r->fps) || (0U != r->secs);
-
     if ( upload_in_hand(me) )
     {
         shot_refuse(me, r->who, KSHOT_R_BUSY);
@@ -4972,10 +4573,6 @@ static void shot_on_request(Net * const me, const NetShotReqEvt *r)
     }
     else
     {
-        if ( (uint8_t)KSHOT_STREAM == me->smode )
-        {
-            shot_stream_end(me, "replaced");
-        }
         (void)snprintf(me->cw->shot_token, sizeof(me->cw->shot_token), "%s",
                        r->token);
         if ( !shot_url_build(me) )
@@ -4985,106 +4582,13 @@ static void shot_on_request(Net * const me, const NetShotReqEvt *r)
             shot_wipe(me);
             shot_refuse(me, r->who, KSHOT_R_CHANNEL);
         }
-        else if ( stream )
-        {
-            shot_stream_start(me, r);
-        }
         else
         {
             me->shwho = r->who;
             me->smode = (uint8_t)KSHOT_ONE;
-            if ( me->sclose || ((uint8_t)SJ_NONE != me->sjob) )
-            {
-                me->sp = (uint8_t)SP_WAIT;   /* the last stream's close first */
-                shot_kick(me);
-            }
-            else
-            {
-                shot_ask_display(me);
-            }
+            shot_ask_display(me);
         }
     }
-}
-
-/**
- * @brief A stop order: end the running stream (`stopped`), or say none runs.
- *
- * The stream ends the way every stream does, its connection's close owed
- * before anything else of the uploads goes out. A capture in hand is not a
- * stream and is left to finish.
- */
-static void shot_on_stop(Net * const me, const NetShotStopEvt *r)
-{
-    if ( (uint8_t)KSHOT_STREAM == me->smode )
-    {
-        shot_stream_end(me, "stopped");
-        shot_refuse(me, r->who, KSHOT_R_STOPPED);
-    }
-    else
-    {
-        shot_refuse(me, r->who, KSHOT_R_NO_STREAM);
-    }
-}
-
-/**
- * @brief A stream's frame landed: PUT it on the kept connection, or skip it.
- *
- * A busy codec, a frame past KSHOT_JPEG_CAP or a taken worker skip this frame
- * only. A display that cannot encode at all ends the stream with `display`.
- * The shot is given back before the job is submitted.
- */
-static void shot_frame_landed(Net * const me, const DisplayShotRspEvt *d)
-{
-    kdrv_net_req_t req;
-    kode_status_t  rc;
-
-    if ( (uint8_t)KODE_NO_RESOURCES == d->status )
-    {
-        shot_stream_end(me, "display");
-        return;
-    }
-    if ( (uint8_t)KODE_OK != d->status )
-    {
-        shot_frame_skip(me);
-        return;
-    }
-    if ( (!shot_ready(me)) || (!shot_url_build(me)) )
-    {
-        display_shot_release();
-        shot_stream_end(me, "channel");
-        return;
-    }
-    if ( me->busy || shot_chan_waits(me) )
-    {
-        display_shot_release();
-        shot_frame_skip(me);
-        return;
-    }
-    rc = kdrv_net_http_put_prepare(me->cw->shot_url, display_shot_buf(),
-                                   (size_t)d->len, SHOT_CONTENT_TYPE,
-                                   me->cw->jwt);
-    display_shot_release();
-    if ( KODE_OK != rc )
-    {
-        if ( (me->ssaid & SHOT_SAID_DRIVER) == 0U )
-        {
-            me->ssaid |= (uint8_t)SHOT_SAID_DRIVER;   /* once a stream */
-            KLOG_W(TAG, "shot: the network driver refused a frame (%d)", (int)rc);
-        }
-        shot_frame_skip(me);
-        return;
-    }
-    net_req_init(&req, KDRV_NET_JOB_HTTP_PUT);
-    req.keep = true;   /* a stream: the next frame reuses the connection */
-    if ( !net_submit(me, &req) )
-    {
-        kdrv_net_http_forget();   /* no job runs to wipe kdrv_net's copy */
-        shot_frame_skip(me);
-        return;
-    }
-    me->sbytes = d->len;
-    me->sjob   = (uint8_t)SJ_LIVE;
-    me->sp     = (uint8_t)SP_PUT;
 }
 
 /**
@@ -5108,11 +4612,6 @@ static void shot_on_display(Net * const me, const DisplayShotRspEvt *d)
         return;
     }
     (void)QTimeEvt_disarm(&me->sdtmo);
-    if ( (uint8_t)KSHOT_STREAM == me->smode )
-    {
-        shot_frame_landed(me, d);
-        return;
-    }
     if ( (uint8_t)KODE_OK != d->status )
     {
         if ( (uint8_t)KODE_ERROR == d->status )
@@ -5148,7 +4647,6 @@ static void shot_on_display(Net * const me, const DisplayShotRspEvt *d)
         return;
     }
     net_req_init(&req, KDRV_NET_JOB_HTTP_PUT);
-    req.keep = false;   /* one capture: the connection closes with the job */
     if ( !net_submit(me, &req) )
     {
         kdrv_net_http_forget();   /* no job runs to wipe kdrv_net's copy */
@@ -5158,64 +4656,6 @@ static void shot_on_display(Net * const me, const DisplayShotRspEvt *d)
     me->sbytes = d->len;
     me->sjob   = (uint8_t)SJ_LIVE;
     me->sp     = (uint8_t)SP_PUT;
-}
-
-/**
- * @brief A stream's PUT came back: count it, drop it, or end the stream.
- *
- * Any 2xx is a frame taken. 429 drops that frame (frames under 100 ms apart). 404
- * is a link that expired; 401, 413, 415 and any other refusal would refuse
- * every frame after it. No answer, no status line or a server error is a
- * network error, and KSHOT_STREAM_ERR_MAX of them in a row end the stream.
- */
-static void shot_on_frame(Net * const me, uint8_t job_status)
-{
-    kdrv_net_http_result_t r;
-    bool                   failed = false;
-
-    me->sp     = (uint8_t)SP_IDLE;
-    me->sbytes = 0U;
-    if ( (uint8_t)KODE_OK != job_status )
-    {
-        kdrv_net_http_forget();
-        failed = true;
-    }
-    else
-    {
-        kdrv_net_http_result(&r);
-        kdrv_net_http_forget();
-        if ( (SHOT_HTTP_OK_MIN <= r.status) && (SHOT_HTTP_OK_END > r.status) )
-        {
-            me->ssent++;
-            me->serrs = 0U;
-        }
-        else if ( SHOT_HTTP_TOO_MANY == r.status )
-        {
-            me->sskip++;
-            me->serrs = 0U;   /* an answer: the network works */
-        }
-        else if ( SHOT_HTTP_EXPIRED == r.status )
-        {
-            shot_stream_end(me, "expired");
-        }
-        else if ( (0U == r.status) || (SHOT_HTTP_SERVER_ERROR <= r.status) )
-        {
-            failed = true;
-        }
-        else
-        {
-            /* 401, 413, 415, a redirect (none is followed), a 409. */
-            shot_stream_end(me, "refused");
-        }
-    }
-    if ( failed )
-    {
-        me->serrs++;
-        if ( (uint8_t)KSHOT_STREAM_ERR_MAX <= me->serrs )
-        {
-            shot_stream_end(me, "network");
-        }
-    }
 }
 
 /**
@@ -5268,10 +4708,10 @@ static void shot_on_http(Net * const me, uint8_t job_status)
 }
 
 /**
- * @brief The worker finished a job of the uploads (a PUT or a close).
+ * @brief The worker finished a capture's PUT.
  *
- * A live PUT is read by the capture or the stream it belongs to; a stale one
- * - its upload already ended - is only wiped; a close says nothing.
+ * A live one answers the order; a stale one - its upload already ended - is
+ * only wiped.
  */
 static void shot_on_job(Net * const me, uint8_t job_status)
 {
@@ -5280,14 +4720,7 @@ static void shot_on_job(Net * const me, uint8_t job_status)
     me->sjob = (uint8_t)SJ_NONE;
     if ( (uint8_t)SJ_LIVE == job )
     {
-        if ( (uint8_t)KSHOT_STREAM == me->smode )
-        {
-            shot_on_frame(me, job_status);
-        }
-        else
-        {
-            shot_on_http(me, job_status);
-        }
+        shot_on_http(me, job_status);
     }
     else if ( (uint8_t)SJ_STALE == job )
     {
@@ -5296,7 +4729,7 @@ static void shot_on_job(Net * const me, uint8_t job_status)
     }
     else
     {
-        /* The close: nothing to read. */
+        /* Not an upload's. */
     }
 }
 
@@ -5304,8 +4737,7 @@ static void shot_on_job(Net * const me, uint8_t job_status)
  * @brief The PUT with the worker outlived its guard: end its upload now.
  *
  * The worker may still be writing the driver's tables, so nothing is read:
- * the PUT is marked stale. A capture is answered KSHOT_R_NO_ANSWER; a stream's
- * frame counts as a network error.
+ * the PUT is marked stale and the capture answered KSHOT_R_NO_ANSWER.
  *
  * @param me The AO.
  */
@@ -5314,20 +4746,7 @@ static void shot_put_expired(Net * const me)
     if ( (uint8_t)SJ_LIVE == me->sjob )
     {
         me->sjob = (uint8_t)SJ_STALE;
-        if ( (uint8_t)KSHOT_STREAM == me->smode )
-        {
-            me->sp     = (uint8_t)SP_IDLE;
-            me->sbytes = 0U;
-            me->serrs++;
-            if ( (uint8_t)KSHOT_STREAM_ERR_MAX <= me->serrs )
-            {
-                shot_stream_end(me, "network");
-            }
-        }
-        else
-        {
-            shot_end_with(me, KSHOT_R_NO_ANSWER);
-        }
+        shot_end_with(me, KSHOT_R_NO_ANSWER);
     }
 }
 #endif /* CONFIG_KODEOS_SHOT_HTTP */
@@ -5355,14 +4774,13 @@ static bool dump_ready(const Net * const me)
 }
 
 /**
- * @brief Whether the network is taken: a job with the worker, an upload that
- *        waits for its answer, a stream, or the close a stream owes.
+ * @brief Whether the network is taken: a job with the worker, or an upload
+ *        that waits for its answer.
  */
 static bool dump_busy(const Net * const me)
 {
 #if CONFIG_KODEOS_SHOT_HTTP
-    return me->busy || upload_in_hand(me) || ((uint8_t)KSHOT_IDLE != me->smode)
-           || me->sclose;
+    return me->busy || upload_in_hand(me) || ((uint8_t)KSHOT_IDLE != me->smode);
 #else
     return me->busy || upload_in_hand(me);
 #endif
@@ -5544,7 +4962,6 @@ static void dump_send(Net * const me, QActive *who)
     if ( KDUMP_R_OK == result )
     {
         net_req_init(&req, KDRV_NET_JOB_HTTP_PUT);
-        req.keep = false;   /* one dump: the connection closes with the job */
         if ( !net_submit(me, &req) )
         {
             kdrv_net_http_forget();   /* no job runs to wipe kdrv_net's copy */
@@ -5661,7 +5078,7 @@ static void dump_put_expired(Net * const me)
 #endif /* CONFIG_KODEOS_DUMP_HTTP */
 
 #if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP
-/** @brief The worker finished a PUT or a close: the dump's, or the uploads'. */
+/** @brief The worker finished a PUT: the dump's, or a capture's. */
 static void upload_on_job(Net * const me, uint8_t job_status)
 {
 #if CONFIG_KODEOS_DUMP_HTTP && CONFIG_KODEOS_SHOT_HTTP
@@ -5818,7 +5235,7 @@ static void net_leave(Net * const me)
 /** @brief The busy reasons of a round, each short enough for LowPowerReadyEvt.why. */
 #define NET_LP_WHY_JOB       "net job"        /**< A worker job is out.              */
 #define NET_LP_WHY_TRANSFER  "net transfer"   /**< A download is open.               */
-#define NET_LP_WHY_SHOT      "screen upload"  /**< A capture or a stream is under way. */
+#define NET_LP_WHY_SHOT      "screen upload"  /**< A capture is under way.           */
 #define NET_LP_WHY_LEAVING   "net leaving"    /**< A jump asked for the leave.       */
 #define NET_LP_WHY_JOINING   "net joining"    /**< The channel is between steps of a join. */
 #define NET_LP_WHY_WAKE      "net wake"       /**< The wake time had no event to go in. */
@@ -6507,22 +5924,11 @@ void Net_ctor(void)
     me->cnote[0]     = '\0';
 #if CONFIG_KODEOS_SHOT_HTTP
     QTimeEvt_ctorX(&me->sdtmo, &me->super, NET_SHOT_WAIT_SIG, 0U);
-    QTimeEvt_ctorX(&me->stmo, &me->super, NET_SHOT_TICK_SIG, 0U);
     me->shwho        = NULL;
     me->sbytes       = 0U;
-    me->sfrom_ms     = 0U;
-    me->sran_ms      = 0U;
-    me->ssent        = 0U;
-    me->sskip        = 0U;
-    me->ssecs        = 0U;
-    me->sfps         = 0U;
     me->smode        = (uint8_t)KSHOT_IDLE;
     me->sp           = (uint8_t)SP_IDLE;
     me->sjob         = (uint8_t)SJ_NONE;
-    me->serrs        = 0U;
-    me->ssaid        = 0U;
-    me->sdue         = false;
-    me->sclose       = false;
 #endif
 #if CONFIG_KODEOS_DUMP_HTTP
     me->dwho         = NULL;
@@ -7291,8 +6697,7 @@ static void net_done_net(Net * const me, kdrv_net_job_t type, kode_status_t rc,
             }
             break;
         }
-        case KDRV_NET_JOB_HTTP_PUT:
-        case KDRV_NET_JOB_HTTP_CLOSE: {
+        case KDRV_NET_JOB_HTTP_PUT: {
             /* Never gated on @p replied: the upload's own record says whether
              * somebody still waits (SJ_LIVE, a dump's asker) and what a
              * late end owes (SJ_STALE, or a dump answered: no answer, and
@@ -7377,9 +6782,6 @@ static void net_job_done(Net * const me, KqpWorkerDoneEvt const * const j)
     }
 #if CONFIG_KODEOS_CHANNEL
     chan_after_job(me);
-#if CONFIG_KODEOS_SHOT_HTTP
-    shot_kick(me);   /* after the channel's own step: it goes first */
-#endif
 #endif
     net_leave_settle(me);
 #if CONFIG_KODE_LOWPOWER
@@ -7636,13 +7038,10 @@ static void chan_state_answer(const Net * const me)
         cs->next_s  = 0U;
         cs->lost    = 0U;
         cs->fast    = false;
-        cs->shot         = (uint8_t)KSHOT_IDLE;
-        cs->shot_sent    = 0U;
-        cs->shot_fps_x10 = 0U;
-        cs->shot_left_s  = 0U;
-        cs->keep_s       = 0U;
-        cs->session      = (uint8_t)CHAN_SESSION_NONE;
-        cs->dumps        = false;
+        cs->shot    = (uint8_t)KSHOT_IDLE;
+        cs->keep_s  = 0U;
+        cs->session = (uint8_t)CHAN_SESSION_NONE;
+        cs->dumps   = false;
         QACTIVE_PUBLISH(&cs->super, &me->super);
     }
 #endif
@@ -7923,11 +7322,6 @@ static QState Net_root(Net * const me, QEvt const * const e)
             status = Q_HANDLED();
             break;
         }
-        case NET_SHOT_STOP_SIG: {
-            shot_on_stop(me, Q_EVT_CAST(NetShotStopEvt));
-            status = Q_HANDLED();
-            break;
-        }
         case DISPLAY_SHOT_RSP_SIG: {
             shot_on_display(me, Q_EVT_CAST(DisplayShotRspEvt));
             status = Q_HANDLED();
@@ -7935,11 +7329,6 @@ static QState Net_root(Net * const me, QEvt const * const e)
         }
         case NET_SHOT_WAIT_SIG: {
             shot_on_wait(me);
-            status = Q_HANDLED();
-            break;
-        }
-        case NET_SHOT_TICK_SIG: {
-            shot_on_tick(me);
             status = Q_HANDLED();
             break;
         }

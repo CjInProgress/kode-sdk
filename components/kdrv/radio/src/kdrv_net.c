@@ -830,19 +830,17 @@ void kdrv_net_stream_close(void)
 
 /* ---- HTTP --------------------------------------------------------------- */
 
-/** The PUT's buffers and the connection a kept PUT leaves open. One block in
- *  PSRAM, taken by the first kdrv_net_http_put_prepare() and never freed: the
- *  body alone is KDRV_NET_PUT_MAX bytes, which internal RAM does not have to
- *  give. The setter writes it and the worker reads it; the job wipes the
- *  bytes it used when it ends, and kdrv_net_http_forget() those of a PUT
- *  whose job never ran (put_wipe()). The setter keeps no record of a job and
- *  refuses nothing for one: AO_Net calls it only while its worker is idle. */
+/** The PUT's buffers. One block in PSRAM, taken by the first
+ *  kdrv_net_http_put_prepare() and never freed: the body alone is
+ *  KDRV_NET_PUT_MAX bytes, which internal RAM does not have to give. The
+ *  setter writes it and the worker reads it; the job wipes the bytes it used
+ *  when it ends, and kdrv_net_http_forget() those of a PUT whose job never ran
+ *  (put_wipe()). The setter keeps no record of a job and refuses nothing for
+ *  one: AO_Net calls it only while its worker is idle. */
 typedef struct {
     uint8_t body[KDRV_NET_PUT_MAX];
     size_t  len;
     char    url[KDRV_NET_PUT_URL_MAX];
-    char    kept_url[KDRV_NET_PUT_URL_MAX];   /**< What the kept handle is open
-                                               *   for; "" while none is.      */
     char    type[KDRV_NET_PUT_TYPE_MAX];
     char    auth[KDRV_NET_AUTH_MAX];          /**< "Bearer <jwt>", wiped by the
                                                *   job that used it.           */
@@ -850,10 +848,10 @@ typedef struct {
 
 static net_put_t *s_put;
 
-/** Wipe what a PUT was prepared with but the kept URL: the body's bytes that
- *  were used and its length, the URL (the token is in its path) and the
- *  bearer. The body can be a core dump, which no console can read. Only the
- *  bytes used are written, so a stream of captures pays for its frame alone. */
+/** Wipe what a PUT was prepared with: the body's bytes that were used and its
+ *  length, the URL (the token is in its path) and the bearer. The body can be
+ *  a core dump, which no console can read. Only the bytes used are written, so
+ *  a capture pays for its own bytes alone. */
 static void put_wipe(void)
 {
     if ( NULL != s_put )
@@ -870,9 +868,6 @@ static void put_wipe(void)
         (void)memset(s_put->auth, 0, sizeof(s_put->auth));
     }
 }
-
-/** The connection the last kept PUT left open, or NULL. */
-static esp_http_client_handle_t s_kept;
 
 kode_status_t kdrv_net_url_host(const char *url, char *out, size_t cap)
 {
@@ -904,48 +899,6 @@ kode_status_t kdrv_net_url_host(const char *url, char *out, size_t cap)
     (void)memcpy(out, host, n);
     out[n] = '\0';
     return KODE_OK;
-}
-
-/** @brief Let go of the connection a kept PUT left open. Safe when none is. */
-static void put_drop_kept(void)
-{
-    if ( NULL != s_kept )
-    {
-        (void)esp_http_client_close(s_kept);
-        (void)esp_http_client_cleanup(s_kept);
-        s_kept = NULL;
-    }
-    if ( NULL != s_put )
-    {
-        (void)memset(s_put->kept_url, 0, sizeof(s_put->kept_url));
-    }
-}
-
-/**
- * @brief The kept connection when it is open for @p url, else none.
- *
- * Another URL means the kept one is of no use to this request, and it is let
- * go of before a new one is made: one TLS session at a time is what the
- * internal pool can afford.
- *
- * @param url Where the PUT is going.
- * @return The handle to reuse, taken out of the keeper's hands; or NULL.
- */
-static esp_http_client_handle_t put_take_kept(const char *url)
-{
-    if ( (NULL == s_kept) || (NULL == s_put) )
-    {
-        return NULL;
-    }
-    if ( strcmp(s_put->kept_url, url) != 0 )
-    {
-        put_drop_kept();
-        return NULL;
-    }
-    esp_http_client_handle_t const h = s_kept;
-    s_kept = NULL;
-    (void)memset(s_put->kept_url, 0, sizeof(s_put->kept_url));
-    return h;
 }
 
 /** Guards s_quiet_users: a request from AO_Net's worker and one from an
@@ -1098,8 +1051,6 @@ static bool exchange_time_set(esp_http_client_handle_t h, uint32_t t0,
  * @param headers  Headers of the caller's own, ended by a NULL name; NULL
  *                 sends none. Sent last, so one of them replaces a header of
  *                 the same name set before it.
- * @param keep     PUT only: leave the connection open when the exchange
- *                 succeeded, for the next PUT to the same URL to reuse.
  * @param range    A GET of one range: the bytes from @c first on, as many
  *                 as @p cap, and the body is read no further than @p cap
  *                 whatever the server sends. NULL asks for the whole body.
@@ -1119,7 +1070,7 @@ static kode_status_t http_exchange(const char *url,
                                    const char *body, size_t body_len,
                                    const char *ctype, const char *auth,
                                    const kdrv_net_header_t *headers,
-                                   bool keep, net_range_t *range,
+                                   net_range_t *range,
                                    uint8_t *buf, uint32_t cap,
                                    kdrv_net_http_result_t *out,
                                    uint32_t timeout_ms)
@@ -1153,47 +1104,39 @@ static kode_status_t http_exchange(const char *url,
         return KODE_ERROR;
     }
 
-    esp_http_client_handle_t h = NULL;
+    esp_http_client_config_t cfg;
+    (void)memset(&cfg, 0, sizeof(cfg));
+    cfg.url                   = url;
+    cfg.method                = method;
+    cfg.timeout_ms            = (int)timeout_ms;
     if ( HTTP_METHOD_PUT == method )
     {
-        h = put_take_kept(url);
+        /* A redirect would carry the bearer to wherever it points, and
+         * max_redirection_count = 0 does not mean none: esp_http_client
+         * reads it as its default of ten. */
+        cfg.disable_auto_redirect = true;
     }
+    /* The Mozilla bundle, so https:// against a public host works with no
+     * certificate to ship. Harmless on plain http, which never asks for
+     * it. */
+    cfg.crt_bundle_attach     = esp_crt_bundle_attach;
+    if ( own )
+    {
+        /* Room for the longest header kdrv_net_headers_ok() lets through. */
+        cfg.buffer_size_tx = (int)NET_HEADER_TX_BYTES;
+    }
+    if ( NULL != range )
+    {
+        /* The total rides in a response header, which the client hands
+         * out only through its event hook. */
+        cfg.event_handler = &range_on_event;
+        cfg.user_data     = range;
+    }
+
+    esp_http_client_handle_t const h = esp_http_client_init(&cfg);
     if ( NULL == h )
     {
-        esp_http_client_config_t cfg;
-        (void)memset(&cfg, 0, sizeof(cfg));
-        cfg.url                   = url;
-        cfg.method                = method;
-        cfg.timeout_ms            = (int)timeout_ms;
-        if ( HTTP_METHOD_PUT == method )
-        {
-            /* A redirect would carry the bearer to wherever it points, and
-             * max_redirection_count = 0 does not mean none: esp_http_client
-             * reads it as its default of ten. */
-            cfg.disable_auto_redirect = true;
-        }
-        /* The Mozilla bundle, so https:// against a public host works with no
-         * certificate to ship. Harmless on plain http, which never asks for
-         * it. */
-        cfg.crt_bundle_attach     = esp_crt_bundle_attach;
-        if ( own )
-        {
-            /* Room for the longest header kdrv_net_headers_ok() lets through. */
-            cfg.buffer_size_tx = (int)NET_HEADER_TX_BYTES;
-        }
-        if ( NULL != range )
-        {
-            /* The total rides in a response header, which the client hands
-             * out only through its event hook. */
-            cfg.event_handler = &range_on_event;
-            cfg.user_data     = range;
-        }
-
-        h = esp_http_client_init(&cfg);
-        if ( NULL == h )
-        {
-            return KODE_ERROR;
-        }
+        return KODE_ERROR;
     }
 
     kode_status_t rc = KODE_OK;
@@ -1213,17 +1156,12 @@ static kode_status_t http_exchange(const char *url,
     }
     if ( NULL != auth )
     {
-        /* Every request, kept handle or not: the token may have been renewed
-         * since the last one. */
         (void)esp_http_client_set_header(h, "Authorization", auth);
     }
     for ( uint32_t i = 0U; own && (NULL != headers[i].name); i++ )
     {
         (void)esp_http_client_set_header(h, headers[i].name, headers[i].value);
     }
-    /* A kept connection still holds the last wait of the exchange before it;
-     * this one starts with its whole budget. */
-    (void)esp_http_client_set_timeout_ms(h, (int)timeout_ms);
     /* open() writes the request line and the headers, and at DEBUG the client
      * logs them whole: a bearer among them is held out of the log. */
     esp_err_t err   = ESP_ERR_INVALID_STATE;
@@ -1288,10 +1226,7 @@ static kode_status_t http_exchange(const char *url,
         if ( 0 > cl )
         {
             /* No answer came: the server ended the connection before a
-             * status line, or a kept connection it had closed meanwhile took
-             * the request in its socket buffer and fails here. Reading on
-             * would report a status nobody sent, or the old reply's end as
-             * this one's. */
+             * status line. Reading on would report a status nobody sent. */
             KLOG_W(TAG, "%s %s: no answer", verb, shown);
             rc = KODE_ERROR;
         }
@@ -1408,16 +1343,6 @@ static kode_status_t http_exchange(const char *url,
                                        || ((uint32_t)out->content_length > out->kept));
             out->range_total = range->total;
         }
-        if ( keep && (KODE_OK == rc) && (HTTP_METHOD_PUT == method)
-            && (NULL != s_put) && esp_http_client_is_persistent_connection(h) )
-        {
-            /* Answered to its end, and the server said the connection stays
-             * open (a protocol fact, not a policy): the next PUT to this URL
-             * picks it up where it is. Anything else is closed here. */
-            (void)snprintf(s_put->kept_url, sizeof(s_put->kept_url), "%s", url);
-            s_kept = h;
-            return rc;
-        }
         (void)esp_http_client_close(h);
     }
 
@@ -1434,7 +1359,7 @@ kode_status_t kdrv_net_http_get(const char *url, const kdrv_net_header_t *header
     {
         return KODE_ERROR;
     }
-    return http_exchange(url, HTTP_METHOD_GET, NULL, 0U, NULL, NULL, headers, false, NULL,
+    return http_exchange(url, HTTP_METHOD_GET, NULL, 0U, NULL, NULL, headers, NULL,
                          buf, cap, out, timeout_ms);
 }
 
@@ -1451,7 +1376,7 @@ kode_status_t kdrv_net_http_get_range(const char *url, uint64_t offset,
     {
         return KODE_ERROR;
     }
-    return http_exchange(url, HTTP_METHOD_GET, NULL, 0U, NULL, NULL, headers, false, &range,
+    return http_exchange(url, HTTP_METHOD_GET, NULL, 0U, NULL, NULL, headers, &range,
                          buf, cap, out, timeout_ms);
 }
 
@@ -1475,7 +1400,7 @@ kode_status_t kdrv_net_http_post(const char *url, const char *body,
         body = NULL;   /* nothing to write after the headers */
     }
     return http_exchange(url, HTTP_METHOD_POST, body, (size_t)len, ctype,
-                         NULL, headers, false, NULL, buf, cap, out, timeout_ms);
+                         NULL, headers, NULL, buf, cap, out, timeout_ms);
 }
 
 /** The next POST's body. Allocated on first use; a job reads it, the setter
@@ -2486,7 +2411,7 @@ static kode_status_t net_do_http_post(const kdrv_net_req_t *req)
         return KODE_ERROR;
     }
     return http_exchange(req->url, HTTP_METHOD_POST, s_post.body, s_post.len,
-                         "application/json", NULL, NULL, false, NULL,
+                         "application/json", NULL, NULL, NULL,
                          r->body, (uint32_t)KDRV_NET_BODY_MAX, &r->http,
                          NET_HTTP_TIMEOUT_MS);
 }
@@ -2495,10 +2420,9 @@ static kode_status_t net_do_http_post(const kdrv_net_req_t *req)
  *  job already wiped - is refused here, with the result table cleared so a
  *  stale answer is not read as its own. The body, the bearer and the URL (the
  *  token is in its path) are wiped as soon as the job is over, whatever it
- *  came to (put_wipe()): the body can be a core dump. A kept handle's own copy
- *  of the URL, kept_url, goes with the handle. ESP-IDF's HTTP client is held
- *  at INFO for the exchange, because at DEBUG it logs the headers whole. */
-static kode_status_t net_do_http_put(const kdrv_net_req_t *req)
+ *  came to (put_wipe()): the body can be a core dump. ESP-IDF's HTTP client is
+ *  held at INFO for the exchange, because at DEBUG it logs the headers whole. */
+static kode_status_t net_do_http_put(void)
 {
     kode_status_t rc = KODE_ERROR;
     NetResults * const r = net_results();
@@ -2524,29 +2448,13 @@ static kode_status_t net_do_http_put(const kdrv_net_req_t *req)
     {
         rc = http_exchange(
             s_put->url, HTTP_METHOD_PUT, (const char *)s_put->body, s_put->len,
-            s_put->type, s_put->auth, NULL, req->keep, NULL,
+            s_put->type, s_put->auth, NULL, NULL,
             r->body, (uint32_t)KDRV_NET_BODY_MAX, &r->http,
             NET_HTTP_TIMEOUT_MS);
         net_quiet_give();
     }
     put_wipe();
     return rc;
-}
-
-/** The HTTP_CLOSE job: let go of what a kept PUT left open. The result table
- *  reads status 0, so the answer cannot be mistaken for a PUT's. */
-static kode_status_t net_do_http_close(void)
-{
-    NetResults * const r = net_results();
-
-    if ( NULL == r )
-    {
-        return KODE_NO_RESOURCES;
-    }
-    (void)memset(&r->http, 0, sizeof(r->http));
-    r->http.content_length = -1;
-    put_drop_kept();
-    return KODE_OK;
 }
 
 /** The UDP_SEND job. */
@@ -2588,10 +2496,7 @@ kode_status_t kdrv_net_run(const kdrv_net_req_t *req)
             rc = net_do_http_post(req);
             break;
         case KDRV_NET_JOB_HTTP_PUT:
-            rc = net_do_http_put(req);
-            break;
-        case KDRV_NET_JOB_HTTP_CLOSE:
-            rc = net_do_http_close();
+            rc = net_do_http_put();
             break;
         case KDRV_NET_JOB_UDP_SEND:
             rc = net_do_udp(req);

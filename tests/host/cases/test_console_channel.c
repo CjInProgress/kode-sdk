@@ -112,18 +112,10 @@ static unsigned net_mailbox_drain(void)
     return n;
 }
 
-/** The upload fields AO_Net adds to the state. */
-typedef struct {
-    uint8_t  mode;      /**< kshot_mode_t.                         */
-    uint32_t sent;      /**< Frames the server took.               */
-    uint16_t fps_x10;   /**< The rate achieved, times ten.         */
-    uint32_t left_s;    /**< Seconds the running stream has left.  */
-} shot_state_t;
-
 static void state_from_net_shot(uint8_t state, const char *why,
                                 uint32_t since_s, uint32_t next_s,
                                 uint32_t lost, const char *broker, bool fast,
-                                shot_state_t shot)
+                                kshot_mode_t shot)
 {
     ChannelStateEvt e;
 
@@ -134,10 +126,7 @@ static void state_from_net_shot(uint8_t state, const char *why,
     e.next_s  = next_s;
     e.lost    = lost;
     e.fast    = fast;
-    e.shot         = shot.mode;
-    e.shot_sent    = shot.sent;
-    e.shot_fps_x10 = shot.fps_x10;
-    e.shot_left_s  = shot.left_s;
+    e.shot    = (uint8_t)shot;
     (void)snprintf(e.why, sizeof(e.why), "%s", why);
     (void)snprintf(e.broker, sizeof(e.broker), "%s", broker);
     QASM_DISPATCH(AO_Console, &e.super, 0U);
@@ -147,9 +136,8 @@ static void state_from_net(uint8_t state, const char *why, uint32_t since_s,
                            uint32_t next_s, uint32_t lost, const char *broker,
                            bool fast)
 {
-    shot_state_t const none = { 0U, 0U, 0U, 0U };
-
-    state_from_net_shot(state, why, since_s, next_s, lost, broker, fast, none);
+    state_from_net_shot(state, why, since_s, next_s, lost, broker, fast,
+                        KSHOT_IDLE);
 }
 
 /** @brief The serial as the record spells it: quoted, or `-` when unknown. */
@@ -183,7 +171,7 @@ TEST_CASE("channel_info while waiting says why and when the next try is",
     (void)snprintf(want, sizeof(want),
                    ">|channel=waiting serial=%s broker=- since_s=0 "
                    "why=channel_unavailable next_s=40 lost=0 fast=off "
-                   "shot=idle sent=0 fps_got=0.0 left_s=0", serial);
+                   "shot=idle keep=- session=-", serial);
     TEST_ASSERT_TRUE_MESSAGE(replied(want), want);
     TEST_ASSERT_EQUAL_UINT(1U, replied_count(">|channel="));
     TEST_ASSERT_TRUE(replied(">ok"));
@@ -208,7 +196,7 @@ TEST_CASE("channel_info while up has a broker and no next try",
     (void)snprintf(want, sizeof(want),
                    ">|channel=up serial=%s broker=\"mqtts://kodes.kode.diy:8883\" "
                    "since_s=125 why=- next_s=- lost=3 fast=on "
-                   "shot=idle sent=0 fps_got=0.0 left_s=0", serial);
+                   "shot=idle keep=- session=-", serial);
     TEST_ASSERT_TRUE_MESSAGE(replied(want), want);
     TEST_ASSERT_TRUE(replied(">ok"));
 }
@@ -271,76 +259,40 @@ TEST_CASE("channel_info keeps a why that is not a word on one line",
 
     TEST_ASSERT_TRUE(replied(">|channel=refused serial="));
     TEST_ASSERT_TRUE(replied(" why=bad__cert__x next_s=- lost=0 fast=off "
-                             "shot=idle sent=0 fps_got=0.0 left_s=0"));
+                             "shot=idle keep=- session=-"));
     TEST_ASSERT_TRUE(replied(">ok"));
 }
 
-/** @brief Ask, answer with @p shot, and say whether the record holds @p tail. */
-static void shot_record(shot_state_t shot, const char *tail)
+TEST_CASE("channel_info while a capture is under way says one",
+          "[console_channel]")
 {
     console_up();
     (void)net_mailbox_drain();
     type_line("channel_info");
     (void)net_mailbox_drain();
     state_from_net_shot((uint8_t)CHAN_UP, "", 7U, 0U, 0U,
-                        "mqtts://kodes.kode.diy:8883", true, shot);
+                        "mqtts://kodes.kode.diy:8883", true, KSHOT_ONE);
 
-    TEST_ASSERT_TRUE_MESSAGE(replied(tail), tail);
+    TEST_ASSERT_TRUE(replied(" fast=on shot=one keep=- session=-"));
     TEST_ASSERT_EQUAL_UINT(1U, replied_count(">|channel="));
     TEST_ASSERT_TRUE(replied(">ok"));
     TEST_ASSERT_FALSE(replied(">err"));
 }
 
-TEST_CASE("channel_info while a stream runs says how it is going",
-          "[console_channel]")
-{
-    shot_state_t const s = { (uint8_t)KSHOT_STREAM, 118U, 39U, 30U };
-
-    shot_record(s, " fast=on shot=stream sent=118 fps_got=3.9 left_s=30");
-}
-
-TEST_CASE("channel_info keeps the last stream's numbers once it ended",
-          "[console_channel]")
-{
-    shot_state_t const s = { (uint8_t)KSHOT_IDLE, 240U, 40U, 0U };
-
-    shot_record(s, " shot=idle sent=240 fps_got=4.0 left_s=0");
-}
-
-TEST_CASE("channel_info while one capture is under way says one",
-          "[console_channel]")
-{
-    shot_state_t const s = { (uint8_t)KSHOT_ONE, 0U, 0U, 0U };
-
-    shot_record(s, " shot=one sent=0 fps_got=0.0 left_s=0");
-}
-
-TEST_CASE("fps_got prints tenths with integers: 0.5 and 10.0",
-          "[console_channel]")
-{
-    shot_state_t const half = { (uint8_t)KSHOT_STREAM, 1U, 5U, 9U };
-    shot_state_t const ten  = { (uint8_t)KSHOT_STREAM, 50U, 100U, 9U };
-
-    shot_record(half, " fps_got=0.5 left_s=9");
-    shot_record(ten, " fps_got=10.0 left_s=9");
-}
-
 TEST_CASE("channel_info with every number at its widest is still one whole "
           "record", "[console_channel]")
 {
-    shot_state_t const s = { (uint8_t)KSHOT_STREAM, 4294967295U, 65535U,
-                             4294967295U };
-
     console_up();
     (void)net_mailbox_drain();
     type_line("channel_info");
     (void)net_mailbox_drain();
     state_from_net_shot((uint8_t)CHAN_WAITING, "channel_unavailable",
                         4294967295U, 4294967295U, 4294967295U,
-                        "mqtts://kodes.kode.diy:8883", true, s);
+                        "mqtts://kodes.kode.diy:8883", true, KSHOT_IDLE);
 
-    TEST_ASSERT_TRUE(replied(" shot=stream sent=4294967295 fps_got=6553.5 "
-                             "left_s=4294967295"));
+    TEST_ASSERT_TRUE(replied(" since_s=4294967295 why=channel_unavailable "
+                             "next_s=4294967295 lost=4294967295 fast=on "
+                             "shot=idle keep=- session=-"));
     TEST_ASSERT_TRUE(replied(">ok"));
 }
 
@@ -352,12 +304,11 @@ static void broker_of(char *out, size_t cap, size_t chars)
     out[chars] = '\0';
 }
 
-TEST_CASE("a 90-character broker with a stream running prints whole, with "
-          "every shot field", "[console_channel]")
+TEST_CASE("a 90-character broker with a capture under way prints whole, "
+          "with every field after it", "[console_channel]")
 {
     char broker[KODE_MQTT_URI_MAX];
     char want_broker[WANT_BROKER_MAX];
-    shot_state_t const s = { (uint8_t)KSHOT_STREAM, 118U, 39U, 30U };
 
     broker_of(broker, sizeof(broker), 90U);
     (void)snprintf(want_broker, sizeof(want_broker), "broker=\"%s\" since_s=",
@@ -367,11 +318,11 @@ TEST_CASE("a 90-character broker with a stream running prints whole, with "
     (void)net_mailbox_drain();
     type_line("channel_info");
     (void)net_mailbox_drain();
-    state_from_net_shot((uint8_t)CHAN_UP, "", 7U, 0U, 3U, broker, true, s);
+    state_from_net_shot((uint8_t)CHAN_UP, "", 7U, 0U, 3U, broker, true,
+                        KSHOT_ONE);
 
     TEST_ASSERT_TRUE_MESSAGE(replied(want_broker), want_broker);
-    TEST_ASSERT_TRUE(replied(" fast=on shot=stream sent=118 fps_got=3.9 "
-                             "left_s=30"));
+    TEST_ASSERT_TRUE(replied(" fast=on shot=one keep=- session=-"));
     TEST_ASSERT_EQUAL_UINT(1U, replied_count(">|channel="));
     TEST_ASSERT_TRUE(replied(">ok"));
     TEST_ASSERT_FALSE_MESSAGE(replied("cut to fit"), "the URI was cut");
@@ -382,7 +333,6 @@ TEST_CASE("the longest broker the event carries prints whole at typical "
 {
     char broker[KODE_MQTT_URI_MAX];
     char want_broker[WANT_BROKER_MAX];
-    shot_state_t const s = { (uint8_t)KSHOT_STREAM, 3000U, 100U, 300U };
 
     broker_of(broker, sizeof(broker), KODE_MQTT_URI_MAX - 1U);
     (void)snprintf(want_broker, sizeof(want_broker), "broker=\"%s\" since_s=",
@@ -392,10 +342,11 @@ TEST_CASE("the longest broker the event carries prints whole at typical "
     (void)net_mailbox_drain();
     type_line("channel_info");
     (void)net_mailbox_drain();
-    state_from_net_shot((uint8_t)CHAN_UP, "", 86400U, 0U, 1000U, broker, true, s);
+    state_from_net_shot((uint8_t)CHAN_UP, "", 86400U, 0U, 1000U, broker, true,
+                        KSHOT_ONE);
 
     TEST_ASSERT_TRUE_MESSAGE(replied(want_broker), want_broker);
-    TEST_ASSERT_TRUE(replied(" shot=stream sent=3000 fps_got=10.0 left_s=300"));
+    TEST_ASSERT_TRUE(replied(" shot=one keep=- session=-"));
     TEST_ASSERT_FALSE(replied("cut to fit"));
 }
 
@@ -403,21 +354,23 @@ TEST_CASE("at the widest numbers a long broker is cut, never the fields "
           "after it", "[console_channel]")
 {
     char broker[KODE_MQTT_URI_MAX];
-    shot_state_t const s = { (uint8_t)KSHOT_STREAM, 4294967295U, 65535U,
-                             4294967295U };
 
     broker_of(broker, sizeof(broker), KODE_MQTT_URI_MAX - 1U);
+    /* Quotes, each escaped on the line: wider than the line can ever leave. */
+    (void)memset(&broker[KODE_MQTT_URI_MAX / 2U], '"',
+                 (KODE_MQTT_URI_MAX / 2U) - 1U);
 
     console_up();
     (void)net_mailbox_drain();
     type_line("channel_info");
     (void)net_mailbox_drain();
     state_from_net_shot((uint8_t)CHAN_NO_IDENTITY, "abcdefghijklmnopqrstuvw",
-                        4294967295U, 0U, 4294967295U, broker, true, s);
+                        4294967295U, 0U, 4294967295U, broker, true,
+                        KSHOT_IDLE);
 
     TEST_ASSERT_TRUE(replied("\" since_s=4294967295 why=abcdefghijklmnopqrstuvw"));
-    TEST_ASSERT_TRUE(replied(" shot=stream sent=4294967295 fps_got=6553.5 "
-                             "left_s=4294967295"));
+    TEST_ASSERT_TRUE(replied(" lost=4294967295 fast=on shot=idle keep=- "
+                             "session=-"));
     TEST_ASSERT_TRUE_MESSAGE(replied("cut to fit"), "a cut says so");
     TEST_ASSERT_TRUE(replied(">ok"));
 }
@@ -446,13 +399,13 @@ TEST_CASE("channel_info ends with the session age and what the broker did with i
         const char *tail;
     } rows[] = {
         { (uint8_t)CHAN_UP,      86400U,      (uint8_t)CHAN_SESSION_RESUMED,
-          " left_s=0 keep=86400 session=resumed" },
+          " shot=idle keep=86400 session=resumed" },
         { (uint8_t)CHAN_UP,      3600U,       (uint8_t)CHAN_SESSION_NEW,
-          " left_s=0 keep=3600 session=new" },
+          " shot=idle keep=3600 session=new" },
         { (uint8_t)CHAN_UP,      0xFFFFFFFFU, (uint8_t)CHAN_SESSION_RESUMED,
-          " left_s=0 keep=never session=resumed" },
+          " shot=idle keep=never session=resumed" },
         { (uint8_t)CHAN_WAITING, 0U,          (uint8_t)CHAN_SESSION_NONE,
-          " left_s=0 keep=- session=-" },
+          " shot=idle keep=- session=-" },
     };
 
     console_up();

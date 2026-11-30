@@ -363,12 +363,8 @@ typedef enum {
                                 *   stored to req.url; the answer lands where
                                 *   GET's does.                             */
     KDRV_NET_JOB_HTTP_PUT,     /**< PUT what kdrv_net_http_put_prepare()
-                                *   stored; req.keep leaves the connection open
-                                *   for the next PUT to the same URL. The
-                                *   answer lands where GET's does.            */
-    KDRV_NET_JOB_HTTP_CLOSE,   /**< Close the connection a kept PUT left open;
-                                *   answers with status 0 and
-                                *   KODE_OK, also when nothing was open.      */
+                                *   stored. The answer lands where GET's
+                                *   does.                                     */
     KDRV_NET_JOB_UDP_SEND,     /**< req.data to req.host:req.port.          */
     KDRV_NET_JOB_MQTT_START,   /**< Create and start the client on req.uri,
                                 *   with the session if one is set.        */
@@ -387,8 +383,6 @@ typedef struct {
     char           uri[KDRV_MQTT_URI_MAX];   /**< MQTT_START.               */
     char           user[KDRV_MQTT_USER_MAX];
     char           pass[KDRV_MQTT_PASS_MAX];
-    bool           keep;                     /**< HTTP_PUT: leave the handle
-                                              *   open after the answer.     */
 } kdrv_net_req_t;
 
 /**
