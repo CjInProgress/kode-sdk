@@ -7,6 +7,7 @@
 
 #include <inttypes.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "kode.h"
@@ -100,11 +101,26 @@ _Static_assert(KODE_SCREEN_BUTTON_H == (uint32_t)KUI_PILL_H, "a button is a pill
 /** @brief The new-line that ends a line of text. */
 #define TEXT_NEWLINE '\n'
 
+#define COMPASS_TITLE "Compass"  /**< The title of the calibration's sheet. */
+#define COMPASS_UNIT  "%"        /**< The unit under its progress.          */
+
+/** @brief Bytes of the progress in words: a uint32_t's digits and the NUL. */
+#define COMPASS_PCT_BYTES 11U
+
 /** @brief One button's press, from the landing to the release. */
 typedef struct {
     uint32_t      place;    /**< The button's place on the screen.            */
     kui_gesture_t gesture;  /**< Whether the press was a tap.               */
 } press_t;
+
+/** @brief The calibration's sheet, over the app's screen. */
+typedef struct {
+    char      line[KODE_SCREEN_TEXT_MAX];  /**< What it says; "" for no sheet. */
+    uint32_t  pct;                         /**< The progress, per cent.        */
+    lv_obj_t *root;                        /**< The sheet; NULL while down.    */
+    lv_obj_t *ask;                         /**< The label of what it says.     */
+    lv_obj_t *num;                         /**< The label of the progress.     */
+} compass_t;
 
 /** @brief The screen, as the requests describe it and as LVGL holds it. */
 typedef struct {
@@ -123,6 +139,7 @@ typedef struct {
     lv_obj_t *card;                                          /**< The sheet's card.            */
     lv_obj_t *body;                                          /**< The column of widgets.        */
     lv_obj_t *widget[KODE_WIDGETS_MAX];                        /**< The label a change sets: a line, or a value's number; a button's pill; a canvas's lv_canvas. */
+    compass_t compass;                                       /**< The calibration's sheet.     */
 } screen_t;
 
 
@@ -262,13 +279,32 @@ static void button_cb(lv_event_t *e)
 }
 
 /**
- * @brief Put a value on the glass: its number, the unit under it.
- * @param s The screen; s->body exists.
- * @param i The widget's place.
+ * @brief Put a line of text in a sheet's body.
+ * @param body The body.
+ * @param text The line.
+ * @return Its label.
  */
-static void value_create(screen_t *s, uint32_t i)
+static lv_obj_t *line_create(lv_obj_t *body, const char *text)
 {
-    lv_obj_t *const box = kui_flex_create(s->body, LV_FLEX_FLOW_COLUMN, 0, 0,
+    lv_obj_t *const l = lv_label_create(body);
+
+    lv_obj_add_style(l, &kui_style_sheet_line_c, LV_PART_MAIN);
+    lv_obj_set_width(l, lv_pct(100));
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
+    lv_label_set_text(l, text);
+    return l;
+}
+
+/**
+ * @brief Put a value in a sheet's body: its number, the unit under it.
+ * @param body   The body.
+ * @param number The number.
+ * @param under  The unit, "" for none.
+ * @return The number's label.
+ */
+static lv_obj_t *value_create(lv_obj_t *body, const char *number, const char *under)
+{
+    lv_obj_t *const box = kui_flex_create(body, LV_FLEX_FLOW_COLUMN, 0, 0,
                                           LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
                                           LV_FLEX_ALIGN_CENTER);
     lv_obj_t *const num  = lv_label_create(box);
@@ -280,12 +316,12 @@ static void value_create(screen_t *s, uint32_t i)
     lv_obj_set_width(num, lv_pct(100));
     lv_obj_set_style_text_align(num, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
     lv_label_set_long_mode(num, LV_LABEL_LONG_MODE_CLIP);
-    lv_label_set_text(num, s->text[i]);
+    lv_label_set_text(num, number);
     lv_obj_add_style(unit, &kui_style_sheet_line_c, LV_PART_MAIN);
     lv_obj_set_width(unit, lv_pct(100));
-    lv_label_set_text(unit, s->unit[i]);
-    lv_obj_set_hidden(unit, '\0' == s->unit[i][0]);
-    s->widget[i] = num;
+    lv_label_set_text(unit, under);
+    lv_obj_set_hidden(unit, '\0' == under[0]);
+    return num;
 }
 
 /**
@@ -406,7 +442,7 @@ static void widget_create(screen_t *s, uint32_t i)
 {
     if ( (uint8_t)WIDGET_VALUE == s->kind[i] )
     {
-        value_create(s, i);
+        s->widget[i] = value_create(s->body, s->text[i], s->unit[i]);
     }
     else if ( (uint8_t)WIDGET_BUTTON == s->kind[i] )
     {
@@ -418,19 +454,69 @@ static void widget_create(screen_t *s, uint32_t i)
     }
     else
     {
-        lv_obj_t *const l = lv_label_create(s->body);
-
-        lv_obj_add_style(l, &kui_style_sheet_line_c, LV_PART_MAIN);
-        lv_obj_set_width(l, lv_pct(100));
-        lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
-        lv_label_set_text(l, s->text[i]);
-        s->widget[i] = l;
+        s->widget[i] = line_create(s->body, s->text[i]);
     }
     widget_paint(s, i);
 }
 
 /**
+ * @brief Put a sheet on the glass, its header filled and its body empty.
+ * @param title The title; "" for no header.
+ * @param card  Out: its card; NULL when the kit's sheet has none.
+ * @param body  Out: the column its widgets go in; NULL likewise.
+ * @return The sheet.
+ */
+static lv_obj_t *sheet_create(const char *title, lv_obj_t **card, lv_obj_t **body)
+{
+    lv_obj_t *const root = kui_sheet_create(lv_screen_active());
+    lv_obj_t *const c    = lv_obj_find_by_name(root, "card");
+    lv_obj_t       *b    = NULL;
+
+    if ( NULL != c )
+    {
+        b = lv_obj_find_by_name(c, "body");
+        child_hide(c, "handle");
+        if ( '\0' != title[0] )
+        {
+            header_set(c, title);
+            if ( (NULL != b)
+                && (lv_obj_get_style_height(b, LV_PART_MAIN) != (int32_t)KODE_CANVAS_BODY_H_TITLE) )
+            {
+                KLOG_E(TAG, "the sheet's body is not %" PRIu32 " px tall; a canvas may be cropped",
+                       (uint32_t)KODE_CANVAS_BODY_H_TITLE);
+            }
+        }
+        else
+        {
+            child_hide(c, "hdr_disc");
+            child_hide(c, "hdr_title");
+            child_hide(c, "hdr_sub");
+            if ( NULL != b )
+            {
+                lv_obj_set_y(b, KUI_SCREEN_TOP);
+                lv_obj_set_height(b, (int32_t)KODE_CANVAS_BODY_H_BARE);
+            }
+        }
+    }
+    if ( NULL == b )
+    {
+        KLOG_E(TAG, "the kit's sheet has no body; the screen stays empty");
+    }
+    else
+    {
+        lv_obj_set_flex_align(b, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                              LV_FLEX_ALIGN_CENTER);
+    }
+    *card = c;
+    *body = b;
+    return root;
+}
+
+/**
  * @brief Build the whole screen from what is kept, in place of the last one.
+ *
+ * Hidden while the calibration's sheet is up.
+ *
  * @param s The screen; LVGL is open.
  */
 static void screen_build(screen_t *s)
@@ -439,49 +525,63 @@ static void screen_build(screen_t *s)
     {
         lv_obj_delete(s->root);
     }
-    s->root = kui_sheet_create(lv_screen_active());
-
-    lv_obj_t *const card = lv_obj_find_by_name(s->root, "card");
-
-    s->card = card;
-    s->body = NULL;
-    if ( NULL != card )
+    s->root = sheet_create(s->title, &s->card, &s->body);
+    if ( NULL != s->body )
     {
-        s->body = lv_obj_find_by_name(card, "body");
-        child_hide(card, "handle");
-        if ( '\0' != s->title[0] )
-        {
-            header_set(card, s->title);
-            if ( (NULL != s->body)
-                && (lv_obj_get_style_height(s->body, LV_PART_MAIN) != (int32_t)KODE_CANVAS_BODY_H_TITLE) )
-            {
-                KLOG_E(TAG, "the sheet's body is not %" PRIu32 " px tall; a canvas may be cropped",
-                       (uint32_t)KODE_CANVAS_BODY_H_TITLE);
-            }
-        }
-        else
-        {
-            child_hide(card, "hdr_disc");
-            child_hide(card, "hdr_title");
-            child_hide(card, "hdr_sub");
-            if ( NULL != s->body )
-            {
-                lv_obj_set_y(s->body, KUI_SCREEN_TOP);
-                lv_obj_set_height(s->body, (int32_t)KODE_CANVAS_BODY_H_BARE);
-            }
-        }
-    }
-    if ( NULL == s->body )
-    {
-        KLOG_E(TAG, "the kit's sheet has no body; the screen stays empty");
-    }
-    else
-    {
-        lv_obj_set_flex_align(s->body, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
-                              LV_FLEX_ALIGN_CENTER);
         for ( uint32_t i = 0U; i < s->count; i++ )
         {
             widget_create(s, i);
+        }
+    }
+    lv_obj_set_hidden(s->root, NULL != s->compass.root);
+}
+
+/**
+ * @brief Make the glass show what is kept of the calibration's sheet: up over
+ *        the app's screen, or down with that screen back.
+ * @param s The screen; LVGL is open and the app's screen is built.
+ */
+static void compass_show(screen_t *s)
+{
+    compass_t *const k = &s->compass;
+
+    if ( '\0' == k->line[0] )
+    {
+        if ( NULL != k->root )
+        {
+            lv_obj_delete(k->root);
+            lv_obj_set_hidden(s->root, false);
+        }
+        k->root = NULL;
+        k->ask  = NULL;
+        k->num  = NULL;
+    }
+    else
+    {
+        char pct[COMPASS_PCT_BYTES];
+
+        (void)snprintf(pct, sizeof(pct), "%" PRIu32, k->pct);
+        if ( NULL == k->root )
+        {
+            lv_obj_t *card = NULL;
+            lv_obj_t *body = NULL;
+
+            k->root = sheet_create(COMPASS_TITLE, &card, &body);
+            if ( NULL != body )
+            {
+                k->ask = line_create(body, k->line);
+                k->num = value_create(body, pct, COMPASS_UNIT);
+            }
+            lv_obj_set_hidden(s->root, true);
+        }
+        else if ( NULL != k->ask )
+        {
+            lv_label_set_text(k->ask, k->line);
+            lv_label_set_text(k->num, pct);
+        }
+        else
+        {
+            /* a sheet with no body says nothing */
         }
     }
 }
@@ -985,6 +1085,16 @@ static void request_apply(screen_t *s, KodeScreenReqEvt const *r)
             }
             break;
         }
+        case KODE_SCREEN_OP_COMPASS: {
+            (void)memcpy(s->compass.line, r->text, sizeof(s->compass.line));
+            s->compass.line[KODE_SCREEN_TEXT_MAX - 1U] = '\0';
+            s->compass.pct = (uint32_t)r->num[0];
+            if ( s->open )
+            {
+                compass_show(s);
+            }
+            break;
+        }
         default: {
             KLOG_W(TAG, "unknown screen request %" PRIu32 "; dropped", (uint32_t)r->op);
             break;
@@ -1043,6 +1153,7 @@ static bool screen_event(QEvt const *e)
                     s->open = true;
                     lv_obj_add_style(lv_screen_active(), &kui_style_screen, LV_PART_MAIN);
                     screen_build(s);
+                    compass_show(s);
                 }
                 break;
             }

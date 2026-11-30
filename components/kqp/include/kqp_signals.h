@@ -7605,6 +7605,10 @@ typedef struct {
                                    *   handed back to the caller when the text is drawn. */
 #define KODE_SCREEN_OP_COLOR  9U  /**< Paint widget @c widget in @c num[0] (0xRRGGBB): a
                                    *   button's fill, a text's letters or a value's number. */
+#define KODE_SCREEN_OP_COMPASS 10U /**< The compass calibration's sheet, over the app's
+                                   *   screen, says @c text with @c num[0] per cent; an
+                                   *   empty @c text takes it down. The app's screen stays
+                                   *   as it is, hidden while the sheet is up.          */
 
 /**
  * @brief One change to the standard layer's screen (KODE_SCREEN_REQ_SIG).
