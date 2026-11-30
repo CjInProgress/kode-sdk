@@ -6279,10 +6279,12 @@ typedef struct {
     uint32_t len;      /**< Bytes of JPEG in display_shot_buf(); 0 when nothing
                         *   is lent.                                         */
     uint8_t  status;   /**< kode_status_t, as DisplayShotRspEvt's; KODE_DENIED
-                        *   also when the pixel accelerator refused, KODE_OK
-                        *   when @c changed is false.                        */
+                        *   also when the pixel accelerator refused. With
+                        *   @c changed false, KODE_OK; KODE_DENIED when the
+                        *   mirror streams.                                  */
     bool     changed;  /**< A frame was due: the glass changed, or it was
-                        *   asked for always.                                */
+                        *   asked for always. False too when the mirror
+                        *   streams.                                         */
 } DisplayFrameRspEvt;
 
 /** @brief Upload the glass to the Kode channel's `shots` link (NET_SHOT_REQ_SIG). */

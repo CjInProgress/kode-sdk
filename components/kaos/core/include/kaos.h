@@ -1605,8 +1605,9 @@ void display_shot_request(QActive *who, uint8_t quality);
  * @c changed false, KODE_OK, nothing lent. Otherwise @c changed is true and the
  * answer is a shot's, with its statuses and its loan: display_shot_buf(), then
  * display_shot_release(); KODE_DENIED too when the pixel accelerator refuses.
- * Needs CONFIG_KODEOS_MIRROR, and never asked while the mirror streams: both
- * read the same changed rows.
+ * While the mirror streams, paused or not, the changed rows are its own: the
+ * answer is KODE_DENIED at once with @c changed false, @p always or not, and
+ * nothing is read, made or owed. Needs CONFIG_KODEOS_MIRROR.
  *
  * @param who     The AO the answer goes to.
  * @param scale   1 for full size, 2 to also halve both axes. Any other value

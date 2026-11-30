@@ -3170,7 +3170,8 @@ static void shot_drop(void)
  * @brief Make the frame asked for, if one is due, and answer.
  *
  * The change stays owed until an answer says it was lent or is too big, so a
- * loan let go for want of an event is made again.
+ * loan let go for want of an event is made again. While the mirror is on the
+ * changed rows are its own: refused, with none read.
  *
  * @param me  The AO.
  * @param req The request.
@@ -3181,18 +3182,25 @@ static void frame_answer(Display * const me, DisplayFrameReqEvt const * const re
     int32_t            y2  = 0;
     uint32_t           len = 0U;
     kode_status_t      st  = KODE_OK;
-    bool               due;
+    bool               due = false;
     DisplayFrameRspEvt *rsp;
 
-    kdrv_display_dirty_take(&y1, &y2);
-    if ( y2 > y1 )
+    if ( me->on )
     {
-        me->frame_owed = true;
+        st = KODE_DENIED;
     }
-    due = me->frame_owed || req->always;
-    if ( due )
+    else
     {
-        st = shot_take(me, glass_scale(req->scale), req->quality, &len);
+        kdrv_display_dirty_take(&y1, &y2);
+        if ( y2 > y1 )
+        {
+            me->frame_owed = true;
+        }
+        due = me->frame_owed || req->always;
+        if ( due )
+        {
+            st = shot_take(me, glass_scale(req->scale), req->quality, &len);
+        }
     }
 
     rsp = Q_NEW_X(DisplayFrameRspEvt, 0U, DISPLAY_FRAME_RSP_SIG);

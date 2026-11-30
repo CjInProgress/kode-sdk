@@ -12140,6 +12140,10 @@ TEST_CASE("a frame that could not be made is skipped, not the end", "[net_ao][mi
     ms(10U);
     (void)frame_asked();
 
+    /* Refused for the console's mirror: the glass was not looked at. */
+    frame_answer(KODE_DENIED, 0U, false);
+    (void)next_frame();
+
     for ( unsigned i = 0U; 3U > i; ++i )
     {
         frame_answer(KODE_ERROR, 0U, true);

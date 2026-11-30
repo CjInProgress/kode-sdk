@@ -1577,15 +1577,9 @@ static void frame_begin(void)
     shot_release();
 }
 
-/**
- * @brief Ask for a frame through its door and take the answer the spy received.
- * @return A copy of the answer.
- */
-static DisplayFrameRspEvt frame_ask(uint8_t scale, uint8_t quality, bool always)
+/** @brief Take the one frame answer the spy received. */
+static DisplayFrameRspEvt frame_answered(void)
 {
-    display_frame_request(ao_spy(), scale, quality, always);
-    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Display, 1U));
-
     TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, ao_spy_count(),
         "a frame request is always answered, even by a refusal");
     const DisplayFrameRspEvt *rsp = (const DisplayFrameRspEvt *)ao_spy_take();
@@ -1594,6 +1588,17 @@ static DisplayFrameRspEvt frame_ask(uint8_t scale, uint8_t quality, bool always)
     DisplayFrameRspEvt const out = *rsp;
     ao_spy_drain();
     return out;
+}
+
+/**
+ * @brief Ask for a frame through its door and take the answer the spy received.
+ * @return A copy of the answer.
+ */
+static DisplayFrameRspEvt frame_ask(uint8_t scale, uint8_t quality, bool always)
+{
+    display_frame_request(ao_spy(), scale, quality, always);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Display, 1U));
+    return frame_answered();
 }
 
 /** @brief Assert that @p rsp is an unchanged glass: no frame and no loan. */
@@ -1838,6 +1843,51 @@ TEST_CASE("a start of the console's mirror forgets what a frame owed", "[display
 
     expect_nothing_dirty();
     assert_unchanged(frame_ask_changed());
+    mocks_done();
+}
+
+/** @brief Ask for a frame with no tick of the clock, so the mirror takes no
+ *         step of its own: it is refused unlooked at, nothing lent. */
+static void assert_refused_unread(uint8_t scale, bool always)
+{
+    display_frame_request(ao_spy(), scale, TEST_FRAME_QUALITY, always);
+    (void)qf_support_settle(AO_Display);
+    DisplayFrameRspEvt const rsp = frame_answered();
+
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KODE_DENIED, rsp.status);
+    TEST_ASSERT_FALSE(rsp.changed);
+    TEST_ASSERT_EQUAL_UINT32(0U, rsp.len);
+    TEST_ASSERT_NULL(display_shot_buf());
+}
+
+/* The changed rows are the console's: its viewer sees a stale band if a frame
+ * takes them. The mocks refuse a read of the rows and an encode nobody expects. */
+TEST_CASE("a frame asked while the console's mirror is on is refused and takes no row",
+          "[display][frame]")
+{
+    frame_begin();
+
+    mirror_start(1U, 70U);
+    assert_refused_unread(1U, false);
+    expect_frame(0, 0, JPEG_SMALL, (uint32_t)sizeof(JPEG_SMALL));
+    mirror_tick();
+    mirror_tick();
+
+    /* Between two of its frames, asked for always too. */
+    assert_refused_unread(1U, false);
+    assert_refused_unread(2U, true);
+    expect_frame(50, 60, JPEG_SMALL, (uint32_t)sizeof(JPEG_SMALL));
+    mirror_tick();
+    mirror_tick();
+    mirror_stop();
+
+    /* Off: the refusals owe nothing, and a change is a frame again. */
+    expect_nothing_dirty();
+    assert_unchanged(frame_ask_changed());
+    expect_dirty(50, 60);
+    expect_whole_ok();
+    assert_lent(frame_ask_changed());
+    shot_release();
     mocks_done();
 }
 
