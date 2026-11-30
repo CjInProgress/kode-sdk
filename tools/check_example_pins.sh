@@ -31,7 +31,7 @@ cd "$(dirname "$0")/.."
 
 # Every component and every example that is an ESP-IDF project, found rather
 # than listed, so a new one is checked the day it lands, and the Arduino
-# library. The Arduino sketch in examples/ has no pin.
+# library.
 FILES=( components/*/idf_component.yml examples/*/main/idf_component.yml README.md
         arduino/libraries/Kode/library.properties )
 
