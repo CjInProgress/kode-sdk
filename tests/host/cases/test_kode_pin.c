@@ -15,6 +15,7 @@
 
 #include "fakes.h"
 #include "khal_exp.h"
+#include "kbsp_exp.h"
 #include "khal_once.h"
 #include "kode.h"
 #include "kode_pin_lock.h"
@@ -25,6 +26,8 @@
 #define PIN_OUT_GPIO  8U      /**< The GPIO behind it.                            */
 #define PIN_ADC_POS   8U      /**< An analog pin: EXP8.                           */
 #define PIN_ADC_GPIO  21U     /**< The GPIO behind it.                            */
+#define PIN_OUT       8U      /**< EXP1 as an app names it: IO8.              */
+#define PIN_ADC       21U     /**< EXP8 as an app names it: IO21.             */
 #define PIN_ADC_CHAN  5U      /**< Its ADC1 channel.                              */
 #define PIN_ADC_RAW   2048U   /**< The count the port answers.                    */
 #define PIN_ADC_MV    1650    /**< The millivolts the port answers.               */
@@ -32,8 +35,8 @@
 #define PIN_HZ        1000U   /**< A frequency inside the range.                  */
 #define PIN_DUTY_PCT  50U     /**< A duty inside the range.                       */
 #define PIN_DUTY_X10  500U    /**< Its tenths of a percent.                       */
-#define PIN_BELOW     0U      /**< The position under the first.                  */
-#define PIN_ABOVE     15U     /**< The position over the last.                    */
+#define PIN_BELOW     7U      /**< The IO number under the first.                 */
+#define PIN_ABOVE     22U     /**< The IO number over the last.                   */
 #define PIN_DUTY_OVER 101U    /**< A duty over 100 %.                             */
 #define PIN_HZ_OVER   40001U  /**< A frequency over the highest.                  */
 #define PIN_LENT_TAG  "mesh"  /**< Who holds the lent pins.                       */
@@ -121,23 +124,45 @@ static void port_reads(int32_t mv, kode_status_t rc)
 
 TEST_CASE("the pin range is the header's", "[kode_pin]")
 {
-    TEST_ASSERT_EQUAL_UINT32(KHAL_EXP_POS_MIN, KODE_PIN_FIRST);
-    TEST_ASSERT_EQUAL_UINT32(KHAL_EXP_POS_MAX, KODE_PIN_LAST);
+    TEST_ASSERT_EQUAL_UINT32(KHAL_EXP_POS_MIN, KODE_PIN_POS_FIRST);
+    TEST_ASSERT_EQUAL_UINT32(KHAL_EXP_POS_MAX, KODE_PIN_POS_LAST);
+    TEST_ASSERT_EQUAL_UINT32(KODE_PIN_COUNT, (KODE_PIN_LAST - KODE_PIN_FIRST) + 1U);
     TEST_ASSERT_EQUAL_UINT32(KHAL_EXP_PWM_HZ_MIN, KODE_PIN_PWM_HZ_MIN);
     TEST_ASSERT_EQUAL_UINT32(KHAL_EXP_PWM_HZ_MAX, KODE_PIN_PWM_HZ_MAX);
+}
+
+TEST_CASE("a pin is the IO number the case prints, the GPIO of its position", "[kode_pin]")
+{
+    /* kbsp's table is the board: each position's GPIO is the number an app types for it. */
+    for ( uint8_t pos = KODE_PIN_POS_FIRST; KODE_PIN_POS_LAST >= pos; pos++ )
+    {
+        const uint8_t gpio = KBSP_EXP[pos - KODE_PIN_POS_FIRST].gpio;
+
+        TEST_ASSERT_EQUAL_UINT8(gpio, kode_pin_io(pos));
+        TEST_ASSERT_EQUAL_UINT8(pos, kode_pin_pos(gpio));
+    }
+    /* Every number from the first to the last is a pin, and none outside. */
+    for ( uint32_t pin = 0U; 255U >= pin; pin++ )
+    {
+        const bool on = (KODE_PIN_FIRST <= pin) && (KODE_PIN_LAST >= pin);
+
+        TEST_ASSERT_EQUAL(on, 0U != kode_pin_pos((uint8_t)pin));
+    }
+    TEST_ASSERT_EQUAL_UINT8(0U, kode_pin_io(0U));
+    TEST_ASSERT_EQUAL_UINT8(0U, kode_pin_io(KODE_PIN_POS_LAST + 1U));
 }
 
 TEST_CASE("a write makes the pin an output and drives it", "[kode_pin]")
 {
     pin_fresh();
     khal_gpio_output_ExpectAndReturn(PIN_OUT_GPIO, true, KODE_OK);
-    TEST_ASSERT_TRUE(kode_pin_write(PIN_OUT_POS, true));
+    TEST_ASSERT_TRUE(kode_pin_write(PIN_OUT, true));
     TEST_ASSERT_EQUAL_STRING("", kode_error());
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_OUT, pin_mode(PIN_OUT_POS));
 
     /* Already an output: the level is driven, the pin is not configured again. */
     khal_gpio_write_ExpectAndReturn(PIN_OUT_GPIO, false, KODE_OK);
-    TEST_ASSERT_TRUE(kode_pin_write(PIN_OUT_POS, false));
+    TEST_ASSERT_TRUE(kode_pin_write(PIN_OUT, false));
     pin_done();
 }
 
@@ -145,8 +170,8 @@ TEST_CASE("a refused write says so", "[kode_pin]")
 {
     pin_fresh();
     khal_gpio_output_ExpectAndReturn(PIN_OUT_GPIO, true, KODE_ERROR);
-    TEST_ASSERT_FALSE(kode_pin_write(PIN_OUT_POS, true));
-    TEST_ASSERT_EQUAL_STRING("pin 1 could not be made an output", kode_error());
+    TEST_ASSERT_FALSE(kode_pin_write(PIN_OUT, true));
+    TEST_ASSERT_EQUAL_STRING("pin 8 could not be made an output", kode_error());
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_FREE, pin_mode(PIN_OUT_POS));
     pin_done();
 }
@@ -155,10 +180,10 @@ TEST_CASE("a read of an output reads its level and leaves it an output", "[kode_
 {
     pin_fresh();
     khal_gpio_output_ExpectAndReturn(PIN_OUT_GPIO, true, KODE_OK);
-    TEST_ASSERT_TRUE(kode_pin_write(PIN_OUT_POS, true));
+    TEST_ASSERT_TRUE(kode_pin_write(PIN_OUT, true));
 
     khal_gpio_level_ExpectAndReturn(PIN_OUT_GPIO, true);
-    TEST_ASSERT_TRUE(kode_pin_read(PIN_OUT_POS));
+    TEST_ASSERT_TRUE(kode_pin_read(PIN_OUT));
     TEST_ASSERT_EQUAL_STRING("", kode_error());
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_OUT, pin_mode(PIN_OUT_POS));
     pin_done();
@@ -169,12 +194,12 @@ TEST_CASE("a read of a free pin makes it an input with no pull", "[kode_pin]")
     pin_fresh();
     khal_gpio_input_ExpectAndReturn(PIN_OUT_GPIO, KHAL_GPIO_PULL_NONE, KODE_OK);
     khal_gpio_level_ExpectAndReturn(PIN_OUT_GPIO, true);
-    TEST_ASSERT_TRUE(kode_pin_read(PIN_OUT_POS));
+    TEST_ASSERT_TRUE(kode_pin_read(PIN_OUT));
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_IN, pin_mode(PIN_OUT_POS));
 
     /* Already an input: only the level is read. */
     khal_gpio_level_ExpectAndReturn(PIN_OUT_GPIO, false);
-    TEST_ASSERT_FALSE(kode_pin_read(PIN_OUT_POS));
+    TEST_ASSERT_FALSE(kode_pin_read(PIN_OUT));
     TEST_ASSERT_EQUAL_STRING("", kode_error());
     pin_done();
 }
@@ -183,8 +208,8 @@ TEST_CASE("a refused read says so and answers false", "[kode_pin]")
 {
     pin_fresh();
     khal_gpio_input_ExpectAndReturn(PIN_OUT_GPIO, KHAL_GPIO_PULL_NONE, KODE_ERROR);
-    TEST_ASSERT_FALSE(kode_pin_read(PIN_OUT_POS));
-    TEST_ASSERT_EQUAL_STRING("pin 1 could not be made an input", kode_error());
+    TEST_ASSERT_FALSE(kode_pin_read(PIN_OUT));
+    TEST_ASSERT_EQUAL_STRING("pin 8 could not be made an input", kode_error());
     pin_done();
 }
 
@@ -193,21 +218,21 @@ TEST_CASE("an analog read configures the pin and answers the port's millivolts",
     pin_fresh();
     khal_exp_port_adc_open_ExpectAndReturn(PIN_ADC_CHAN, KODE_OK);
     port_reads(PIN_ADC_MV, KODE_OK);
-    TEST_ASSERT_EQUAL_UINT32(PIN_ADC_MV, kode_pin_read_analog(PIN_ADC_POS));
+    TEST_ASSERT_EQUAL_UINT32(PIN_ADC_MV, kode_pin_read_analog(PIN_ADC));
     TEST_ASSERT_EQUAL_STRING("", kode_error());
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_ADC, pin_mode(PIN_ADC_POS));
 
     /* Already analog: the channel stays open and is read again. */
     port_reads(PIN_ADC_MV, KODE_OK);
-    TEST_ASSERT_EQUAL_UINT32(PIN_ADC_MV, kode_pin_read_analog(PIN_ADC_POS));
+    TEST_ASSERT_EQUAL_UINT32(PIN_ADC_MV, kode_pin_read_analog(PIN_ADC));
     pin_done();
 }
 
 TEST_CASE("an analog read of a pin with no analog input is refused", "[kode_pin]")
 {
     pin_fresh();
-    TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(PIN_OUT_POS));
-    TEST_ASSERT_EQUAL_STRING("pin 1 has no analog input", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(PIN_OUT));
+    TEST_ASSERT_EQUAL_STRING("pin 8 has no analog input", kode_error());
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_FREE, pin_mode(PIN_OUT_POS));
     pin_done();
 }
@@ -217,12 +242,12 @@ TEST_CASE("an analog read that fails or reads below zero answers 0 and says so",
     pin_fresh();
     khal_exp_port_adc_open_ExpectAndReturn(PIN_ADC_CHAN, KODE_OK);
     port_reads(0, KODE_IO_ERROR);
-    TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(PIN_ADC_POS));
-    TEST_ASSERT_EQUAL_STRING("pin 8 could not be read", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(PIN_ADC));
+    TEST_ASSERT_EQUAL_STRING("pin 21 could not be read", kode_error());
 
     port_reads(-1, KODE_OK);
-    TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(PIN_ADC_POS));
-    TEST_ASSERT_EQUAL_STRING("pin 8 could not be read", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(PIN_ADC));
+    TEST_ASSERT_EQUAL_STRING("pin 21 could not be read", kode_error());
     pin_done();
 }
 
@@ -230,15 +255,15 @@ TEST_CASE("an analog channel that will not open is said", "[kode_pin]")
 {
     pin_fresh();
     khal_exp_port_adc_open_ExpectAndReturn(PIN_ADC_CHAN, KODE_ERROR);
-    TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(PIN_ADC_POS));
-    TEST_ASSERT_EQUAL_STRING("pin 8 could not be read", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(PIN_ADC));
+    TEST_ASSERT_EQUAL_STRING("pin 21 could not be read", kode_error());
     pin_done();
 }
 
 TEST_CASE("a pwm of 1000 Hz at 50 percent hands the header a duty of 500", "[kode_pin]")
 {
     pin_fresh();
-    TEST_ASSERT_TRUE(kode_pin_write_pwm(PIN_OUT_POS, PIN_HZ, PIN_DUTY_PCT));
+    TEST_ASSERT_TRUE(kode_pin_write_pwm(PIN_OUT, PIN_HZ, PIN_DUTY_PCT));
     TEST_ASSERT_EQUAL_STRING("", kode_error());
     TEST_ASSERT_EQUAL_UINT32(1U, s_open_calls);
     TEST_ASSERT_EQUAL_UINT8(PIN_OUT_GPIO, s_open_cfg.gpio);
@@ -248,7 +273,7 @@ TEST_CASE("a pwm of 1000 Hz at 50 percent hands the header a duty of 500", "[kod
 
     /* A pin that is already pwm is retuned, not opened again. */
     khal_pwm_set_ExpectAndReturn(PIN_PWM_HANDLE, KODE_PIN_PWM_HZ_MAX, KHAL_EXP_PWM_DUTY_MAX, KODE_OK);
-    TEST_ASSERT_TRUE(kode_pin_write_pwm(PIN_OUT_POS, KODE_PIN_PWM_HZ_MAX, 100U));
+    TEST_ASSERT_TRUE(kode_pin_write_pwm(PIN_OUT, KODE_PIN_PWM_HZ_MAX, 100U));
     TEST_ASSERT_EQUAL_UINT32(1U, s_open_calls);
     pin_done();
 }
@@ -260,8 +285,8 @@ TEST_CASE("a pwm with no channel left says so", "[kode_pin]")
     khal_pwm_open_ExpectAndReturn(NULL, NULL, KODE_NO_RESOURCES);
     khal_pwm_open_IgnoreArg_cfg();
     khal_pwm_open_IgnoreArg_out();
-    TEST_ASSERT_FALSE(kode_pin_write_pwm(PIN_OUT_POS, PIN_HZ, PIN_DUTY_PCT));
-    TEST_ASSERT_EQUAL_STRING("pin 1 has no PWM channel or timer free", kode_error());
+    TEST_ASSERT_FALSE(kode_pin_write_pwm(PIN_OUT, PIN_HZ, PIN_DUTY_PCT));
+    TEST_ASSERT_EQUAL_STRING("pin 8 has no PWM channel or timer free", kode_error());
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_FREE, pin_mode(PIN_OUT_POS));
     pin_done();
 }
@@ -269,13 +294,13 @@ TEST_CASE("a pwm with no channel left says so", "[kode_pin]")
 TEST_CASE("a duty over 100 and a frequency outside the range are refused naming the range", "[kode_pin]")
 {
     pin_fresh();
-    TEST_ASSERT_FALSE(kode_pin_write_pwm(PIN_OUT_POS, PIN_HZ, PIN_DUTY_OVER));
+    TEST_ASSERT_FALSE(kode_pin_write_pwm(PIN_OUT, PIN_HZ, PIN_DUTY_OVER));
     TEST_ASSERT_EQUAL_STRING("duty 101 % is out of range: use 0 to 100", kode_error());
 
-    TEST_ASSERT_FALSE(kode_pin_write_pwm(PIN_OUT_POS, PIN_HZ_OVER, PIN_DUTY_PCT));
+    TEST_ASSERT_FALSE(kode_pin_write_pwm(PIN_OUT, PIN_HZ_OVER, PIN_DUTY_PCT));
     TEST_ASSERT_EQUAL_STRING("frequency 40001 Hz is out of range: use 1 to 40000", kode_error());
 
-    TEST_ASSERT_FALSE(kode_pin_write_pwm(PIN_OUT_POS, 0U, PIN_DUTY_PCT));
+    TEST_ASSERT_FALSE(kode_pin_write_pwm(PIN_OUT, 0U, PIN_DUTY_PCT));
     TEST_ASSERT_EQUAL_STRING("frequency 0 Hz is out of range: use 1 to 40000", kode_error());
 
     TEST_ASSERT_EQUAL_UINT32(0U, s_open_calls);
@@ -286,23 +311,23 @@ TEST_CASE("a duty over 100 and a frequency outside the range are refused naming 
 TEST_CASE("the edges of the pwm range are accepted", "[kode_pin]")
 {
     pin_fresh();
-    TEST_ASSERT_TRUE(kode_pin_write_pwm(PIN_OUT_POS, KODE_PIN_PWM_HZ_MIN, 0U));
+    TEST_ASSERT_TRUE(kode_pin_write_pwm(PIN_OUT, KODE_PIN_PWM_HZ_MIN, 0U));
     TEST_ASSERT_EQUAL_UINT16(0U, s_open_cfg.duty_x10);
     TEST_ASSERT_EQUAL_UINT32(KODE_PIN_PWM_HZ_MIN, s_open_cfg.hz);
     pin_done();
 }
 
-TEST_CASE("a pin outside 1 to 14 is refused by every call", "[kode_pin]")
+TEST_CASE("a pin outside IO8 to IO21 is refused by every call", "[kode_pin]")
 {
     pin_fresh();
     TEST_ASSERT_FALSE(kode_pin_write(PIN_BELOW, true));
-    TEST_ASSERT_EQUAL_STRING("pin 0 does not exist: use 1 to 14", kode_error());
+    TEST_ASSERT_EQUAL_STRING("pin 7 does not exist: use 8 to 21, the IO numbers printed on the case", kode_error());
     TEST_ASSERT_FALSE(kode_pin_read(PIN_ABOVE));
-    TEST_ASSERT_EQUAL_STRING("pin 15 does not exist: use 1 to 14", kode_error());
+    TEST_ASSERT_EQUAL_STRING("pin 22 does not exist: use 8 to 21, the IO numbers printed on the case", kode_error());
     TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(PIN_ABOVE));
-    TEST_ASSERT_EQUAL_STRING("pin 15 does not exist: use 1 to 14", kode_error());
+    TEST_ASSERT_EQUAL_STRING("pin 22 does not exist: use 8 to 21, the IO numbers printed on the case", kode_error());
     TEST_ASSERT_FALSE(kode_pin_write_pwm(PIN_BELOW, PIN_HZ, PIN_DUTY_PCT));
-    TEST_ASSERT_EQUAL_STRING("pin 0 does not exist: use 1 to 14", kode_error());
+    TEST_ASSERT_EQUAL_STRING("pin 7 does not exist: use 8 to 21, the IO numbers printed on the case", kode_error());
     pin_done();
 }
 
@@ -314,32 +339,32 @@ TEST_CASE("a pin lent to a module is refused naming it", "[kode_pin]")
     pin_fresh();
     TEST_ASSERT_EQUAL(KODE_OK, kode_sys_exp_lend(&pos, 1U, PIN_LENT_TAG, &gpio));
 
-    TEST_ASSERT_FALSE(kode_pin_write(PIN_ADC_POS, true));
-    TEST_ASSERT_EQUAL_STRING("pin 8 is lent to mesh", kode_error());
-    TEST_ASSERT_FALSE(kode_pin_read(PIN_ADC_POS));
-    TEST_ASSERT_EQUAL_STRING("pin 8 is lent to mesh", kode_error());
-    TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(PIN_ADC_POS));
-    TEST_ASSERT_EQUAL_STRING("pin 8 is lent to mesh", kode_error());
-    TEST_ASSERT_FALSE(kode_pin_write_pwm(PIN_ADC_POS, PIN_HZ, PIN_DUTY_PCT));
-    TEST_ASSERT_EQUAL_STRING("pin 8 is lent to mesh", kode_error());
+    TEST_ASSERT_FALSE(kode_pin_write(PIN_ADC, true));
+    TEST_ASSERT_EQUAL_STRING("pin 21 is lent to mesh", kode_error());
+    TEST_ASSERT_FALSE(kode_pin_read(PIN_ADC));
+    TEST_ASSERT_EQUAL_STRING("pin 21 is lent to mesh", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(PIN_ADC));
+    TEST_ASSERT_EQUAL_STRING("pin 21 is lent to mesh", kode_error());
+    TEST_ASSERT_FALSE(kode_pin_write_pwm(PIN_ADC, PIN_HZ, PIN_DUTY_PCT));
+    TEST_ASSERT_EQUAL_STRING("pin 21 is lent to mesh", kode_error());
 
     /* The module gives it back and the pin is the app's again. */
     khal_gpio_release_Ignore();
     TEST_ASSERT_EQUAL(KODE_OK, kode_sys_exp_return(PIN_LENT_TAG));
     khal_gpio_release_StopIgnore();
     khal_gpio_output_ExpectAndReturn(PIN_ADC_GPIO, true, KODE_OK);
-    TEST_ASSERT_TRUE(kode_pin_write(PIN_ADC_POS, true));
+    TEST_ASSERT_TRUE(kode_pin_write(PIN_ADC, true));
     pin_done();
 }
 
 TEST_CASE("a pwm pin written becomes an output", "[kode_pin]")
 {
     pin_fresh();
-    TEST_ASSERT_TRUE(kode_pin_write_pwm(PIN_OUT_POS, PIN_HZ, PIN_DUTY_PCT));
+    TEST_ASSERT_TRUE(kode_pin_write_pwm(PIN_OUT, PIN_HZ, PIN_DUTY_PCT));
 
     khal_pwm_close_Expect(PIN_PWM_HANDLE);
     khal_gpio_output_ExpectAndReturn(PIN_OUT_GPIO, true, KODE_OK);
-    TEST_ASSERT_TRUE(kode_pin_write(PIN_OUT_POS, true));
+    TEST_ASSERT_TRUE(kode_pin_write(PIN_OUT, true));
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_OUT, pin_mode(PIN_OUT_POS));
     pin_done();
 }
@@ -349,19 +374,19 @@ TEST_CASE("an analog pin read digitally becomes an input and a pwm pin read does
     pin_fresh();
     khal_exp_port_adc_open_ExpectAndReturn(PIN_ADC_CHAN, KODE_OK);
     port_reads(PIN_ADC_MV, KODE_OK);
-    TEST_ASSERT_EQUAL_UINT32(PIN_ADC_MV, kode_pin_read_analog(PIN_ADC_POS));
+    TEST_ASSERT_EQUAL_UINT32(PIN_ADC_MV, kode_pin_read_analog(PIN_ADC));
 
     khal_exp_port_adc_close_Expect(PIN_ADC_CHAN);
     khal_gpio_input_ExpectAndReturn(PIN_ADC_GPIO, KHAL_GPIO_PULL_NONE, KODE_OK);
     khal_gpio_level_ExpectAndReturn(PIN_ADC_GPIO, false);
-    TEST_ASSERT_FALSE(kode_pin_read(PIN_ADC_POS));
+    TEST_ASSERT_FALSE(kode_pin_read(PIN_ADC));
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_IN, pin_mode(PIN_ADC_POS));
 
-    TEST_ASSERT_TRUE(kode_pin_write_pwm(PIN_ADC_POS, PIN_HZ, PIN_DUTY_PCT));
+    TEST_ASSERT_TRUE(kode_pin_write_pwm(PIN_ADC, PIN_HZ, PIN_DUTY_PCT));
     khal_pwm_close_Expect(PIN_PWM_HANDLE);
     khal_gpio_input_ExpectAndReturn(PIN_ADC_GPIO, KHAL_GPIO_PULL_NONE, KODE_OK);
     khal_gpio_level_ExpectAndReturn(PIN_ADC_GPIO, true);
-    TEST_ASSERT_TRUE(kode_pin_read(PIN_ADC_POS));
+    TEST_ASSERT_TRUE(kode_pin_read(PIN_ADC));
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_IN, pin_mode(PIN_ADC_POS));
     pin_done();
 }
@@ -370,11 +395,11 @@ TEST_CASE("an output read analog becomes analog", "[kode_pin]")
 {
     pin_fresh();
     khal_gpio_output_ExpectAndReturn(PIN_ADC_GPIO, true, KODE_OK);
-    TEST_ASSERT_TRUE(kode_pin_write(PIN_ADC_POS, true));
+    TEST_ASSERT_TRUE(kode_pin_write(PIN_ADC, true));
 
     khal_exp_port_adc_open_ExpectAndReturn(PIN_ADC_CHAN, KODE_OK);
     port_reads(PIN_ADC_MV, KODE_OK);
-    TEST_ASSERT_EQUAL_UINT32(PIN_ADC_MV, kode_pin_read_analog(PIN_ADC_POS));
+    TEST_ASSERT_EQUAL_UINT32(PIN_ADC_MV, kode_pin_read_analog(PIN_ADC));
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_ADC, pin_mode(PIN_ADC_POS));
     pin_done();
 }
@@ -385,27 +410,28 @@ TEST_CASE("a success clears the error a failure left", "[kode_pin]")
     TEST_ASSERT_FALSE(kode_pin_write(PIN_BELOW, true));
     TEST_ASSERT_NOT_EQUAL(0, kode_error()[0]);
     khal_gpio_output_ExpectAndReturn(PIN_OUT_GPIO, true, KODE_OK);
-    TEST_ASSERT_TRUE(kode_pin_write(PIN_OUT_POS, true));
+    TEST_ASSERT_TRUE(kode_pin_write(PIN_OUT, true));
     TEST_ASSERT_EQUAL_STRING("", kode_error());
     pin_done();
 }
 
 TEST_CASE("readying pins for a bus releases what kode_pin made them", "[kode_pin]")
 {
-    uint8_t const pins[] = { PIN_OUT_POS, PIN_ADC_POS };
+    uint8_t const pins[] = { PIN_OUT, PIN_ADC };
+    uint8_t       pos_out[2] = { 0U, 0U };
 
     pin_fresh();
-    TEST_ASSERT_TRUE(kode_pin_write_pwm(PIN_OUT_POS, PIN_HZ, PIN_DUTY_PCT));
+    TEST_ASSERT_TRUE(kode_pin_write_pwm(PIN_OUT, PIN_HZ, PIN_DUTY_PCT));
     khal_exp_port_adc_open_ExpectAndReturn(PIN_ADC_CHAN, KODE_OK);
     port_reads(PIN_ADC_MV, KODE_OK);
-    TEST_ASSERT_EQUAL_UINT32(PIN_ADC_MV, kode_pin_read_analog(PIN_ADC_POS));
+    TEST_ASSERT_EQUAL_UINT32(PIN_ADC_MV, kode_pin_read_analog(PIN_ADC));
 
     khal_pwm_close_Expect(PIN_PWM_HANDLE);
     khal_gpio_release_Expect(PIN_OUT_GPIO);
     khal_exp_port_adc_close_Expect(PIN_ADC_CHAN);
     khal_gpio_release_Expect(PIN_ADC_GPIO);
     TEST_ASSERT_TRUE(kode_pin_lock_take("test_kode_pin"));
-    TEST_ASSERT_TRUE(kode_pin_ready_for_bus(pins, 2U));
+    TEST_ASSERT_TRUE(kode_pin_ready_for_bus(pins, pos_out, 2U));
     kode_pin_lock_give();
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_FREE, pin_mode(PIN_OUT_POS));
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_FREE, pin_mode(PIN_ADC_POS));
@@ -414,19 +440,20 @@ TEST_CASE("readying pins for a bus releases what kode_pin made them", "[kode_pin
 
 TEST_CASE("readying pins for a bus judges them all before it releases any", "[kode_pin]")
 {
-    uint8_t const pins[] = { PIN_OUT_POS, PIN_ADC_POS };
+    uint8_t const pins[] = { PIN_OUT, PIN_ADC };
+    uint8_t       pos_out[2] = { 0U, 0U };
     uint8_t       pos    = PIN_ADC_POS;
     uint8_t       gpio   = 0U;
 
     pin_fresh();
     khal_gpio_output_ExpectAndReturn(PIN_OUT_GPIO, true, KODE_OK);
-    TEST_ASSERT_TRUE(kode_pin_write(PIN_OUT_POS, true));
+    TEST_ASSERT_TRUE(kode_pin_write(PIN_OUT, true));
     TEST_ASSERT_EQUAL(KODE_OK, kode_sys_exp_lend(&pos, 1U, PIN_LENT_TAG, &gpio));
 
     TEST_ASSERT_TRUE(kode_pin_lock_take("test_kode_pin"));
-    TEST_ASSERT_FALSE(kode_pin_ready_for_bus(pins, 2U));
+    TEST_ASSERT_FALSE(kode_pin_ready_for_bus(pins, pos_out, 2U));
     kode_pin_lock_give();
-    TEST_ASSERT_EQUAL_STRING("pin 8 is lent to mesh", kode_error());
+    TEST_ASSERT_EQUAL_STRING("pin 21 is lent to mesh", kode_error());
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_OUT, pin_mode(PIN_OUT_POS));
 
     khal_gpio_release_Expect(PIN_ADC_GPIO);

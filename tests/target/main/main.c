@@ -359,7 +359,7 @@ static void link_pin(void)
     (void)kode_pin_read_analog(KODE_PIN_LAST);
     (void)kode_pin_write_pwm(KODE_PIN_FIRST, KODE_PIN_PWM_HZ_MIN, 0U);
     (void)kode_pin_power_3v3(false);
-    (void)kode_sys_exp_info(KODE_PIN_FIRST, &info);
+    (void)kode_sys_exp_info(KODE_SYS_EXP_POS_MIN, &info);
     (void)kode_i2c_begin(KODE_PIN_FIRST, KODE_PIN_LAST, KODE_I2C_HZ_MIN);
     (void)kode_i2c_probe(0U);
     (void)kode_i2c_write(0U, NULL, 0U);

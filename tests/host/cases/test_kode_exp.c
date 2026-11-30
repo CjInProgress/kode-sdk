@@ -72,13 +72,13 @@ TEST_CASE("a pin call says the header is held while an AO owns it", "[kode_exp]"
     fake_mutex_real(true);
     atomic_store(&kode_sys_init_once.state, KHAL_ONCE_DONE);
     (void)kbsp_claim(KBSP_RES_EXP, &s_tenant, "AO_Tenant");
-    TEST_ASSERT_FALSE(kode_pin_write(1U, true));
+    TEST_ASSERT_FALSE(kode_pin_write(8U, true));
     TEST_ASSERT_EQUAL_STRING("the expansion header is held by something else in this image", kode_error());
-    TEST_ASSERT_FALSE(kode_pin_read(1U));
+    TEST_ASSERT_FALSE(kode_pin_read(8U));
     TEST_ASSERT_EQUAL_STRING("the expansion header is held by something else in this image", kode_error());
-    TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(8U));
+    TEST_ASSERT_EQUAL_UINT32(0U, kode_pin_read_analog(21U));
     TEST_ASSERT_EQUAL_STRING("the expansion header is held by something else in this image", kode_error());
-    TEST_ASSERT_FALSE(kode_pin_write_pwm(1U, 1000U, 50U));
+    TEST_ASSERT_FALSE(kode_pin_write_pwm(8U, 1000U, 50U));
     TEST_ASSERT_EQUAL_STRING("the expansion header is held by something else in this image", kode_error());
     kbsp_release(KBSP_RES_EXP, &s_tenant);
     Mockkhal_gpio_Verify();   /* nothing touched the pin */

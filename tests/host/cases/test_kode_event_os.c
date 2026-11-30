@@ -39,7 +39,7 @@ TEST_CASE("the kodeOS image refuses the standard layer", "[kode_event]")
     TEST_ASSERT_EQUAL_STRING("the standard layer is for apps, not kodeOS", kode_error());
     TEST_ASSERT_FALSE(kode_standard_ao_touch_listen_os_build(&touch_subscribe));
     TEST_ASSERT_EQUAL_STRING("the standard layer is for apps, not kodeOS", kode_error());
-    TEST_ASSERT_FALSE(kode_standard_ao_pin_arm_os_build(KODE_PIN_FIRST));
+    TEST_ASSERT_FALSE(kode_standard_ao_pin_arm_os_build(KODE_PIN_POS_FIRST));
     TEST_ASSERT_FALSE(kode_standard_ao_subscribe_os_build(&ble_app_subscribe));
     TEST_ASSERT_EQUAL_STRING("the standard layer is for apps, not kodeOS", kode_error());
 }

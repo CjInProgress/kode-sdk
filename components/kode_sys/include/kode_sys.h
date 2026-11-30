@@ -2475,8 +2475,8 @@ typedef PowerCriticalEvt kode_sys_battery_critical_t;
  * supply: that is kode_sys_exp_power(), a command.
  */
 
-#define KODE_SYS_EXP_POS_MIN        1U      /**< First position, as printed on the connector.  */
-#define KODE_SYS_EXP_POS_MAX        14U     /**< Last position, as printed on the connector.   */
+#define KODE_SYS_EXP_POS_MIN        1U      /**< First position, IO8's; apps use IO numbers.  */
+#define KODE_SYS_EXP_POS_MAX        14U     /**< Last position, IO16's.                         */
 #define KODE_SYS_EXP_PWM_HZ_MIN     1U      /**< Lowest PWM frequency, Hz.                     */
 #define KODE_SYS_EXP_PWM_HZ_MAX     40000U  /**< Highest PWM frequency, Hz.                    */
 #define KODE_SYS_EXP_PWM_DUTY_MAX   1000U   /**< Full duty, in tenths of a percent.            */

@@ -49,13 +49,18 @@ static const kode_button_event_t s_button_events[] = {
 /** @brief How many button events there are. */
 #define KODE_BUTTON_EVENTS (sizeof(s_button_events) / sizeof(s_button_events[0]))
 
-/** @brief Every J3 pin's event, indexed by the pin less KODE_PIN_FIRST. */
+/**
+ * @brief Every J3 pin's event, indexed by the position less KODE_PIN_POS_FIRST.
+ *
+ * An event carries the pin's IO number, the one the case prints: position 8
+ * is IO21, so its event is pin_21_changed.
+ */
 static const char *const s_pin_events[] = {
-    KODE_EVENT_PIN_1_CHANGED,  KODE_EVENT_PIN_2_CHANGED,  KODE_EVENT_PIN_3_CHANGED,
-    KODE_EVENT_PIN_4_CHANGED,  KODE_EVENT_PIN_5_CHANGED,  KODE_EVENT_PIN_6_CHANGED,
-    KODE_EVENT_PIN_7_CHANGED,  KODE_EVENT_PIN_8_CHANGED,  KODE_EVENT_PIN_9_CHANGED,
-    KODE_EVENT_PIN_10_CHANGED, KODE_EVENT_PIN_11_CHANGED, KODE_EVENT_PIN_12_CHANGED,
-    KODE_EVENT_PIN_13_CHANGED, KODE_EVENT_PIN_14_CHANGED,
+    KODE_EVENT_PIN_8_CHANGED,  KODE_EVENT_PIN_9_CHANGED,  KODE_EVENT_PIN_10_CHANGED,
+    KODE_EVENT_PIN_11_CHANGED, KODE_EVENT_PIN_12_CHANGED, KODE_EVENT_PIN_13_CHANGED,
+    KODE_EVENT_PIN_14_CHANGED, KODE_EVENT_PIN_21_CHANGED, KODE_EVENT_PIN_19_CHANGED,
+    KODE_EVENT_PIN_20_CHANGED, KODE_EVENT_PIN_17_CHANGED, KODE_EVENT_PIN_18_CHANGED,
+    KODE_EVENT_PIN_15_CHANGED, KODE_EVENT_PIN_16_CHANGED,
 };
 
 _Static_assert((sizeof(s_pin_events) / sizeof(s_pin_events[0])) == KODE_PIN_COUNT,
@@ -304,9 +309,9 @@ const char *kode_event_pin_name(uint8_t pin)
 {
     const char *name = NULL;
 
-    if ( (KODE_PIN_FIRST <= pin) && (KODE_PIN_LAST >= pin) )
+    if ( (KODE_PIN_POS_FIRST <= pin) && (KODE_PIN_POS_LAST >= pin) )
     {
-        name = s_pin_events[pin - KODE_PIN_FIRST];
+        name = s_pin_events[pin - KODE_PIN_POS_FIRST];
     }
     return name;
 }
@@ -333,7 +338,7 @@ static bool button_event_is(const char *name)
  *
  * @param name The event.
  * @param pin  Receives the pin when the answer is true; untouched otherwise.
- * @return true for a name of the pin events' table: pin_1_changed to pin_14_changed.
+ * @return true for a name of the pin events' table: pin_8_changed to pin_21_changed.
  */
 static bool pin_event_find(const char *name, uint8_t *pin)
 {
@@ -343,7 +348,7 @@ static bool pin_event_find(const char *name, uint8_t *pin)
     {
         if ( kode_name_is(name, s_pin_events[i]) )
         {
-            *pin  = (uint8_t)(i + KODE_PIN_FIRST);
+            *pin  = (uint8_t)(i + KODE_PIN_POS_FIRST);
             found = true;
         }
     }

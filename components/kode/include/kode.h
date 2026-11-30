@@ -226,7 +226,7 @@ kode_buttons_t kode_button_read_all(void);
  * nfc_tag: source the card, text the UID; also on the app's own NFC reads, with or without kode_nfc_scan_start().
  * touch_pressed, touch_moved and touch_released: the finger's point in x and
  * y (see the touch calls); every other event's point is 0, 0.
- * pin_<n>_changed, n = 1..14: the value is the pin's new level, 0 or 1. A
+ * pin_<n>_changed, n = 8..21, the IO number printed on the case: the value is the pin's new level, 0 or 1. A
  * listener or a waiter for it makes pin n an input with no pull and attaches
  * its interrupt; each change is read KODE_PIN_SETTLE_MS after its edge, so a
  * bounce is one event at the level it settled on, and an edge that settles
@@ -285,20 +285,20 @@ kode_buttons_t kode_button_read_all(void);
 #define KODE_EVENT_BUTTON_BOTTOM_RELEASED "button_bottom_released"  /**< The bottom side button came up.       */
 #define KODE_EVENT_BUTTON_BOTTOM_HELD     "button_bottom_held"      /**< The bottom side button is held.       */
 
-#define KODE_EVENT_PIN_1_CHANGED          "pin_1_changed"           /**< Pin 1 of J3 changed level.            */
-#define KODE_EVENT_PIN_2_CHANGED          "pin_2_changed"           /**< Pin 2 of J3 changed level.            */
-#define KODE_EVENT_PIN_3_CHANGED          "pin_3_changed"           /**< Pin 3 of J3 changed level.            */
-#define KODE_EVENT_PIN_4_CHANGED          "pin_4_changed"           /**< Pin 4 of J3 changed level.            */
-#define KODE_EVENT_PIN_5_CHANGED          "pin_5_changed"           /**< Pin 5 of J3 changed level.            */
-#define KODE_EVENT_PIN_6_CHANGED          "pin_6_changed"           /**< Pin 6 of J3 changed level.            */
-#define KODE_EVENT_PIN_7_CHANGED          "pin_7_changed"           /**< Pin 7 of J3 changed level.            */
-#define KODE_EVENT_PIN_8_CHANGED          "pin_8_changed"           /**< Pin 8 of J3 changed level.            */
-#define KODE_EVENT_PIN_9_CHANGED          "pin_9_changed"           /**< Pin 9 of J3 changed level.            */
-#define KODE_EVENT_PIN_10_CHANGED         "pin_10_changed"          /**< Pin 10 of J3 changed level.           */
-#define KODE_EVENT_PIN_11_CHANGED         "pin_11_changed"          /**< Pin 11 of J3 changed level.           */
-#define KODE_EVENT_PIN_12_CHANGED         "pin_12_changed"          /**< Pin 12 of J3 changed level.           */
-#define KODE_EVENT_PIN_13_CHANGED         "pin_13_changed"          /**< Pin 13 of J3 changed level.           */
-#define KODE_EVENT_PIN_14_CHANGED         "pin_14_changed"          /**< Pin 14 of J3 changed level.           */
+#define KODE_EVENT_PIN_8_CHANGED          "pin_8_changed"           /**< IO8 of J3 changed level.          */
+#define KODE_EVENT_PIN_9_CHANGED          "pin_9_changed"           /**< IO9 of J3 changed level.          */
+#define KODE_EVENT_PIN_10_CHANGED         "pin_10_changed"          /**< IO10 of J3 changed level.         */
+#define KODE_EVENT_PIN_11_CHANGED         "pin_11_changed"          /**< IO11 of J3 changed level.         */
+#define KODE_EVENT_PIN_12_CHANGED         "pin_12_changed"          /**< IO12 of J3 changed level.         */
+#define KODE_EVENT_PIN_13_CHANGED         "pin_13_changed"          /**< IO13 of J3 changed level.         */
+#define KODE_EVENT_PIN_14_CHANGED         "pin_14_changed"          /**< IO14 of J3 changed level.         */
+#define KODE_EVENT_PIN_15_CHANGED         "pin_15_changed"          /**< IO15 of J3 changed level.         */
+#define KODE_EVENT_PIN_16_CHANGED         "pin_16_changed"          /**< IO16 of J3 changed level.         */
+#define KODE_EVENT_PIN_17_CHANGED         "pin_17_changed"          /**< IO17 of J3 changed level.         */
+#define KODE_EVENT_PIN_18_CHANGED         "pin_18_changed"          /**< IO18 of J3 changed level.         */
+#define KODE_EVENT_PIN_19_CHANGED         "pin_19_changed"          /**< IO19 of J3 changed level.         */
+#define KODE_EVENT_PIN_20_CHANGED         "pin_20_changed"          /**< IO20 of J3 changed level.         */
+#define KODE_EVENT_PIN_21_CHANGED         "pin_21_changed"          /**< IO21 of J3 changed level.         */
 
 #define KODE_EVENT_MQTT_MESSAGE           "mqtt_message"            /**< A broker's message arrived.           */
 #define KODE_EVENT_BATTERY_LOW            "battery_low"             /**< The level fell below KODE_BATTERY_LOW_PCT. */
@@ -2103,15 +2103,17 @@ const char *kode_setting_get(const char *key);
 
 /* ---- Expansion pins ---- */
 
-/* The fourteen positions of the expansion header J3, by the number printed on
- * the connector. A pin is configured by the call that uses it, and switched to
+/* The fourteen pins of the expansion header J3, by the IO number printed on
+ * the case next to each hole: IO8 is 8, IO21 is 21. They are the P4's GPIO
+ * numbers, 8 to 21 with none missing, so every number in KODE_PIN_FIRST to
+ * KODE_PIN_LAST is a pin. A pin is configured by the call that uses it, and switched to
  * the mode the next call needs. The calls block, one task at a time. They fail
  * with kode_error() saying why when the pin does not exist, a module holds it
  * or something else in this image owns the header. A pin something listens
  * to (pin_<n>_changed, see the events) is read, never driven. */
 
-#define KODE_PIN_FIRST      1U      /**< First pin, as printed on the connector. */
-#define KODE_PIN_LAST       14U     /**< Last pin. */
+#define KODE_PIN_FIRST      8U      /**< First pin: IO8, as printed on the case. */
+#define KODE_PIN_LAST       21U     /**< Last pin: IO21. */
 #define KODE_PIN_PWM_HZ_MIN 1U      /**< Lowest PWM frequency, Hz. */
 #define KODE_PIN_PWM_HZ_MAX 40000U  /**< Highest PWM frequency, Hz. */
 /* cppcheck-suppress misra-c2012-2.5 ; the app build of kode_standard_ao.c uses it, and the kodeOS image builds only its refusal */
@@ -2136,7 +2138,7 @@ bool kode_pin_read(uint8_t pin);
 
 /**
  * @brief The voltage on @p pin, which becomes an analog input.
- * @param pin Pin 8 to 12 or 14: the ones with an analog input.
+ * @param pin IO16 to IO21: the ones with an analog input.
  * @return Millivolts; 0 with kode_error() saying why when the pin cannot be read.
  */
 uint32_t kode_pin_read_analog(uint8_t pin);
@@ -2151,7 +2153,7 @@ uint32_t kode_pin_read_analog(uint8_t pin);
 bool kode_pin_write_pwm(uint8_t pin, uint32_t hz, uint8_t duty_pct);
 
 /**
- * @brief Switch the 3.3 V on J3's pins 2 and 19 on or off, and wait until it is.
+ * @brief Switch the 3.3 V on J3's two 3V3 holes on or off, and wait until it is.
  *
  * Its state when the app starts is not promised: a C5 that kodeOS parked for
  * the jump, held in reset or never linked lets go of the pin, and the board's
@@ -2220,7 +2222,7 @@ bool kode_pin_power_5v(bool on);
 
 /* ---- Buses ---- */
 
-/* A bus on any of J3's pins, by the numbers kode_pin_* uses: every position is
+/* A bus on any of J3's pins, by the numbers kode_pin_* uses: every pin is
  * routed through the chip's matrix. One bus of each kind for the whole app,
  * held from its begin to its end and shared by every task. begin lends the
  * pins and takes the controller under the kind's tag (KODE_BUS_TAG_I2C...); a
