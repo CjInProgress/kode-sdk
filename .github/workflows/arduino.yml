@@ -343,7 +343,8 @@ jobs:
                 failed="$failed $action"
               fi
             else
-              addresses="$(grep -oE '(^| )0x[0-9A-Fa-f]+( |$)' <<< "$line" | tr -d ' ' | tr '\n' ' ')"
+              # Every token that is an address, in order; none is an empty list.
+              addresses="$({ tr -s '[:space:]' '\n' <<< "$line" | grep -xE '0x[0-9A-Fa-f]+' || true; } | tr '\n' ' ')"
               if grep -q 'erase-flash' <<< "$line" || [ "0x1A00000 " != "$addresses" ]; then
                 failed="$failed $action"
               fi

@@ -20,6 +20,8 @@ ERASE_KEY = "kodedot.tools.esptool_py.erase.pattern_args"
 PROGRAM_KEY = "kodedot.tools.esptool_py.program.pattern_args"
 # A flash address written as a number, not as a property of the build.
 LITERAL_ADDRESS = re.compile(r"(?<![\w{.])0x[0-9A-Fa-f]+\b")
+# write-flash's options that take a value; every other option is a flag.
+WRITE_FLASH_VALUED = ("--flash-mode", "--flash-freq", "--flash-size", "--spi-connection")
 
 
 def read_boards(path):
@@ -48,12 +50,23 @@ class Boards(unittest.TestCase):
                 self.value(key)
 
     def test_the_program_line_writes_at_the_flash_offset(self):
+        """write-flash's address and file pairs are one: the flash offset and the sketch."""
         words = self.value(PROGRAM_KEY).split()
-        self.assertIn("write-flash", words)
-        self.assertIn("{build.flash_offset}", words)
+        self.assertEqual(1, words.count("write-flash"))
         after = words[words.index("write-flash") + 1:]
-        offset = after.index("{build.flash_offset}")
-        self.assertEqual(['"{build.path}/{build.project_name}.bin"'], after[offset + 1:])
+        pairs = []
+        valued = False
+        for word in after:
+            if valued:
+                valued = False
+            elif word in WRITE_FLASH_VALUED:
+                valued = True
+            elif not word.startswith("-"):
+                pairs.append(word)
+        self.assertEqual(["{build.flash_offset}", '"{build.path}/{build.project_name}.bin"'], pairs)
+
+    def test_the_erase_line_writes_nothing(self):
+        self.assertNotIn("write-flash", self.value(ERASE_KEY))
 
     def test_neither_line_erases_the_chip(self):
         for key in (ERASE_KEY, PROGRAM_KEY):
