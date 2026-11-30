@@ -5842,16 +5842,17 @@ static void upload_on_wait(Net * const me)
  * AO_Boot asks once before it restarts the board. The mirror ends at once. The
  * replies already in the ring go out, CHAN_OUT_BURST a step; then the channel
  * says "offline" and stops its client, and BOOT_NET_LEFT_SIG, once the mirror's
- * feed is closed too, lets the jump go on. `leaving`
- * stays set for the rest of the boot, so no join starts before the reset.
+ * feed is closed too, lets the jump go on. `leaving` stays set for the rest of
+ * the boot, so no join starts before the reset.
  */
 
 /**
  * @brief Pay the answer a leave owes, once what it waits for is done.
  *
  * Called when a leave is asked and at the end of every worker outcome, so
- * the answer goes out exactly once, and only when no client is on its way
- * down (the stop in flight, or one owed to the worker) and no feed is open.
+ * the answer goes out exactly once, and only when the drain is over, no client
+ * is on its way down (the stop in flight, or one owed to the worker) and no
+ * feed is open.
  *
  * @param me The AO.
  */
@@ -5860,7 +5861,8 @@ static void net_leave_settle(Net * const me)
     bool waiting = false;
 
 #if CONFIG_KODEOS_CHANNEL
-    waiting = me->stop_pending || ((uint8_t)MQTT_STOPPING == me->phase);
+    waiting = (0U < me->leave_left) || me->stop_pending
+              || ((uint8_t)MQTT_STOPPING == me->phase);
 #endif
 #if CONFIG_KODEOS_CHANNEL && CONFIG_KODEOS_MIRROR_HTTP
     waiting = waiting || me->mir.held;

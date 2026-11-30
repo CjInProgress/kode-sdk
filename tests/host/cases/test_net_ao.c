@@ -10873,6 +10873,95 @@ TEST_CASE("a leave hands the waiting replies over a burst a step, then says offl
     TEST_ASSERT_TRUE_MESSAGE(will_last, "offline was not said after the replies");
 }
 
+/** @brief Rows a leave publishes last, in the step that says offline. */
+#define LEAVE_LAST   3U
+
+/** @brief What a leave did around a job that came back between two steps of its drain. */
+typedef struct {
+    unsigned before;      /**< Rows out when the job came back.              */
+    unsigned early;       /**< AO_Boot's answers then, the drain under way.  */
+    unsigned after;       /**< Rows out just after it.                       */
+    bool     rows;        /**< Every row went out, in order.                 */
+    unsigned pubs;        /**< Publishes from there on.                      */
+    bool     offline;     /**< The last one says offline.                    */
+    bool     stopping;    /**< The client's stop is with the worker.         */
+    unsigned at_stop;     /**< AO_Boot's answers with that stop out.         */
+    unsigned answers;     /**< AO_Boot's answers once it came back.          */
+} leave_seen_t;
+
+/**
+ * @brief A leave with two bursts and a few rows to publish; the job the worker
+ *        has comes back between the second step of the drain and the last.
+ *
+ * Nothing is judged here: the case ends AO_Net first.
+ *
+ * @param type The job, out before the leave or submitted by it.
+ * @param rc   How it ended.
+ * @return What was seen.
+ */
+static leave_seen_t leave_across_job(kdrv_net_job_t type, kode_status_t rc)
+{
+    static const QEvt leave = QEVT_INITIALIZER(NET_LEAVE_REQ_SIG);
+    leave_seen_t      seen;
+
+    qf_support_give_queue(AO_Boot);
+    (void)boot_left_taken();
+    s_drv_state = KDRV_MQTT_UP;
+    s_nout = 0U;
+
+    push_rows(0U, (2U * LEAVE_BURST) + LEAVE_LAST);
+    net_dispatch(&leave);
+    (void)qf_support_pump(AO_Net, 1U);   /* one step of the drain */
+    seen.before = s_nout;
+    s_npub = 0U;
+    job_done(type, rc);
+    seen.early = boot_left_taken();
+    seen.after = s_nout;
+
+    (void)net_settle();
+    seen.rows     = outs_are_rows(0U, (2U * LEAVE_BURST) + LEAVE_LAST);
+    seen.pubs     = s_npub;
+    seen.offline  = (strcmp(s_pubs[LEAVE_LAST].topic, "kode/KODE0001F00MR1C/status") == 0);
+    seen.stopping = (NULL != s_held) && ((int)KDRV_NET_JOB_MQTT_STOP == s_ran_job);
+    seen.at_stop  = boot_left_taken();
+    if ( seen.stopping )
+    {
+        job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
+    }
+    seen.answers = boot_left_taken();
+    return seen;
+}
+
+/** @brief The drain ran to its end, and AO_Boot was answered once, after it. */
+static void leave_across_judge(const leave_seen_t *seen)
+{
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(2U * LEAVE_BURST, seen->before, "the job came back too late or early");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, seen->early, "answered with replies still to go out");
+    TEST_ASSERT_EQUAL_UINT(2U * LEAVE_BURST, seen->after);
+    TEST_ASSERT_TRUE_MESSAGE(seen->rows, "the replies did not all go out, in order");
+    TEST_ASSERT_EQUAL_UINT(LEAVE_LAST + 1U, seen->pubs);
+    TEST_ASSERT_TRUE_MESSAGE(seen->offline, "offline was not said after the replies");
+    TEST_ASSERT_TRUE_MESSAGE(seen->stopping, "the client was not stopped");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, seen->at_stop, "answered before the client was stopped");
+    TEST_ASSERT_EQUAL_UINT(1U, seen->answers);
+}
+
+TEST_CASE("a job that ends between two steps of a leave's drain does not answer it", "[net_ao]")
+{
+    leave_seen_t seen;
+
+    chan_fresh();
+    drive_to_up();
+    kdrv_net_ping_count_IgnoreAndReturn(0U);
+    kdrv_net_ping_stats_Ignore();
+    ask_ping("192.168.0.1", 1U);
+    seen = leave_across_job(KDRV_NET_JOB_PING, KODE_ERROR);
+    net_done();
+    (void)boot_left_taken();
+
+    leave_across_judge(&seen);
+}
+
 /* ---- A channel state ask a full queue refused ---------------------------------- */
 
 /** @brief Fill AO_Net's queue with an event it ignores, then ask for the channel's state.
@@ -12912,5 +13001,17 @@ TEST_CASE("a leave ends the stream before the waiting replies go out", "[net_ao]
     TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
     TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_OPEN]);
     mirror_leave_done();
+}
+
+TEST_CASE("a feed closed between two steps of a leave's drain does not answer it",
+          "[net_ao][mirror]")
+{
+    leave_seen_t seen;
+
+    mirror_to_run(MIRROR_SECS);
+    seen = leave_across_job(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    mirror_leave_done();
+
+    leave_across_judge(&seen);
 }
 #endif /* CONFIG_KODEOS_MIRROR_HTTP */
