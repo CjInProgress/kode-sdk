@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /**
  * @file kbsp_exp.c
- * @brief The expansion header's table. ADC channel = GPIO - 16 (ADC1).
+ * @brief The expansion header's table, by IO number. ADC channel = GPIO - 16 (ADC1).
  */
 #include "kbsp_exp.h"
 
@@ -11,21 +11,22 @@
 
 #define NO_ADC  ((uint8_t)KBSP_EXP_NO_ADC)
 
+/* By IO number; KBSP_PIN_EXP_n keeps the order the header was counted in before. */
 const kbsp_exp_t KBSP_EXP[KBSP_EXP_COUNT] = {
-    { (uint8_t)KBSP_PIN_EXP_1,  NO_ADC,      true  }, /* GPIO8  */
-    { (uint8_t)KBSP_PIN_EXP_2,  NO_ADC,      true  }, /* GPIO9  */
-    { (uint8_t)KBSP_PIN_EXP_3,  NO_ADC,      true  }, /* GPIO10 */
-    { (uint8_t)KBSP_PIN_EXP_4,  NO_ADC,      true  }, /* GPIO11 */
-    { (uint8_t)KBSP_PIN_EXP_5,  NO_ADC,      true  }, /* GPIO12 */
-    { (uint8_t)KBSP_PIN_EXP_6,  NO_ADC,      true  }, /* GPIO13 */
-    { (uint8_t)KBSP_PIN_EXP_7,  NO_ADC,      true  }, /* GPIO14 */
-    { (uint8_t)KBSP_PIN_EXP_8,  (uint8_t)5U, false }, /* GPIO21 */
-    { (uint8_t)KBSP_PIN_EXP_9,  (uint8_t)3U, false }, /* GPIO19 */
-    { (uint8_t)KBSP_PIN_EXP_10, (uint8_t)4U, false }, /* GPIO20 */
-    { (uint8_t)KBSP_PIN_EXP_11, (uint8_t)1U, false }, /* GPIO17 */
-    { (uint8_t)KBSP_PIN_EXP_12, (uint8_t)2U, false }, /* GPIO18 */
-    { (uint8_t)KBSP_PIN_EXP_13, NO_ADC,      true  }, /* GPIO15 */
-    { (uint8_t)KBSP_PIN_EXP_14, (uint8_t)0U, false }, /* GPIO16 */
+    { (uint8_t)KBSP_PIN_EXP_1,  NO_ADC,      true  }, /* IO8,  EXP_1  */
+    { (uint8_t)KBSP_PIN_EXP_2,  NO_ADC,      true  }, /* IO9,  EXP_2  */
+    { (uint8_t)KBSP_PIN_EXP_3,  NO_ADC,      true  }, /* IO10, EXP_3  */
+    { (uint8_t)KBSP_PIN_EXP_4,  NO_ADC,      true  }, /* IO11, EXP_4  */
+    { (uint8_t)KBSP_PIN_EXP_5,  NO_ADC,      true  }, /* IO12, EXP_5  */
+    { (uint8_t)KBSP_PIN_EXP_6,  NO_ADC,      true  }, /* IO13, EXP_6  */
+    { (uint8_t)KBSP_PIN_EXP_7,  NO_ADC,      true  }, /* IO14, EXP_7  */
+    { (uint8_t)KBSP_PIN_EXP_13, NO_ADC,      true  }, /* IO15, EXP_13 */
+    { (uint8_t)KBSP_PIN_EXP_14, (uint8_t)0U, false }, /* IO16, EXP_14 */
+    { (uint8_t)KBSP_PIN_EXP_11, (uint8_t)1U, false }, /* IO17, EXP_11 */
+    { (uint8_t)KBSP_PIN_EXP_12, (uint8_t)2U, false }, /* IO18, EXP_12 */
+    { (uint8_t)KBSP_PIN_EXP_9,  (uint8_t)3U, false }, /* IO19, EXP_9  */
+    { (uint8_t)KBSP_PIN_EXP_10, (uint8_t)4U, false }, /* IO20, EXP_10 */
+    { (uint8_t)KBSP_PIN_EXP_8,  (uint8_t)5U, false }, /* IO21, EXP_8  */
 };
 
 #ifdef CONFIG_ESP_CONSOLE_UART

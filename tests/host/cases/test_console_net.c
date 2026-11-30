@@ -57,8 +57,7 @@ static unsigned drain_owners(void)
 
 /** @brief Hand the console AO_Net's answer to its upload order. */
 static void shot_answer(kshot_result_t result, uint16_t http, uint32_t bytes,
-                        const char *id, uint32_t seq, uint8_t fps,
-                        uint16_t secs)
+                        const char *id, uint32_t seq)
 {
     NetShotRspEvt r;
 
@@ -68,8 +67,6 @@ static void shot_answer(kshot_result_t result, uint16_t http, uint32_t bytes,
     r.http   = http;
     r.bytes  = bytes;
     r.seq    = seq;
-    r.fps    = fps;
-    r.secs   = secs;
     (void)snprintf(r.id, sizeof(r.id), "%s", id);
     QASM_DISPATCH(AO_Console, &r.super, 0U);
 }
@@ -108,7 +105,7 @@ static void console_up(void)
         cap.super  = (QEvt)QEVT_INITIALIZER(DISPLAY_CAPTURE_RSP_SIG);
         cap.status = (uint8_t)KODE_DENIED;
         QASM_DISPATCH(AO_Console, &cap.super, 0U);
-        shot_answer(KSHOT_R_BUSY, 0U, 0U, "", 0U, 0U, 0U);
+        shot_answer(KSHOT_R_BUSY, 0U, 0U, "", 0U);
     }
     (void)drain_owners();
     (void)drain_queue(AO_Net);
@@ -286,11 +283,14 @@ TEST_CASE("from NET, mirror_start is refused: its frames are records",
 {
     console_up();
     assert_net_refused("mirror_start");
+    assert_net_refused("mirror_start dst=console");
 
+    qf_support_margin_queue(AO_Net);
     fake_klog_reset();
     type_from((uint8_t)KODE_CONSOLE_SRC_SERIAL, "mirror_start");
     TEST_ASSERT_TRUE_MESSAGE(replied(">ok"), "the cable keeps its mirror");
     (void)drain_owners();
+    (void)drain_queue(AO_Net);
 }
 
 /* ---- Ordinary lines are ordinary --------------------------------------------- */
@@ -515,13 +515,11 @@ TEST_CASE("screenshot dst=http asks AO_Net and prints a taken capture",
     TEST_ASSERT_EQUAL_UINT(1U, o.count);
     TEST_ASSERT_TRUE(o.first.who == AO_Console);
     TEST_ASSERT_EQUAL_STRING("Ab3_x-9", o.first.token);
-    TEST_ASSERT_EQUAL_UINT8(0U, o.first.fps);
-    TEST_ASSERT_EQUAL_UINT16(0U, o.first.secs);
     TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, drain_queue(AO_Display),
                                    "the panel is AO_Net's to ask");
     TEST_ASSERT_FALSE_MESSAGE(replied(">ok"), "answered before AO_Net did");
 
-    shot_answer(KSHOT_R_OK, 201U, 24816U, "k7Qx", 1U, 0U, 0U);
+    shot_answer(KSHOT_R_OK, 201U, 24816U, "k7Qx", 1U);
 
     TEST_ASSERT_TRUE(replied(
         ">|screenshot dst=http bytes=24816 id=\"k7Qx\" seq=1"));
@@ -537,7 +535,7 @@ TEST_CASE("a taken capture without an id prints the grammar's none",
     type_from(NET_SRC, "screenshot dst=http token=\"t\"");
     (void)shot_orders();
 
-    shot_answer(KSHOT_R_OK, 200U, 100U, "", 0U, 0U, 0U);
+    shot_answer(KSHOT_R_OK, 200U, 100U, "", 0U);
 
     TEST_ASSERT_TRUE(replied(">|screenshot dst=http bytes=100 id=- seq=0"));
     TEST_ASSERT_TRUE(replied(">ok"));
@@ -550,7 +548,7 @@ TEST_CASE("an id from the server is quoted, whatever it holds",
     type_from(NET_SRC, "screenshot dst=http token=\"t\"");
     (void)shot_orders();
 
-    shot_answer(KSHOT_R_OK, 201U, 9U, "a\"b", 2U, 0U, 0U);
+    shot_answer(KSHOT_R_OK, 201U, 9U, "a\"b", 2U);
 
     TEST_ASSERT_TRUE(replied(
         ">|screenshot dst=http bytes=9 id=\"a\\\"b\" seq=2"));
@@ -568,7 +566,7 @@ TEST_CASE("screenshot dst=http answers a refusal with the server's code",
         console_up();
         type_from(NET_SRC, "screenshot dst=http token=\"t\"");
         (void)shot_orders();
-        shot_answer(KSHOT_R_REFUSED, CODES[i], 0U, "", 0U, 0U, 0U);
+        shot_answer(KSHOT_R_REFUSED, CODES[i], 0U, "", 0U);
 
         (void)snprintf(want, sizeof(want),
                        ">|screenshot dst=http result=refused http=%u",
@@ -586,7 +584,7 @@ TEST_CASE("screenshot dst=http with no answer from the server is a timeout "
     console_up();
     type_from(NET_SRC, "screenshot dst=http token=\"t\"");
     (void)shot_orders();
-    shot_answer(KSHOT_R_NO_ANSWER, 0U, 0U, "", 0U, 0U, 0U);
+    shot_answer(KSHOT_R_NO_ANSWER, 0U, 0U, "", 0U);
 
     TEST_ASSERT_TRUE(replied(">err code=6 msg=http"));
     TEST_ASSERT_FALSE(replied(">|screenshot"));
@@ -600,7 +598,7 @@ TEST_CASE("screenshot dst=http names a busy codec, a big frame and a missing "
     console_up();
     type_from(NET_SRC, "screenshot dst=http token=\"t\"");
     (void)shot_orders();
-    shot_answer(KSHOT_R_BUSY, 0U, 0U, "", 0U, 0U, 0U);
+    shot_answer(KSHOT_R_BUSY, 0U, 0U, "", 0U);
     TEST_ASSERT_TRUE(replied(">err code=4 msg=busy"));
     TEST_ASSERT_FALSE(replied(">ok"));
     assert_console_free();
@@ -608,67 +606,16 @@ TEST_CASE("screenshot dst=http names a busy codec, a big frame and a missing "
     fake_klog_reset();
     type_from(NET_SRC, "screenshot dst=http token=\"t\"");
     (void)shot_orders();
-    shot_answer(KSHOT_R_SIZE, 0U, 0U, "", 0U, 0U, 0U);
+    shot_answer(KSHOT_R_SIZE, 0U, 0U, "", 0U);
     TEST_ASSERT_TRUE(replied(">err code=5 msg=size"));
     assert_console_free();
 
     fake_klog_reset();
     type_from(NET_SRC, "screenshot dst=http token=\"t\"");
     (void)shot_orders();
-    shot_answer(KSHOT_R_CHANNEL, 0U, 0U, "", 0U, 0U, 0U);
+    shot_answer(KSHOT_R_CHANNEL, 0U, 0U, "", 0U);
     TEST_ASSERT_TRUE(replied(">err code=5 msg=channel"));
     assert_console_free();
-}
-
-TEST_CASE("a stream is answered at once and frees the console",
-          "[console_net]")
-{
-    shot_orders_t o;
-
-    console_up();
-    type_from(NET_SRC, "screenshot dst=http token=\"t\" fps=4 secs=60");
-
-    o = shot_orders();
-    TEST_ASSERT_EQUAL_UINT(1U, o.count);
-    TEST_ASSERT_EQUAL_UINT8(4U, o.first.fps);
-    TEST_ASSERT_EQUAL_UINT16(60U, o.first.secs);
-
-    shot_answer(KSHOT_R_STREAM, 0U, 0U, "", 0U, 4U, 60U);
-
-    TEST_ASSERT_TRUE(replied(">|screenshot dst=http mode=stream fps=4 secs=60"));
-    TEST_ASSERT_TRUE(replied(">ok"));
-    assert_console_free();
-}
-
-TEST_CASE("a stream prints the rate and length AO_Net will use",
-          "[console_net]")
-{
-    console_up();
-    type_from(NET_SRC, "screenshot dst=http token=\"t\" fps=10 secs=300");
-    (void)shot_orders();
-    shot_answer(KSHOT_R_STREAM, 0U, 0U, "", 0U, 7U, 120U);
-
-    TEST_ASSERT_TRUE_MESSAGE(replied("mode=stream fps=7 secs=120"),
-                             "the answer's numbers, not the order's");
-}
-
-TEST_CASE("a stream with only one of fps and secs defaults the other",
-          "[console_net]")
-{
-    shot_orders_t o;
-
-    console_up();
-    type_from(NET_SRC, "screenshot dst=http token=\"t\" fps=5");
-    o = shot_orders();
-    TEST_ASSERT_EQUAL_UINT8(5U, o.first.fps);
-    TEST_ASSERT_EQUAL_UINT16((uint16_t)KSHOT_SECS_DEFAULT, o.first.secs);
-    shot_answer(KSHOT_R_STREAM, 0U, 0U, "", 0U, 5U, (uint16_t)KSHOT_SECS_DEFAULT);
-
-    console_up();
-    type_from(NET_SRC, "screenshot dst=http token=\"t\" secs=30");
-    o = shot_orders();
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_FPS_DEFAULT, o.first.fps);
-    TEST_ASSERT_EQUAL_UINT16(30U, o.first.secs);
 }
 
 TEST_CASE("screenshot dst=http is allowed from the cable, BLE and NET",
@@ -689,7 +636,7 @@ TEST_CASE("screenshot dst=http is allowed from the cable, BLE and NET",
         TEST_ASSERT_FALSE_MESSAGE(replied(">err"), "refused");
         o = shot_orders();
         TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, o.count, "AO_Net was not asked");
-        shot_answer(KSHOT_R_OK, 201U, 1U, "i", 1U, 0U, 0U);
+        shot_answer(KSHOT_R_OK, 201U, 1U, "i", 1U);
         TEST_ASSERT_EQUAL_UINT8(SOURCES[i], src_of(">ok"));
     }
 }
@@ -712,7 +659,7 @@ TEST_CASE("a token with / or % is refused before anything is asked",
         "screenshot dst=http token=\"a b\"",
         "screenshot dst=http token=\"a?b=c\"",
         "screenshot dst=http token=\"a\\\\b\"",
-        "screenshot dst=http token=\"abc\" fps=2 secs=5 name=\"x\"",
+        "screenshot dst=http token=\"abc\" name=\"x\"",
     };
     char  longest[SHOT_TOKEN_PAST_MAX];
     char  line[SHOT_LINE_MAX];
@@ -770,47 +717,33 @@ TEST_CASE("screenshot dst=http without a token is a missing key",
     TEST_ASSERT_TRUE(replied(">err code=2 msg=token"));
     TEST_ASSERT_EQUAL_UINT(0U, shot_orders().count);
 
-    fake_klog_reset();
-    type_from(NET_SRC, "screenshot dst=http fps=2");
-    TEST_ASSERT_TRUE(replied(">err code=2 msg=token"));
-    TEST_ASSERT_EQUAL_UINT(0U, shot_orders().count);
     assert_console_free();
 }
 
-TEST_CASE("fps and secs outside their ranges are refused by name",
-          "[console_net]")
+TEST_CASE("screenshot knows no fps, secs or stop", "[console][shot]")
 {
-    static const struct {
-        const char *line;
-        const char *msg;
-    } BAD[] = {
-        { "screenshot dst=http token=\"t\" fps=0",    "msg=fps"  },
-        { "screenshot dst=http token=\"t\" fps=11",   "msg=fps"  },
-        { "screenshot dst=http token=\"t\" fps=\"2\"", "msg=fps"  },
-        { "screenshot dst=http token=\"t\" secs=0",   "msg=secs" },
-        { "screenshot dst=http token=\"t\" secs=301", "msg=secs" },
+    static const char * const lines[] = {
+        "screenshot dst=http token=\"abc\" fps=1",
+        "screenshot dst=http token=\"abc\" secs=1",
+        "screenshot dst=http stop=on",
     };
+    static const char * const keys[] = { "fps", "secs", "stop" };
 
     console_up();
-    for ( unsigned i = 0U; (sizeof(BAD) / sizeof(BAD[0])) > i; ++i )
+    for ( uint32_t i = 0U; i < 3U; i++ )
     {
         char want[32];
 
         fake_klog_reset();
-        type_from(NET_SRC, BAD[i].line);
-        (void)snprintf(want, sizeof(want), ">err code=3 %s", BAD[i].msg);
-        TEST_ASSERT_TRUE_MESSAGE(replied(want), BAD[i].line);
-        TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, shot_orders().count, BAD[i].line);
+        type_from((uint8_t)KODE_CONSOLE_SRC_SERIAL, lines[i]);
+        (void)snprintf(want, sizeof(want), ">err code=3 msg=%s", keys[i]);
+        TEST_ASSERT_TRUE_MESSAGE(replied(want), lines[i]);
+        TEST_ASSERT_EQUAL_UINT(0U, shot_orders().count);
     }
-
-    /* The edges are fine. */
-    fake_klog_reset();
-    type_from(NET_SRC, "screenshot dst=http token=\"t\" fps=10 secs=300");
-    TEST_ASSERT_FALSE(replied(">err"));
-    TEST_ASSERT_EQUAL_UINT(1U, shot_orders().count);
+    assert_console_free();
 }
 
-TEST_CASE("token, fps and secs mean nothing to dst=console and dst=file",
+TEST_CASE("token means nothing to dst=console and dst=file",
           "[console_net]")
 {
     static const struct {
@@ -818,12 +751,8 @@ TEST_CASE("token, fps and secs mean nothing to dst=console and dst=file",
         const char *msg;
     } BAD[] = {
         { "screenshot token=\"t\"",               "msg=token" },
-        { "screenshot fps=2",                     "msg=fps"   },
-        { "screenshot secs=5",                    "msg=secs"  },
         { "screenshot dst=console token=\"t\"",   "msg=token" },
         { "screenshot dst=file token=\"t\"",      "msg=token" },
-        { "screenshot dst=file fps=2",            "msg=fps"   },
-        { "screenshot dst=file name=\"s.bmp\" secs=5", "msg=secs" },
     };
 
     console_up();
@@ -874,9 +803,8 @@ TEST_CASE("an answer that arrives after the timeout is dropped in silence",
     TEST_ASSERT_TRUE(replied(">err code=6 msg=screenshot"));
 
     fake_klog_reset();
-    shot_answer(KSHOT_R_OK, 201U, 24816U, "late", 9U, 0U, 0U);
-    shot_answer(KSHOT_R_STREAM, 0U, 0U, "", 0U, 2U, 60U);
-    shot_answer(KSHOT_R_BUSY, 0U, 0U, "", 0U, 0U, 0U);
+    shot_answer(KSHOT_R_OK, 201U, 24816U, "late", 9U);
+    shot_answer(KSHOT_R_BUSY, 0U, 0U, "", 0U);
 
     TEST_ASSERT_EQUAL_UINT(0U, fake_klog_count());
     assert_console_free();
@@ -889,7 +817,7 @@ TEST_CASE("an upload answer is not another command's answer", "[console_net]")
     console_up();
     type_from((uint8_t)KODE_CONSOLE_SRC_SERIAL, "bat_info");
 
-    shot_answer(KSHOT_R_OK, 201U, 24816U, "stray", 3U, 0U, 0U);
+    shot_answer(KSHOT_R_OK, 201U, 24816U, "stray", 3U);
     TEST_ASSERT_EQUAL_UINT(0U, fake_klog_count());
 
     /* bat_info is still waiting, and is closed by its own answer. */
@@ -906,8 +834,8 @@ TEST_CASE("an upload answer with nothing in flight prints nothing",
 {
     console_up();
 
-    shot_answer(KSHOT_R_OK, 201U, 24816U, "stray", 3U, 0U, 0U);
-    shot_answer(KSHOT_R_REFUSED, 404U, 0U, "", 0U, 0U, 0U);
+    shot_answer(KSHOT_R_OK, 201U, 24816U, "stray", 3U);
+    shot_answer(KSHOT_R_REFUSED, 404U, 0U, "", 0U);
 
     TEST_ASSERT_EQUAL_UINT(0U, fake_klog_count());
 }
@@ -924,22 +852,19 @@ TEST_CASE("a capture in flight refuses the next line as busy", "[console_net]")
     TEST_ASSERT_EQUAL_UINT(0U, shot_orders().count);
 
     /* Closed by its own answer: the next file starts with a free console. */
-    shot_answer(KSHOT_R_BUSY, 0U, 0U, "", 0U, 0U, 0U);
+    shot_answer(KSHOT_R_BUSY, 0U, 0U, "", 0U);
     assert_console_free();
 }
 
-TEST_CASE("fps and secs quoted, and a token typed bare, are refused by the "
-          "grammar before dst is looked at", "[console_net]")
+TEST_CASE("a token typed bare is refused by the grammar before dst is "
+          "looked at", "[console_net]")
 {
     static const struct {
         const char *line;
         const char *msg;
     } BAD[] = {
-        { "screenshot fps=\"2\"",               "msg=fps"   },
-        { "screenshot dst=file secs=\"5\"",     "msg=secs"  },
         { "screenshot dst=console token=abc",   "msg=token" },
         { "screenshot dst=file token=abc",      "msg=token" },
-        { "screenshot dst=http token=\"t\" fps=two", "msg=fps" },
     };
 
     console_up();
@@ -955,87 +880,6 @@ TEST_CASE("fps and secs quoted, and a token typed bare, are refused by the "
         TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, drain_queue(AO_Display),
                                        BAD[i].line);
     }
-    assert_console_free();
-}
-
-/* ---- screenshot dst=http stop=on: end the running stream ------------------ */
-
-/** @brief Empty AO_Net's queue; count the stop orders, each from the console. */
-static unsigned shot_stops(void)
-{
-    const QEvt *e = NULL;
-    unsigned    n = 0U;
-
-    qf_support_give_queue(AO_Net);
-    while ( xQueueReceive(AO_Net->eQueue, &e, 0U) == pdTRUE )
-    {
-        if ( (QSignal)NET_SHOT_STOP_SIG == e->sig )
-        {
-            TEST_ASSERT_TRUE(((const NetShotStopEvt *)e)->who == AO_Console);
-            n++;
-        }
-        QF_gc(e);
-    }
-    return n;
-}
-
-TEST_CASE("screenshot dst=http stop=on asks AO_Net to stop and prints its >ok",
-          "[console_net]")
-{
-    console_up();
-    type_from(NET_SRC, "screenshot dst=http stop=on");
-    TEST_ASSERT_EQUAL_UINT(1U, shot_stops());
-    TEST_ASSERT_FALSE_MESSAGE(replied(">ok"), "answered before AO_Net did");
-
-    shot_answer(KSHOT_R_STOPPED, 0U, 0U, "", 0U, 0U, 0U);
-    TEST_ASSERT_TRUE(replied(">ok"));
-    TEST_ASSERT_FALSE(replied(">|screenshot"));
-    TEST_ASSERT_FALSE(replied(">err"));
-    assert_console_free();
-}
-
-TEST_CASE("a stop with no stream running is an error naming the stream",
-          "[console_net]")
-{
-    console_up();
-    type_from((uint8_t)KODE_CONSOLE_SRC_SERIAL, "screenshot dst=http stop=on");
-    TEST_ASSERT_EQUAL_UINT(1U, shot_stops());
-
-    shot_answer(KSHOT_R_NO_STREAM, 0U, 0U, "", 0U, 0U, 0U);
-    TEST_ASSERT_TRUE(replied(">err code=5 msg=stream"));
-    TEST_ASSERT_FALSE(replied(">ok"));
-    assert_console_free();
-}
-
-TEST_CASE("stop is dst=http's alone, names nothing else, and takes on only",
-          "[console_net]")
-{
-    static const char *const BAD[] = {
-        "screenshot stop=on",
-        "screenshot dst=console stop=on",
-        "screenshot dst=file stop=on",
-        "screenshot dst=http stop=off",
-        "screenshot dst=http stop=on token=\"t\"",
-        "screenshot dst=http stop=on fps=2",
-        "screenshot dst=http stop=on secs=5",
-        "screenshot dst=http stop=on name=\"x\"",
-    };
-
-    console_up();
-    for ( unsigned i = 0U; (sizeof(BAD) / sizeof(BAD[0])) > i; ++i )
-    {
-        fake_klog_reset();
-        type_from(NET_SRC, BAD[i]);
-        TEST_ASSERT_TRUE_MESSAGE(replied(">err code=3 msg=stop"), BAD[i]);
-        TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, shot_stops(), BAD[i]);
-        TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, shot_orders().count, BAD[i]);
-    }
-
-    /* A bool is typed bare: the grammar refuses the quotes first. */
-    fake_klog_reset();
-    type_from(NET_SRC, "screenshot dst=http stop=\"on\"");
-    TEST_ASSERT_TRUE(replied(">err code=3 msg=stop"));
-    TEST_ASSERT_EQUAL_UINT(0U, shot_stops());
     assert_console_free();
 }
 

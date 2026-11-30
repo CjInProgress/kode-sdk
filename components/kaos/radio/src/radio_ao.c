@@ -31,7 +31,6 @@
 #include "kdrv_ble.h"
 #include "kdrv_ble_hid.h"
 #endif
-#include "kdrv_sd.h"
 #include "kset.h"
 #include "kode_log.h"
 #include "sdkconfig.h"
@@ -121,18 +120,6 @@ typedef enum {
 #endif
 } radio_out_t;
 
-/** @brief What an answer from AO_Storage is for (see radio_ask()). */
-typedef enum {
-    RADIO_ASK_NONE = 0, /**< Nothing: an answer nobody is waiting for.        */
-    RADIO_ASK_CONNECT,  /**< The unmount before the bring-up resets the C5.   */
-    RADIO_ASK_BEGIN,    /**< The unmount before a C5 update opens its session. */
-    RADIO_ASK_TEARDOWN, /**< The unmount before esp-hosted is torn down.      */
-    RADIO_ASK_MOUNT     /**< The remount after the link came up.              */
-} radio_ask_t;
-
-/** @brief Most asks of AO_Storage waiting for an answer at once. */
-#define RADIO_ASK_MAX  6U
-
 #if CONFIG_KODE_LOWPOWER
 /** @brief What the sentinel job in the worker is for (Radio.lp_job). */
 enum {
@@ -171,15 +158,7 @@ _Static_assert(sizeof(RADIO_LP_WHY_FAILED) <= KODE_LOWPOWER_WHY_MAX,
                "the longest busy reason must fit LowPowerReadyEvt.why");
 #endif /* CONFIG_KODE_LOWPOWER */
 
-/** @brief How long after a refused unmount (the card answered, and is still
- *         mounted) it is asked again, in ms. */
-#define RADIO_UNMOUNT_RETRY_MS  500U
-
-/** @brief How long a refused unmount is asked again before the link, the
- *         update or the teardown goes on without the card, in ms. */
-#define RADIO_UNMOUNT_WAIT_MS   10000U
-
-/** @brief Milliseconds in a second, to print RADIO_UNMOUNT_WAIT_MS. */
+/** @brief Milliseconds in a second, to print a time in seconds. */
 #define RADIO_MS_PER_S          1000U
 
 /** @brief Networks whose last channel is kept, most recent first. */
@@ -282,8 +261,12 @@ typedef enum {
     RECON_START,     /**< Radio_up entry set this; the first step is next.    */
     RECON_BLE,       /**< BLE step in flight (start, then the advert); its
                       *   DONEs hand the baton to the wifi step.              */
-    RECON_ADOPT,     /**< The adoption of a parked C5's station in flight;
-                      *   its WIFI_JOIN_DONE hands the baton to the BLE step. */
+    RECON_ADOPT,     /**< The adoption of a parked C5's station, its first
+                      *   job next or in flight: the station up and the
+                      *   connect asked (WIFI_ADOPT).                         */
+    RECON_ADOPT_WAIT,/**< Its second job next or in flight: the wait for the
+                      *   lease (WIFI_AWAIT, no name); its WIFI_JOIN_DONE
+                      *   hands the baton to the BLE step.                    */
 } recon_t;
 
 /** Where a park for a jump has got (Radio.park_phase, RADIO_PARK_REQ_SIG). */
@@ -316,7 +299,8 @@ typedef enum {
 enum {
     WOWED_NONE = 0,  /**< Nothing waits.                                      */
     WOWED_JOIN,      /**< A join, with its network and password.              */
-    WOWED_AUTO       /**< The round over the remembered networks.             */
+    WOWED_AUTO,      /**< The round over the remembered networks.             */
+    WOWED_LEAVE      /**< A leave of the network.                             */
 };
 
 /** Which of the two services a flag call is about. An enum rather than a
@@ -567,20 +551,6 @@ typedef struct {
                                *   automatic round: its search ends with the
                                *   job in hand (auto_rest_yield()).          */
 #endif
-    uint8_t  ask[RADIO_ASK_MAX]; /**< The asks of AO_Storage that are answered
-                               *   and not yet heard, oldest first (radio_ask_t):
-                               *   the answers come in the order the asks went. */
-    uint8_t  ask_n;           /**< How many.                                   */
-    QTimeEvt unmount_retry;   /**< RADIO_UNMOUNT_RETRY_SIG: a refused unmount
-                               *   is asked again when this expires.          */
-    uint8_t  retry_kind;      /**< radio_ask_t whose unmount is being asked
-                               *   again; RADIO_ASK_NONE when none is.        */
-    uint16_t retry_waited_ms; /**< Time spent since the first refusal.         */
-    bool     begin_wait;      /**< A C5 update waits for the card's unmount
-                               *   before it opens its session.               */
-    bool     card_wait;       /**< The link is up and the card's remount has
-                               *   been asked for: Radio_starting holds until
-                               *   AO_Storage says it has run.                */
     bool     link_asked;      /**< The link was asked for by itself - `radio_up`,
                                *   a row, a C5 update - with neither service
                                *   wanted, so no service going off ends it.   */
@@ -714,7 +684,13 @@ typedef struct {
     bool     nets_none_said;     /**< "no networks remembered" was said and the vault has none still. */
     bool     vlist_publish;      /**< The LIST in flight answers wifi_list. */
     bool     remember;           /**< Save the join in flight once it works. */
+    uint8_t  join_gen;           /**< The generation of the join with the
+                                  *   worker or the vault, until its end is
+                                  *   published.                           */
     uint8_t  vault_op;           /**< VOP_*.                               */
+    char     forget_ssid[KODE_SSID_MAX + 1U];  /**< The network the FORGET
+                                  *   in flight is for: one vault request at
+                                  *   a time, so one forget.               */
 
     /* The station's fast mode, asked for by the Kode channel's AO_Net: no
      * power save while commands are arriving. `fast_want` is the wish;
@@ -730,10 +706,11 @@ typedef struct {
     bool     join_auto;          /**< `wifi_join`: the link coming up joins
                                   *   a remembered network by itself.     */
 
-    /* The one join or autojoin that arrived while the radio could not serve
-     * it: the latest replaces the one kept, a leave or a stop drops it. */
+    /* The one join, autojoin or leave that arrived while the radio could not
+     * serve it: the latest replaces the one kept, a stop drops it. */
     uint8_t  wifi_owed;          /**< WOWED_*.                             */
     bool     owed_remember;      /**< The kept join saves its network.     */
+    uint8_t  owed_gen;           /**< The kept join's generation.          */
     char     owed_ssid[KODE_SSID_MAX + 1U];
     char     owed_pass[KODE_PASS_MAX + 1U];
 #endif
@@ -764,204 +741,6 @@ typedef struct {
 } Radio;
 
 static Radio l_radio;
-
-/* radio_boot_hold(): the first connect of this boot leaves the card mounted. */
-static bool s_boot_card_stays;
-
-/**
- * @brief Ask AO_Storage for the card's mount or unmount, WITH an answer, and
- *        remember what the answer is for.
- *
- * AO_Storage's mount and unmount run on its worker, so a posted one has not
- * run when the post returns. Whatever must not happen before the card has
- * let go (resetting the C5, deinitialising esp-hosted, which gives up the
- * SDMMC host the card sits on) waits for the answer instead. The answers come
- * in the order the asks went, so a short queue of what each is for is enough.
- *
- * @param me   The AO.
- * @param op   STORAGE_OP_MOUNT or STORAGE_OP_UNMOUNT.
- * @param kind What the answer is for.
- * @return true when the ask is with AO_Storage and its answer will come;
- *         false when it could not be made, and none will.
- */
-static bool radio_ask(Radio * const me, storage_op_t op, radio_ask_t kind)
-{
-    if ( (uint8_t)RADIO_ASK_MAX <= me->ask_n )
-    {
-        KLOG_W(TAG, "too many asks of the card are waiting for an answer");
-        return false;
-    }
-    if ( !storage_request_answered(KDRV_MEDIUM_SD, op, &me->super) )
-    {
-        return false;
-    }
-    me->ask[me->ask_n] = (uint8_t)kind;
-    me->ask_n += 1U;
-    return true;
-}
-
-/**
- * @brief Take the oldest ask off the list: AO_Storage has answered it.
- * @param me The AO.
- * @return What it was for; RADIO_ASK_NONE for an answer nobody is waiting for.
- */
-static radio_ask_t radio_asked(Radio * const me)
-{
-    radio_ask_t kind = RADIO_ASK_NONE;
-
-    if ( 0U < me->ask_n )
-    {
-        kind = (radio_ask_t)me->ask[0];
-        for ( uint8_t i = 1U; i < me->ask_n; ++i )
-        {
-            me->ask[i - 1U] = me->ask[i];
-        }
-        me->ask_n -= 1U;
-    }
-    return kind;
-}
-
-/** @brief Whether an ask of @p kind is waiting for its answer. */
-static bool radio_asking(Radio const * const me, radio_ask_t kind)
-{
-    for ( uint8_t i = 0U; i < me->ask_n; ++i )
-    {
-        if ( (uint8_t)kind == me->ask[i] )
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-/**
- * @brief The unmount of @p kind is settled: stop asking again.
- * @param me   The AO.
- * @param kind The ask that ended.
- */
-static void radio_unmount_end(Radio * const me, radio_ask_t kind)
-{
-    if ( (uint8_t)kind == me->retry_kind )
-    {
-        (void)QTimeEvt_disarm(&me->unmount_retry);
-        me->retry_kind      = (uint8_t)RADIO_ASK_NONE;
-        me->retry_waited_ms = 0U;
-    }
-}
-
-/**
- * @brief Say that the card stayed busy for the whole window, and what comes of it.
- * @param kind The ask that gave up.
- */
-static void radio_unmount_gave_up(radio_ask_t kind)
-{
-    unsigned const secs = RADIO_UNMOUNT_WAIT_MS / RADIO_MS_PER_S;
-
-    switch ( kind )
-    {
-        case RADIO_ASK_CONNECT: {
-            KLOG_W(TAG, "the SD card stayed busy for %u s; link not started",
-                   secs);
-            break;
-        }
-        case RADIO_ASK_BEGIN: {
-            KLOG_W(TAG, "the SD card stayed busy for %u s; C5 update not "
-                        "started", secs);
-            break;
-        }
-        default: {
-            KLOG_W(TAG, "the SD card stayed busy for %u s; the link comes "
-                        "down anyway", secs);
-            break;
-        }
-    }
-}
-
-/**
- * @brief An unmount was answered: wait and ask again, or settle it.
- *
- * AO_Storage refuses an unmount while a transfer has the card open, and
- * answers all the same: a card still mounted is asked again every
- * RADIO_UNMOUNT_RETRY_MS until RADIO_UNMOUNT_WAIT_MS have gone by. One window
- * at a time: another ask refused meanwhile gets no second window.
- *
- * @param me   The AO.
- * @param kind What the answered ask was for.
- * @return true when the card is still mounted and the ask will be made again
- *         (the caller waits); false when the card let go, or the window is
- *         spent (one warning said), and the caller goes on.
- */
-static bool radio_unmount_wait(Radio * const me, radio_ask_t kind)
-{
-    bool wait = false;
-
-    if ( !kdrv_sd_mounted() || ((RADIO_ASK_CONNECT == kind) && s_boot_card_stays) )
-    {
-        radio_unmount_end(me, kind);
-    }
-    else if ( ((uint8_t)RADIO_ASK_NONE != me->retry_kind)
-             && ((uint8_t)kind != me->retry_kind) )
-    {
-        /* The timer is busy with another ask: no second window. */
-    }
-    else
-    {
-        if ( (uint8_t)RADIO_ASK_NONE == me->retry_kind )
-        {
-            me->retry_kind      = (uint8_t)kind;
-            me->retry_waited_ms = 0U;
-        }
-        if ( RADIO_UNMOUNT_WAIT_MS > me->retry_waited_ms )
-        {
-            QTimeEvt_armX(&me->unmount_retry,
-                          KQP_TICKS_PER_MS(RADIO_UNMOUNT_RETRY_MS), 0U);
-            wait = true;
-        }
-        else
-        {
-            radio_unmount_gave_up(kind);
-            radio_unmount_end(me, kind);
-        }
-    }
-    return wait;
-}
-
-/**
- * @brief The retry timer expired: ask for the unmount again.
- *
- * @param me The AO.
- * @return true when the ask was made again (its answer will come), or could
- *         not be made and the timer was set again; false when it could not
- *         be made and the window is spent: the caller runs the answer's path,
- *         which finds the window spent.
- */
-static bool radio_unmount_refire(Radio * const me)
-{
-    bool again = true;
-
-    me->retry_waited_ms += (uint16_t)RADIO_UNMOUNT_RETRY_MS;
-    if ( !radio_ask(me, STORAGE_OP_UNMOUNT, (radio_ask_t)me->retry_kind) )
-    {
-        if ( RADIO_UNMOUNT_WAIT_MS > me->retry_waited_ms )
-        {
-            QTimeEvt_armX(&me->unmount_retry,
-                          KQP_TICKS_PER_MS(RADIO_UNMOUNT_RETRY_MS), 0U);
-        }
-        else
-        {
-            again = false;
-        }
-    }
-    return again;
-}
-
-/** @brief Whether the teardown still waits for the card: an unmount asked and
- *         not answered, or one that is to be asked again. */
-static bool radio_teardown_waiting(Radio const * const me)
-{
-    return radio_asking(me, RADIO_ASK_TEARDOWN)
-        || ((uint8_t)RADIO_ASK_TEARDOWN == me->retry_kind);
-}
 
 QActive * const AO_Radio = &l_radio.super;
 
@@ -1101,7 +880,6 @@ bool radio_state_request(void)
 
 void radio_boot_hold(void)
 {
-    s_boot_card_stays = true;
     kdrv_radio_gate(true);
 }
 
@@ -1234,10 +1012,11 @@ static void radio_heard_stream_cancel(Radio * const me);
 static bool scan_alive(Radio const * const me, uint8_t kind);
 
 /**
- * @brief Take the next generation for a listing request.
+ * @brief Take the next generation for a listing request or a join.
  *
- * One count for both radios, taken by whoever asks, on its own thread: a
- * listener tells its listing's end from an older one's by it.
+ * One count for both radios and the joins, taken by whoever asks, on its own
+ * thread: a listener tells its listing's end from an older one's by it, and
+ * an asker its join's end from every other state.
  *
  * @return The generation, never KQP_SCAN_GEN_NONE.
  */
@@ -1425,6 +1204,9 @@ static void scan_request_wait(ScanWaiter *wait, uint32_t gen, uint8_t kind, uint
 #endif /* RADIO_ASKS */
 
 #if CONFIG_KODEOS_WIFI
+_Static_assert(KODE_C5_TEST_SCAN_MS == KDRV_WIFI_SCAN_TIMEOUT_MS,
+               "the c5 row's wait for the sweep is the driver's ceiling");
+
 kode_status_t wifi_scan_ask(QActive *who)
 {
     return scan_ask(who, (uint8_t)KQP_SCAN_WIFI, (QSignal)WIFI_SCAN_RSP_SIG, 0U);
@@ -1435,10 +1217,16 @@ void wifi_scan_request_wait(ScanWaiter *wait, uint32_t gen)
     scan_request_wait(wait, gen, (uint8_t)KQP_SCAN_WIFI, 0U);
 }
 
-QEvt const *wifi_join_evt(const char *ssid, const char *pass, bool remember)
+/**
+ * @brief Build a join's event, with no generation.
+ * @param ssid     The network; NULL for none.
+ * @param pass     Its password; NULL or empty for a saved or an open network.
+ * @param remember Save the network in the vault once it has worked.
+ * @return The event, or NULL when the pool is dry.
+ */
+static WifiJoinEvt *wifi_join_new(const char *ssid, const char *pass, bool remember)
 {
-    WifiJoinEvt *e   = Q_NEW_X(WifiJoinEvt, 0U, WIFI_JOIN_REQ_SIG);
-    QEvt const  *evt = NULL;
+    WifiJoinEvt *e = Q_NEW_X(WifiJoinEvt, 0U, WIFI_JOIN_REQ_SIG);
 
     if ( NULL != e )
     {
@@ -1453,22 +1241,45 @@ QEvt const *wifi_join_evt(const char *ssid, const char *pass, bool remember)
             (void)snprintf(e->pass, sizeof(e->pass), "%s", pass);
         }
         e->remember = remember;
-        evt         = &e->super;
+        e->gen      = (uint8_t)KQP_SCAN_GEN_NONE;
+    }
+    return e;
+}
+
+QEvt const *wifi_join_evt(const char *ssid, const char *pass, bool remember)
+{
+    WifiJoinEvt *e   = wifi_join_new(ssid, pass, remember);
+    QEvt const  *evt = NULL;
+
+    if ( NULL != e )
+    {
+        evt = &e->super;
     }
     return evt;
 }
 
-bool wifi_join_request(const char *ssid, const char *pass, bool remember)
+bool wifi_join_request_gen(const char *ssid, const char *pass, bool remember,
+                           uint8_t *gen)
 {
-    QEvt const *e = wifi_join_evt(ssid, pass, remember);
+    WifiJoinEvt *e = wifi_join_new(ssid, pass, remember);
 
     if ( NULL == e )
     {
         KLOG_E(TAG, "out of events; Wi-Fi join request dropped");
         return false;
     }
+    if ( NULL != gen )
+    {
+        e->gen = scan_gen_next();
+        *gen   = e->gen;
+    }
     /* QActive_post_ recycles the event itself when it refuses. */
-    return QACTIVE_POST_X(AO_Radio, e, KQP_RADIO_POST_MARGIN, NULL);
+    return QACTIVE_POST_X(AO_Radio, &e->super, KQP_RADIO_POST_MARGIN, NULL);
+}
+
+bool wifi_join_request(const char *ssid, const char *pass, bool remember)
+{
+    return wifi_join_request_gen(ssid, pass, remember, NULL);
 }
 
 QEvt const *wifi_leave_evt(void)
@@ -1480,6 +1291,45 @@ QEvt const *wifi_leave_evt(void)
 bool wifi_leave_request(void)
 {
     return QACTIVE_POST_X(AO_Radio, wifi_leave_evt(), KQP_RADIO_POST_MARGIN, NULL);
+}
+
+/** @brief A leave is made and nobody has asked for a network since, for wifi_leave_done(). */
+static bool s_wifi_off;
+
+/**
+ * @brief Publish to wifi_leave_done()'s readers whether the board stays off networks.
+ * @param off true once a leave is made; false when a network is asked for.
+ */
+static void wifi_off_note(bool off)
+{
+    /* cppcheck-suppress misra-c2012-17.3 ; GCC's __atomic builtins are the compiler's own, never declared in a header */
+    __atomic_store_n(&s_wifi_off, off, __ATOMIC_RELEASE);
+}
+
+bool wifi_leave_done(void)
+{
+    /* cppcheck-suppress misra-c2012-17.3 ; GCC's __atomic builtins are the compiler's own, never declared in a header */
+    return __atomic_load_n(&s_wifi_off, __ATOMIC_ACQUIRE);
+}
+
+/** @brief The vault's last listing on this link keeps no network, for wifi_none_remembered(). */
+static bool s_wifi_none;
+
+/**
+ * @brief Publish to wifi_none_remembered()'s readers what the vault is known to keep.
+ * @param none true once a listing on this link says it keeps no network; false
+ *             when it keeps one, or nothing is known on this link yet.
+ */
+static void wifi_none_note(bool none)
+{
+    /* cppcheck-suppress misra-c2012-17.3 ; GCC's __atomic builtins are the compiler's own, never declared in a header */
+    __atomic_store_n(&s_wifi_none, none, __ATOMIC_RELEASE);
+}
+
+bool wifi_none_remembered(void)
+{
+    /* cppcheck-suppress misra-c2012-17.3 ; GCC's __atomic builtins are the compiler's own, never declared in a header */
+    return __atomic_load_n(&s_wifi_none, __ATOMIC_ACQUIRE);
 }
 
 /** @brief The request to start Wi-Fi, one static event for the door and AO_Radio's own ask. */
@@ -2268,6 +2118,7 @@ static void radio_svc_link(Radio * const me)
     /* The names the vault keeps, before an autojoin round needs them. */
     me->vlist_ok      = false;
     me->vlist_publish = false;
+    wifi_none_note(false);
     (void)radio_vault_send(me, KODE_VAULT_LIST, (uint8_t)VOP_LIST, NULL, 0U);
 #endif
 }
@@ -2805,6 +2656,7 @@ static bool radio_wipe_answer(Radio * const me, KodeSvcEvt const * const e)
     {
         me->vlist.count = 0U;   /* the names went with the networks */
         me->vlist_ok    = true;
+        wifi_none_note(true);
     }
 #endif
     radio_wipe_step(me, (uint8_t)(me->wipe_step + 1U));
@@ -3016,8 +2868,12 @@ static void radio_publish(Radio * const me, kradio_link_t link)
         e->fw_major  = e->fw_known ? fw.major : 0U;
         e->fw_minor  = e->fw_known ? fw.minor : 0U;
         e->fw_patch  = e->fw_known ? fw.patch : 0U;
-        e->sd_hosted = (KRADIO_UP == link);
         e->gave_up   = me->relink_dead;
+        e->c5_fit    = (uint8_t)KRADIO_C5_FIT_UNKNOWN;
+        if ( KRADIO_UP == link )
+        {
+            e->c5_fit = (uint8_t)radio_c5_fit();
+        }
         QACTIVE_PUBLISH(&e->super, &me->super);
     }
 }
@@ -3522,9 +3378,11 @@ static bool wifi_join_out(Radio const * const me)
         {
             kdrv_radio_job_t const job = me->jobs->wreq.type;
 
+            /* The adoption's wait is nobody's request. */
             out = out || (KDRV_RADIO_JOB_WIFI_JOIN == job)
                   || (KDRV_RADIO_JOB_WIFI_PREPARE == job)
-                  || (KDRV_RADIO_JOB_WIFI_AWAIT == job);
+                  || ((KDRV_RADIO_JOB_WIFI_AWAIT == job)
+                      && ((uint8_t)RECON_ADOPT_WAIT != me->recon));
         }
         else
         {
@@ -3534,8 +3392,15 @@ static bool wifi_join_out(Radio const * const me)
     return out;
 }
 
-/** @brief Publish where the connection stands, from the driver's own view. */
-static void wifi_publish_state(Radio * const me)
+/**
+ * @brief Publish where the connection stands, from the driver's own view, as
+ *        the end of the join @p gen names.
+ * @param me      The AO.
+ * @param gen     The generation of the join this state ends;
+ *                KQP_SCAN_GEN_NONE for a state that ends none.
+ * @param dropped That join never ran.
+ */
+static void wifi_publish_end(Radio * const me, uint8_t gen, bool dropped)
 {
     WifiStateEvt *e = Q_NEW_X(WifiStateEvt, 0U, WIFI_STATE_SIG);
     if ( NULL != e )
@@ -3549,7 +3414,46 @@ static void wifi_publish_state(Radio * const me)
         e->fail    = (uint8_t)kdrv_wifi_fail_last();
         e->joining = wifi_join_out(me);
         e->reconnecting = me->retry_on;
+        e->join_gen     = gen;
+        e->join_dropped = dropped && ((uint8_t)KQP_SCAN_GEN_NONE != gen);
         QACTIVE_PUBLISH(&e->super, &me->super);
+    }
+}
+
+/** @brief Publish where the connection stands, the end of no join. */
+static void wifi_publish_state(Radio * const me)
+{
+    wifi_publish_end(me, (uint8_t)KQP_SCAN_GEN_NONE, false);
+}
+
+/**
+ * @brief Publish the end of the join with the worker or the vault: its
+ *        outcome, carrying its generation once.
+ * @param me The AO.
+ */
+static void wifi_join_answer(Radio * const me)
+{
+    uint8_t const gen = me->join_gen;
+
+    me->join_gen = (uint8_t)KQP_SCAN_GEN_NONE;
+    wifi_publish_end(me, gen, false);
+}
+
+/**
+ * @brief Answer a Wi-Fi request turned away with where the connection stands;
+ *        a join turned away is told it never ran.
+ * @param me The AO.
+ * @param e  The request.
+ */
+static void wifi_publish_refusal(Radio * const me, QEvt const * const e)
+{
+    if ( (QSignal)WIFI_JOIN_REQ_SIG == e->sig )
+    {
+        wifi_publish_end(me, Q_EVT_CAST(WifiJoinEvt)->gen, true);
+    }
+    else
+    {
+        wifi_publish_state(me);
     }
 }
 
@@ -4012,6 +3916,25 @@ static void wifi_publish_saved(Radio * const me, bool ok)
     }
 }
 
+/**
+ * @brief Say what became of a request to forget @p ssid (WIFI_FORGET_SIG).
+ * @param ssid   The network asked for.
+ * @param result WifiForgetResult.
+ */
+static void wifi_forget_answer(const char *ssid, WifiForgetResult result)
+{
+    WifiForgetEvt *const e = Q_NEW_X(WifiForgetEvt, 0U, WIFI_FORGET_SIG);
+
+    if ( NULL == e )
+    {
+        KLOG_W(TAG, "out of events; the answer to forget '%s' is lost", ssid);
+        return;
+    }
+    (void)snprintf(e->ssid, sizeof(e->ssid), "%s", ssid);
+    e->result = (uint8_t)result;
+    QACTIVE_PUBLISH(&e->super, AO_Radio);
+}
+
 /** @brief Whether the vault keeps a network by this name (its last LIST). */
 static bool vault_knows(Radio const * const me, const char *ssid)
 {
@@ -4076,6 +3999,11 @@ static void radio_vault_remember(Radio * const me)
         KLOG_W(TAG, "the C5's vault could not be reached; '%s' is not saved",
                me->ssid);
     }
+    else
+    {
+        /* Not known empty while it saves: the LIST after the answer says. */
+        wifi_none_note(false);
+    }
     (void)memset(&c, 0, sizeof(c));
     (void)memset(me->pass, 0, sizeof(me->pass));
 }
@@ -4104,6 +4032,7 @@ static void radio_vault_answer(Radio * const me, KodeSvcEvt const * const e)
                 me->vlist.ssid[i][sizeof(me->vlist.ssid[i]) - 1U] = '\0';
             }
             me->vlist_ok = true;
+            wifi_none_note(0U == me->vlist.count);
         }
         if ( me->vlist_publish )
         {
@@ -4128,11 +4057,14 @@ static void radio_vault_answer(Radio * const me, KodeSvcEvt const * const e)
     {
         if ( KODE_ST_OK == e->status )
         {
-            KLOG_N(TAG, "the C5's vault forgot a network");
+            KLOG_N(TAG, "the C5's vault forgot '%s'", me->forget_ssid);
+            wifi_forget_answer(me->forget_ssid, WIFI_FORGET_RES_DONE);
         }
         else
         {
-            KLOG_W(TAG, "that was not one of the remembered networks");
+            KLOG_W(TAG, "the C5's vault did not forget '%s' (status %u)",
+                   me->forget_ssid, (unsigned)e->status);
+            wifi_forget_answer(me->forget_ssid, WIFI_FORGET_RES_REFUSED);
         }
         radio_vault_refresh(me);
     }
@@ -4149,14 +4081,14 @@ static void radio_vault_answer(Radio * const me, KodeSvcEvt const * const e)
             (void)snprintf(req.ssid, sizeof(req.ssid), "%s", me->ssid);
             if ( !radio_submit_req(me, &req) )
             {
-                wifi_publish_state(me);
+                wifi_join_answer(me);
             }
         }
         else
         {
             KLOG_W(TAG, "the C5's vault would not join '%s' (status %u)",
                    me->ssid, (unsigned)e->status);
-            wifi_publish_state(me);
+            wifi_join_answer(me);
         }
     }
     else
@@ -4174,16 +4106,34 @@ static void radio_vault_lost(Radio * const me)
     if ( (uint8_t)VOP_JOIN == vop )
     {
         me->busy = false;
-        wifi_publish_state(me);
+        wifi_join_answer(me);
     }
     else if ( ((uint8_t)VOP_LIST == vop) && me->vlist_publish )
     {
         me->vlist_publish = false;
         wifi_publish_saved(me, false);
     }
+    else if ( (uint8_t)VOP_FORGET == vop )
+    {
+        KLOG_W(TAG, "the C5's vault did not answer; '%s' may not be forgotten",
+               me->forget_ssid);
+        wifi_forget_answer(me->forget_ssid, WIFI_FORGET_RES_REFUSED);
+    }
     else
     {
         /* nothing waits on it */
+    }
+}
+
+/** @brief The link is gone: a forget in flight is answered, no vault being left to answer it. */
+static void radio_vault_gone(Radio * const me)
+{
+    if ( (uint8_t)VOP_FORGET == me->vault_op )
+    {
+        me->vault_op = (uint8_t)VOP_NONE;
+        KLOG_W(TAG, "the link went before the C5's vault answered; '%s' may "
+                    "not be forgotten", me->forget_ssid);
+        wifi_forget_answer(me->forget_ssid, WIFI_FORGET_RES_NO_LINK);
     }
 }
 
@@ -5190,9 +5140,11 @@ static bool scan_join_running(Radio const * const me)
     {
         kdrv_radio_job_t const job = me->jobs->wreq.type;
 
+        /* The adoption's wait is nobody's request. */
         running = (KDRV_RADIO_JOB_WIFI_JOIN == job)
                   || (KDRV_RADIO_JOB_WIFI_PREPARE == job)
-                  || (KDRV_RADIO_JOB_WIFI_AWAIT == job);
+                  || ((KDRV_RADIO_JOB_WIFI_AWAIT == job)
+                      && ((uint8_t)RECON_ADOPT_WAIT != me->recon));
     }
     else
     {
@@ -5454,39 +5406,18 @@ static bool scan_orphan_back(Radio * const me)
 #endif /* RADIO_ASKS */
 
 /**
- * @brief Post a request to AO_Storage and go on.
+ * @brief Bring the link up: the CONNECT job, which resets the C5.
  *
- * Posted, not waited for: AO_Storage's unmount and mount are calls on its
- * worker, so nothing here may assume they have run when this returns. What
- * must not go ahead of one is asked for with radio_ask().
- */
-static void radio_storage_ask(storage_op_t op)
-{
-    storage_request(KDRV_MEDIUM_SD, op);
-}
-
-/** @brief Back to the plain mount path, card remounted. */
-static void radio_restore_plain_sd(void)
-{
-    kdrv_sd_set_hosted(false);
-    radio_storage_ask(STORAGE_OP_MOUNT);
-}
-
-/**
- * @brief Everything that must happen before the C5 can be reset, then the
- *        CONNECT job.
+ * The card stays mounted: its slot and the link's share one SDMMC
+ * controller, each on its own pins, and the card's supply is the P4's.
  *
- * In order: hosted mode first, so a mount typed during bring-up fails cleanly
- * instead of fighting esp-hosted for the controller; then the unmount, asked
- * WITH an answer; only when it has run is the job handed to the worker
- * (radio_connect_after_unmount(), from Radio_starting). The channel is held
- * meanwhile. A request that cannot be asked undoes all of it.
- *
- * @return true when the unmount is asked for and `starting` may be entered;
- *         false when it could not be asked, and nothing changed.
+ * @return true when the job is with the worker and `starting` may be entered;
+ *         false when the worker refused it.
  */
 static bool radio_begin_connect(Radio * const me)
 {
+    kdrv_radio_req_t req;
+
     /* Whoever asks for the link with neither service wanted is asking for
      * the link itself, and it is theirs until `radio_down`: no service
      * going off will take it away. A service request sets its flag before
@@ -5507,78 +5438,11 @@ static bool radio_begin_connect(Radio * const me)
     me->relink_wake = false;
     me->relinked    = me->relink_owed;
     me->relink_owed = false;
-    KLOG_N(TAG, "bringing the C5 link up (the card is unmounted while the "
-                "C5 reboots)");
-    kdrv_sd_set_hosted(true);
-    /* An interface reading its first screen off the card asked for the card to
-     * stay (radio_boot_hold()): mounted, it is what the answer waits for. The
-     * card's supply is the P4's since the DVT, and the C5's reset does not
-     * reach it. */
-    if ( !radio_ask(me, s_boot_card_stays ? STORAGE_OP_MOUNT : STORAGE_OP_UNMOUNT,
-                    RADIO_ASK_CONNECT) )
-    {
-        KLOG_E(TAG, "the card could not be asked to let go; the C5 is not "
-                    "reset");
-        radio_restore_plain_sd();
-        return false;
-    }
-    me->busy = true;
-    return true;
-}
-
-/**
- * @brief Tell whoever was waiting for the link that it will not come.
- *
- * What the refusals at the request did, for a refusal that is only known when
- * the card has answered: an update that was bringing the link up for its image
- * fails, and the service whose switch asked for the link says its state.
- *
- * @param me The AO.
- */
-static void radio_connect_refused(Radio * const me)
-{
-    if ( (uint8_t)INST_LINKING == me->inst )
-    {
-        KLOG_E(TAG, "install dst=c5 failed: the link could not be brought up");
-        inst_fail(me);
-    }
-#if CONFIG_KODEOS_WIFI
-    wifi_publish_state(me);
-#endif
-#if CONFIG_KODEOS_BLE
-    ble_publish_state(me);
-#endif
-}
-
-/**
- * @brief The card has let go (or has not): reset the C5, or refuse to.
- *
- * Called from Radio_starting when AO_Storage answers the unmount that
- * radio_begin_connect() asked for.
- *
- * @return KODE_OK when the connect job is with the worker; KODE_DENIED when
- *         the card is still mounted and KODE_NO_RESOURCES when the worker
- *         refused: the bring-up is over, the plain mount path is back and the
- *         caller fails the state.
- */
-static kode_status_t radio_connect_after_unmount(Radio * const me)
-{
-    kdrv_radio_req_t req;
-
-    if ( kdrv_sd_mounted() && !s_boot_card_stays )
-    {
-        /* The reset glitches the card's supply: with a volume mounted that
-         * is a corrupted card, so the link is not brought up. */
-        KLOG_E(TAG, "the card is still mounted; the C5 is not reset");
-        me->busy = false;
-        radio_restore_plain_sd();
-        return KODE_DENIED;
-    }
+    KLOG_N(TAG, "bringing the C5 link up");
     /* The bring-up resets the C5, which lets go of J3's supply enable, and
      * then drives it as the wish is when it gets there (kdrv_radio_exp_wish()):
      * on from the reset, and where the wish says once the link is up. A pulse
      * still running is the reset's now. */
-    s_boot_card_stays = false;
     (void)memset(&req, 0, sizeof(req));
     req.type       = KDRV_RADIO_JOB_CONNECT;
     /* A C5 the last firmware parked is kept only for a boot that joins. */
@@ -5587,95 +5451,24 @@ static kode_status_t radio_connect_after_unmount(Radio * const me)
     if ( !radio_submit_req(me, &req) )
     {
         KLOG_E(TAG, "the worker refused the connect job");
-        radio_restore_plain_sd();
-        return KODE_NO_RESOURCES;
+        return false;
     }
     (void)QTimeEvt_disarm(&me->exp_pulse);
     me->exp_on    = true;   /* the bring-up resets the C5, which lets go of IO5 */
     me->exp_known = true;
-    return KODE_OK;
+    return true;
 }
 
 /**
- * @brief The card answered the unmount that gates the bring-up.
- *
- * A card still mounted is asked again (radio_unmount_wait()) and the
- * bring-up holds; one that let go gets the connect job; one that stayed
- * mounted for the whole window fails the link.
- *
- * @param me The AO, in Radio_starting.
- * @return The state's answer: handled while the connect is with the worker or
- *         the unmount is asked again, a transition to Radio_failed when the
- *         card stayed mounted and to Radio_off when the worker refused.
- */
-static QState radio_connect_answer(Radio * const me)
-{
-    QState status;
-
-    if ( radio_unmount_wait(me, RADIO_ASK_CONNECT) )
-    {
-        status = Q_HANDLED();
-    }
-    else
-    {
-        /* The connect goes to the worker only if the card really let go. */
-        kode_status_t const gate = radio_connect_after_unmount(me);
-
-        if ( KODE_OK == gate )
-        {
-            status = Q_HANDLED();
-        }
-        else if ( KODE_DENIED == gate )
-        {
-            /* A card still mounted is a refusal of its own: the link is
-             * failed, not just unasked. */
-            if ( (uint8_t)TEST_IDLE != me->test_phase )
-            {
-                c5_test_end(me, false, "the card is still mounted; the C5 was "
-                                       "not reset");
-            }
-            radio_connect_refused(me);
-            status = Q_TRAN(&Radio_failed);
-        }
-        else
-        {
-            /* The worker would not take the connect: what a refusal at the
-             * request always did - the link stays where it was, off, and
-             * whoever asked is told. */
-            if ( (uint8_t)TEST_IDLE != me->test_phase )
-            {
-                c5_test_end(me, false, "the worker refused the connect job");
-            }
-            radio_connect_refused(me);
-            status = Q_TRAN(&Radio_off);
-        }
-    }
-    return status;
-}
-
-/**
- * @brief The card has let go (or has not): open the C5 update's session, or
- *        refuse the update.
- *
- * The activate at the end of the push reboots the C5, which switches the
- * card's supply; with a volume still mounted that corrupts the card, so the
- * update does not start.
+ * @brief Open a C5 update's session: the image is verified in PSRAM.
  *
  * @param me The AO.
- * @return true when the session is being opened; false when the update ended
- *         (the card is still mounted, or the worker refused) and the caller
- *         leaves the state.
+ * @return true when the session is being opened; false when the worker
+ *         refused it, the update ended and the caller leaves the state.
  */
-static bool radio_begin_after_unmount(Radio * const me)
+static bool radio_c5_begin(Radio * const me)
 {
-    me->begin_wait = false;
-    me->busy       = false;
-    if ( kdrv_sd_mounted() )
-    {
-        c5_release(me);
-        ota_fail(me, "the card is still mounted; the C5 was not touched");
-        return false;
-    }
+    me->busy = false;
     KLOG_N(TAG, "sending %luKB to the C5 (do not power the board "
                 "off until this finishes)",
            (unsigned long)(me->kbuf.fill / 1024U));
@@ -5686,38 +5479,6 @@ static bool radio_begin_after_unmount(Radio * const me)
         return false;
     }
     return true;
-}
-
-/**
- * @brief The card answered the unmount that gates a C5 update's session.
- *
- * A card still mounted is asked again (radio_unmount_wait()) and the update
- * holds; the rest is radio_begin_after_unmount().
- *
- * @param me The AO, in Radio_updating.
- * @return Handled while the session is being opened or the unmount is asked
- *         again; a transition to Radio_up when the update ended.
- */
-static QState radio_begin_answer(Radio * const me)
-{
-    QState status = Q_HANDLED();
-
-    if ( !me->begin_wait )
-    {
-        radio_unmount_end(me, RADIO_ASK_BEGIN);   /* the update ended meanwhile */
-    }
-    else if ( !radio_unmount_wait(me, RADIO_ASK_BEGIN) )
-    {
-        if ( !radio_begin_after_unmount(me) )
-        {
-            status = Q_TRAN(&Radio_up);
-        }
-    }
-    else
-    {
-        /* Asked again in a moment. */
-    }
-    return status;
 }
 
 /* ---- The radio worker's jobs ----------------------------------------------- */
@@ -5911,24 +5672,13 @@ static bool radio_submit_req(Radio * const me, const kdrv_radio_req_t *req)
                (int)req->type);
         return false;
     }
-    if ( (KDRV_RADIO_JOB_DISCONNECT == req->type)
-        && (radio_svc_busy(me) || radio_teardown_waiting(me)) )
+    if ( (KDRV_RADIO_JOB_DISCONNECT == req->type) && radio_svc_busy(me) )
     {
         /* The teardown destroys what a send inside esp-hosted's RPC wait is
-         * sleeping on, gives up the SDMMC host a mounted card sits on, and
-         * ends with the C5 held in reset, which switches the card's supply
-         * off. It is owed, the channel is held for it, and the last of the
-         * sends and of the card's unmount answers pays it
-         * (radio_disc_release()). */
-        if ( radio_svc_busy(me) )
-        {
-            KLOG_I(TAG, "the teardown waits for a KODE request inside the C5 "
-                        "link");
-        }
-        else
-        {
-            KLOG_I(TAG, "the teardown waits for the card to be unmounted");
-        }
+         * sleeping on. It is owed, the channel is held for it, and the last
+         * of the sends pays it (radio_disc_release()). */
+        KLOG_I(TAG, "the teardown waits for a KODE request inside the C5 "
+                    "link");
         me->disc_owed = true;
         me->busy      = true;
         return true;
@@ -6082,84 +5832,19 @@ static bool radio_heard_stream_end(Radio * const me, kble_heard_why_t why)
 /**
  * @brief Send the owed teardown, if nothing it waits for is left.
  *
- * Three things hold a DISCONNECT: the job inside the radio worker (it uses the
- * worker's storage), a KODE send inside the service worker, and an unmount of
- * the card that has not been answered. It goes once, when the last of them is
- * back, whichever that is; this is called by each of their ends.
+ * Two things hold a DISCONNECT: the job inside the radio worker (it uses the
+ * worker's storage) and a KODE send inside the service worker. It goes once,
+ * when the last of them is back, whichever that is; this is called by each of
+ * their ends.
  *
  * @param me The AO.
  */
 static void radio_disc_release(Radio * const me)
 {
-    if ( me->disc_owed && (!me->winflight) && (!radio_svc_busy(me))
-        && (!radio_teardown_waiting(me)) )
+    if ( me->disc_owed && (!me->winflight) && (!radio_svc_busy(me)) )
     {
         me->disc_owed = false;
         (void)radio_submit(me, KDRV_RADIO_JOB_DISCONNECT);
-    }
-}
-
-/**
- * @brief The card has let go, or could not: the teardown it held may go.
- *
- * A teardown cannot wait for ever on a card that will not unmount: a refused
- * unmount is asked again for RADIO_UNMOUNT_WAIT_MS (radio_unmount_wait()),
- * then the link comes down with the card mounted under it, said in the log.
- *
- * @param me The AO.
- */
-static void radio_teardown_answered(Radio * const me)
-{
-    if ( radio_unmount_wait(me, RADIO_ASK_TEARDOWN) )
-    {
-        return;     /* asked again in a moment; the teardown keeps waiting */
-    }
-    if ( kdrv_sd_mounted() )
-    {
-        KLOG_W(TAG, "the card is still mounted; the link comes down anyway");
-    }
-    radio_disc_release(me);
-}
-
-/**
- * @brief The retry timer expired where only a teardown's unmount can be
- *        waiting (every state but the two that own the others).
- *
- * @param me The AO.
- */
-static void radio_teardown_retry(Radio * const me)
-{
-    if ( (uint8_t)RADIO_ASK_TEARDOWN != me->retry_kind )
-    {
-        /* An old expiry of a window that ended. */
-        radio_unmount_end(me, (radio_ask_t)me->retry_kind);
-    }
-    else if ( !radio_unmount_refire(me) )
-    {
-        radio_teardown_answered(me);
-    }
-    else
-    {
-        /* Asked again; the answer comes. */
-    }
-}
-
-/**
- * @brief Ask the card to let go before the link is torn down.
- *
- * Asked WITH an answer: the DISCONNECT that follows is held until it comes
- * (radio_submit_req()). When the ask cannot be made at all the unmount is
- * posted without one and the teardown does not wait.
- *
- * @param me The AO.
- */
-static void radio_unmount_for_teardown(Radio * const me)
-{
-    if ( !radio_ask(me, STORAGE_OP_UNMOUNT, RADIO_ASK_TEARDOWN) )
-    {
-        KLOG_W(TAG, "the card could not be asked to let go; the teardown "
-                    "does not wait for it");
-        radio_storage_ask(STORAGE_OP_UNMOUNT);
     }
 }
 
@@ -7061,39 +6746,127 @@ static void c5_test_link_failed(Radio * const me, kode_status_t status)
 
 #if CONFIG_KODEOS_WIFI
 /**
+ * @brief Forget the Wi-Fi request that waits for the radio, and wipe its password.
+ * @param me The AO.
+ * @return The generation of the join that waited; KQP_SCAN_GEN_NONE for none.
+ */
+static uint8_t wifi_owed_forget(Radio * const me)
+{
+    uint8_t const gen = me->owed_gen;
+
+    me->wifi_owed     = (uint8_t)WOWED_NONE;
+    me->owed_remember = false;
+    me->owed_gen      = (uint8_t)KQP_SCAN_GEN_NONE;
+    me->owed_ssid[0]  = '\0';
+    (void)memset(me->owed_pass, 0, sizeof(me->owed_pass));
+    return gen;
+}
+
+/**
+ * @brief Tell the asker of a join that waited that it never runs.
+ * @param me  The AO.
+ * @param gen The join's generation; KQP_SCAN_GEN_NONE tells nobody.
+ */
+static void wifi_owed_dropped(Radio * const me, uint8_t gen)
+{
+    if ( (uint8_t)KQP_SCAN_GEN_NONE != gen )
+    {
+        wifi_publish_end(me, gen, true);
+    }
+}
+
+/**
  * @brief Drop the Wi-Fi request that waits for the radio, and wipe its password.
+ *
+ * A join dropped here never runs, and its asker is told.
+ *
  * @param me The AO.
  */
 static void wifi_owed_clear(Radio * const me)
 {
-    me->wifi_owed     = (uint8_t)WOWED_NONE;
-    me->owed_remember = false;
-    me->owed_ssid[0]  = '\0';
-    (void)memset(me->owed_pass, 0, sizeof(me->owed_pass));
+    wifi_owed_dropped(me, wifi_owed_forget(me));
 }
 
 /**
- * @brief Keep a join or an autojoin the radio cannot serve now.
+ * @brief Somebody asks for a network: the person's leave ends.
  * @param me The AO.
- * @param e  A WIFI_JOIN_REQ_SIG or WIFI_AUTO_REQ_SIG; it replaces the one kept.
+ */
+static void wifi_left_end(Radio * const me)
+{
+    me->wifi_left = false;
+    wifi_off_note(false);
+}
+
+/**
+ * @brief Keep a join, an autojoin or a leave the radio cannot serve now.
+ *
+ * A leave holds from here: nothing goes back on a network by itself, the
+ * waits stop, and a start owed to Wi-Fi joins nothing.
+ *
+ * @param me The AO.
+ * @param e  A WIFI_JOIN_REQ_SIG, WIFI_AUTO_REQ_SIG or WIFI_LEAVE_REQ_SIG; it
+ *           replaces the one kept.
  */
 static void wifi_owe(Radio * const me, QEvt const * const e)
 {
-    wifi_owed_clear(me);
-    me->wifi_left = false;   /* somebody wants a network again */
+    uint8_t const replaced = wifi_owed_forget(me);
+
     if ( (QSignal)WIFI_JOIN_REQ_SIG == e->sig )
     {
         WifiJoinEvt const * const j = Q_EVT_CAST(WifiJoinEvt);
 
+        wifi_left_end(me);
         me->wifi_owed     = (uint8_t)WOWED_JOIN;
         me->owed_remember = j->remember;
+        me->owed_gen      = j->gen;
         (void)snprintf(me->owed_ssid, sizeof(me->owed_ssid), "%s", j->ssid);
         (void)snprintf(me->owed_pass, sizeof(me->owed_pass), "%s", j->pass);
     }
+    else if ( (QSignal)WIFI_LEAVE_REQ_SIG == e->sig )
+    {
+        me->wifi_owed          = (uint8_t)WOWED_LEAVE;
+        me->wifi_left          = true;
+        me->wifi_start_pending = false;
+        wifi_retry_stop(me);
+    }
     else
     {
+        wifi_left_end(me);
         me->wifi_owed = (uint8_t)WOWED_AUTO;
     }
+    wifi_owed_dropped(me, replaced);
+}
+
+/**
+ * @brief The link is gone: a join or an autojoin that waited for it ends. A
+ *        leave stays for the next link to make, and with no link the board
+ *        is off every network already.
+ * @param me The AO.
+ */
+static void wifi_owed_link_gone(Radio * const me)
+{
+    if ( (uint8_t)WOWED_LEAVE == me->wifi_owed )
+    {
+        wifi_off_note(true);
+    }
+    else
+    {
+        wifi_owed_clear(me);
+    }
+}
+
+/**
+ * @brief Somebody asks for Wi-Fi on: the person's leave ends, the one that
+ *        waits for the link included.
+ * @param me The AO.
+ */
+static void wifi_start_asked(Radio * const me)
+{
+    if ( (uint8_t)WOWED_LEAVE == me->wifi_owed )
+    {
+        (void)wifi_owed_forget(me);
+    }
+    wifi_left_end(me);
 }
 
 /**
@@ -7118,9 +6891,10 @@ static bool wifi_owed_replay(Radio * const me)
         if ( NULL != j )
         {
             j->remember = me->owed_remember;
+            j->gen      = me->owed_gen;
             (void)snprintf(j->ssid, sizeof(j->ssid), "%s", me->owed_ssid);
             (void)snprintf(j->pass, sizeof(j->pass), "%s", me->owed_pass);
-            wifi_owed_clear(me);
+            (void)wifi_owed_forget(me);   /* it goes on, in the event */
             QACTIVE_POST(&me->super, &j->super, &me->super);
             posted = true;
         }
@@ -7128,6 +6902,12 @@ static bool wifi_owed_replay(Radio * const me)
         {
             KLOG_W(TAG, "out of events; the owed Wi-Fi join waits");
         }
+    }
+    else if ( (uint8_t)WOWED_LEAVE == me->wifi_owed )
+    {
+        wifi_owed_clear(me);
+        radio_self_post(wifi_leave_evt());
+        posted = true;
     }
     else
     {
@@ -7367,6 +7147,10 @@ static void radio_relink_judge(Radio * const me, RadioOutcome const * const job)
     }
 }
 
+#if CONFIG_KODEOS_WIFI
+static bool radio_adopt_step(Radio * const me);
+#endif
+
 /**
  * @brief Start the next service the flags ask for, one at a time.
  *
@@ -7384,12 +7168,15 @@ static void radio_reconcile_next(Radio * const me)
     {
         /* The C5 still holds the station the last firmware left: take it
          * over first, with no scan, then carry on with BLE. */
+        uint8_t const was = me->recon;
+
         me->adopt = false;
-        if ( radio_submit(me, KDRV_RADIO_JOB_WIFI_ADOPT) )
+        me->recon = (uint8_t)RECON_ADOPT;
+        if ( radio_adopt_step(me) )
         {
-            me->recon = (uint8_t)RECON_ADOPT;
             return;
         }
+        me->recon = was;
     }
 #endif
 #if CONFIG_KODEOS_BLE
@@ -7405,6 +7192,13 @@ static void radio_reconcile_next(Radio * const me)
     if ( wifi_owed_ready(me) && wifi_owed_replay(me) )
     {
         /* The request that waited for the link is the wifi step. */
+        me->wifi_adopted = false;
+    }
+    else if ( (uint8_t)WOWED_NONE != me->wifi_owed )
+    {
+        /* It waits for the channel (the row that brought the link up holds
+         * it): radio_settle() makes it once the channel is free, in the
+         * round's place. */
         me->wifi_adopted = false;
     }
     else if ( me->wifi_want )
@@ -7761,6 +7555,51 @@ static bool radio_exp_apply(Radio * const me)
     me->exp_job   = true;
     return true;
 }
+
+#if CONFIG_KODEOS_WIFI
+/**
+ * @brief Submit the adoption's next job, J3's switch ahead of it when one is
+ *        owed.
+ *
+ * The adoption is two jobs: the station up with the connect asked
+ * (RECON_ADOPT), then the wait for the lease (RECON_ADOPT_WAIT). The switch
+ * is one pin of the C5 and goes before either, so a request for it waits at
+ * most for the job in flight; the switch's end calls this again.
+ *
+ * @param me The AO, its worker free.
+ * @return true when a job is with the worker.
+ */
+static bool radio_adopt_step(Radio * const me)
+{
+    kdrv_radio_req_t req;
+
+    if ( radio_exp_apply(me) )
+    {
+        return true;
+    }
+    (void)memset(&req, 0, sizeof(req));
+    req.type = KDRV_RADIO_JOB_WIFI_ADOPT;
+    if ( (uint8_t)RECON_ADOPT_WAIT == me->recon )
+    {
+        req.type = KDRV_RADIO_JOB_WIFI_AWAIT;   /* no name: the station says which */
+    }
+    return radio_submit_req(me, &req);
+}
+
+/**
+ * @brief Go on with an adoption after one of its jobs, or after the switch
+ *        put ahead of one: its next job, or its end as failed when the
+ *        worker refuses it.
+ * @param me The AO, its worker free, an adoption under way.
+ */
+static void radio_adopt_resume(Radio * const me)
+{
+    if ( !radio_adopt_step(me) )
+    {
+        radio_adopt_done(me, KODE_ERROR);
+    }
+}
+#endif
 
 #if CONFIG_KODEOS_BLE
 /**
@@ -9878,8 +9717,6 @@ void Radio_ctor(void)
     me->announced    = false;
     QTimeEvt_ctorX(&me->inst_idle, &me->super, RADIO_RECV_IDLE_SIG, 0U);
     me->link_asked  = false;
-    me->card_wait   = false;
-    me->ask_n       = 0U;
     me->ask_scan    = (uint8_t)SCAN_ASK_NONE;
     me->ask_kind    = (uint8_t)KQP_SCAN_WIFI;
     me->ask_ms      = 0U;
@@ -9900,10 +9737,6 @@ void Radio_ctor(void)
     me->rsp_name[0] = '\0';
     me->rsp_len     = 0U;
     me->rsp_dirty   = false;
-    QTimeEvt_ctorX(&me->unmount_retry, &me->super, RADIO_UNMOUNT_RETRY_SIG, 0U);
-    me->retry_kind      = (uint8_t)RADIO_ASK_NONE;
-    me->retry_waited_ms = 0U;
-    me->begin_wait  = false;
     me->relink_owed = false;
     me->relinked    = false;
     QTimeEvt_ctorX(&me->relink_tmo, &me->super, RADIO_RELINK_SIG, 0U);
@@ -9919,6 +9752,7 @@ void Radio_ctor(void)
     me->retry_on    = false;
     me->retry_owed  = false;
     me->wifi_left   = false;
+    wifi_off_note(false);
     me->quiet_left  = false;
     me->lp_yield    = false;
 #endif
@@ -9989,9 +9823,12 @@ void Radio_ctor(void)
 #if CONFIG_KODEOS_WIFI
     (void)memset(&me->vlist, 0, sizeof(me->vlist));
     me->vlist_ok      = false;
+    wifi_none_note(false);
     me->nets_none_said = false;
     me->vlist_publish = false;
     me->remember      = false;
+    me->join_gen      = (uint8_t)KQP_SCAN_GEN_NONE;
+    me->owed_gen      = (uint8_t)KQP_SCAN_GEN_NONE;
     me->vault_op      = (uint8_t)VOP_NONE;
     me->fast_want     = false;
     me->ps_fast       = false;
@@ -10156,6 +9993,36 @@ kode_status_t radio_c5_release(char *out, size_t len)
     return KODE_OK;
 }
 
+kradio_c5_fit_t radio_c5_fit(void)
+{
+    char            release[KDRV_C5_VERSION_MAX];
+    const char     *have  = KDRV_C5_RELEASE_UNSTAMPED;
+    int32_t         order = 0;
+    kradio_c5_fit_t fit   = KRADIO_C5_FIT_UNKNOWN;
+
+    /* The project name alone tells a kode_c5, and the snapshot that holds it
+     * goes when the link does. */
+    if ( 1L != c5_num(KDRV_C5_PROJECT_KODE) )
+    {
+        return KRADIO_C5_FIT_UNKNOWN;
+    }
+    /* A kode_c5 with no release of its own is one from before them. */
+    if ( radio_c5_release(release, sizeof(release)) == KODE_OK )
+    {
+        have = release;
+    }
+    /* A version that is not a release says nothing either way. */
+    if ( kdrv_c5_release_cmp(have, KDRV_C5_RELEASE_MIN, &order) == KODE_OK )
+    {
+        fit = KRADIO_C5_FIT_YES;
+        if ( 0 > order )
+        {
+            fit = KRADIO_C5_FIT_OLD;
+        }
+    }
+    return fit;
+}
+
 void ble_app_subscribe(QActive const *who)
 {
     QActive_subscribe(who, BLE_APP_WRITE_SIG);
@@ -10183,7 +10050,8 @@ void ble_app_subscribe(QActive const *who)
 #define RADIO_BLE_DEFAULT   false
 #endif
 
-#if defined(CONFIG_KODEOS_WIFI) || !defined(CONFIG_KODEOS_BLE_AT_BOOT)
+#if defined(CONFIG_KODEOS_WIFI) \
+    || (defined(CONFIG_KODEOS_BLE) && !defined(CONFIG_KODEOS_BLE_AT_BOOT))
 /**
  * @brief Whether a service is wanted at boot: its stored flag, or the
  *        build's default when the store has never held one.
@@ -10208,7 +10076,7 @@ static bool radio_want(const char *key, bool dflt)
     }
     return want;
 }
-#endif /* CONFIG_KODEOS_WIFI || !CONFIG_KODEOS_BLE_AT_BOOT */
+#endif /* CONFIG_KODEOS_WIFI || (CONFIG_KODEOS_BLE && !CONFIG_KODEOS_BLE_AT_BOOT) */
 
 #if defined(CONFIG_KODEOS_C5_HOLD)
 /**
@@ -10460,10 +10328,10 @@ static bool radio_config(Radio * const me, QEvt const * const e)
 /* ---- Taking the link down, and the C5 into reset ---------------------------- */
 
 /**
- * @brief Take the link down the way `radio_down` does: the card lets go, then
- *        esp-hosted is torn down.
+ * @brief Take the link down the way `radio_down` does: esp-hosted is torn
+ *        down, and the card stays mounted.
  *
- * A refused DISCONNECT restores the card and leaves the link as it was.
+ * A refused DISCONNECT leaves the link as it was.
  *
  * @param me The AO.
  * @return true when the teardown is under way and the caller moves to
@@ -10471,15 +10339,7 @@ static bool radio_config(Radio * const me, QEvt const * const e)
  */
 static bool radio_teardown_begin(Radio * const me)
 {
-    bool going;
-
-    radio_unmount_for_teardown(me);
-    going = radio_submit(me, KDRV_RADIO_JOB_DISCONNECT);
-    if ( !going )
-    {
-        radio_storage_ask(STORAGE_OP_MOUNT);
-    }
-    return going;
+    return radio_submit(me, KDRV_RADIO_JOB_DISCONNECT);
 }
 
 #if defined(CONFIG_KODEOS_C5_HOLD)
@@ -10681,7 +10541,9 @@ static bool radio_lp_submit(Radio * const me, bool start, uint8_t job)
 {
     kdrv_radio_req_t req;
     bool             ok;
+#if CONFIG_KODEOS_BLE
     bool             calms = false;
+#endif
 
     (void)memset(&req, 0, sizeof(req));
     req.type = KDRV_RADIO_JOB_SLEEP;
@@ -10704,15 +10566,13 @@ static bool radio_lp_submit(Radio * const me, bool start, uint8_t job)
     {
         me->lp_job = (uint8_t)RADIO_LPJ_NONE;
     }
-    else if ( calms )
+#if CONFIG_KODEOS_BLE
+    if ( ok && calms )
     {
         me->ble_adv_itvl   = (uint16_t)KDRV_BLE_ITVL_SLOW;
         me->ble_adv_pulsed = false;
     }
-    else
-    {
-        /* the advert on the air, if any, is not the one the rest changes */
-    }
+#endif
     return ok;
 }
 
@@ -11327,7 +11187,11 @@ static QState Radio_initial(Radio * const me, void const * const par)
      * not a reason to bring the link up for a service that is not here. */
     me->wifi_want = false;
 #endif
-#if defined(CONFIG_KODEOS_BLE_AT_BOOT)
+#if !CONFIG_KODEOS_BLE
+    /* Built without BLE: a `ble=1` another firmware left in the store is
+     * not a reason to bring the link up for a service that is not here. */
+    me->ble_want  = false;
+#elif defined(CONFIG_KODEOS_BLE_AT_BOOT)
     /* The store is not consulted: this firmware is on the air from boot. */
     me->ble_want  = true;
 #else
@@ -11388,19 +11252,13 @@ static QState Radio_down(Radio * const me, QEvt const * const e)
     QState status;
     switch ( e->sig )
     {
-        case STORAGE_CMD_RSP_SIG: {
-            /* The link is down or on its way: an answer of AO_Storage is
-             * the unmount a teardown was owed, or nobody's. */
-            if ( radio_asked(me) == RADIO_ASK_TEARDOWN )
-            {
-                radio_teardown_answered(me);
-            }
-            status = Q_HANDLED();
-            break;
-        }
         case Q_ENTRY_SIG: {
 #if CONFIG_KODE_LOWPOWER
             radio_lp_link_gone(me);
+#endif
+#if CONFIG_KODEOS_WIFI
+            /* The vault is listed again on the next link. */
+            wifi_none_note(false);
 #endif
             /* The link went away under a park: nobody is left to answer it,
              * and AO_Boot is waiting for the answer. */
@@ -11410,11 +11268,6 @@ static QState Radio_down(Radio * const me, QEvt const * const e)
             {
                 radio_park_end(me, false, "the link went down");
             }
-            status = Q_HANDLED();
-            break;
-        }
-        case RADIO_UNMOUNT_RETRY_SIG: {
-            radio_teardown_retry(me);
             status = Q_HANDLED();
             break;
         }
@@ -11566,13 +11419,19 @@ static QState Radio_down(Radio * const me, QEvt const * const e)
             break;
         }
         case WIFI_JOIN_REQ_SIG:
-        case WIFI_LEAVE_REQ_SIG:
         case WIFI_AUTO_REQ_SIG: {
-            if ( (QSignal)WIFI_LEAVE_REQ_SIG == e->sig )
-            {
-                wifi_owed_clear(me);
-            }
             KLOG_W(TAG, "no link to the C5; `radio_up` first");
+            wifi_publish_refusal(me, e);
+            status = Q_HANDLED();
+            break;
+        }
+        case WIFI_LEAVE_REQ_SIG: {
+            /* No link, no address. Kept for the next link, where it takes the
+             * place of the round over the remembered networks; a link on its
+             * way may bring the network the C5 kept, so there the leave is
+             * made only once the link is up. */
+            wifi_owe(me, e);
+            wifi_off_note(!me->linking);
             wifi_publish_state(me);
             status = Q_HANDLED();
             break;
@@ -11589,6 +11448,7 @@ static QState Radio_down(Radio * const me, QEvt const * const e)
             /* The flag is the pending state, and Radio_up's entry reconciles
              * to it. Radio_off and Radio_failed override this to start the
              * link too; starting and stopping only record the flag. */
+            wifi_start_asked(me);
             radio_flag_set(me, SVC_WIFI, true);
             wifi_publish_state(me);
             status = Q_HANDLED();
@@ -11688,6 +11548,7 @@ static QState Radio_down(Radio * const me, QEvt const * const e)
             WifiJoinEvt const * const f = Q_EVT_CAST(WifiJoinEvt);
             KLOG_W(TAG, "the vault is on the C5 and the link is down: "
                         "'%s' is not forgotten", f->ssid);
+            wifi_forget_answer(f->ssid, WIFI_FORGET_RES_NO_LINK);
             status = Q_HANDLED();
             break;
         }
@@ -11806,6 +11667,7 @@ static QState radio_service_on(Radio * const me, QEvt const * const e)
 #if CONFIG_KODEOS_WIFI
     if ( wifi )
     {
+        wifi_start_asked(me);
         radio_flag_set(me, SVC_WIFI, true);
     }
 #endif
@@ -11942,7 +11804,7 @@ static QState Radio_off(Radio * const me, QEvt const * const e)
             me->wifi_start_pending = false;
             me->ble_start_pending  = false;
 #if CONFIG_KODEOS_WIFI
-            wifi_owed_clear(me);
+            wifi_owed_link_gone(me);
 #endif
 #if RADIO_ASKS
             scan_ask_end(me, KODE_ERROR);   /* an asked scan waits for no link */
@@ -12007,8 +11869,15 @@ static QState Radio_off(Radio * const me, QEvt const * const e)
             break;
         }
         case RADIO_UP_REQ_SIG: {
-            status = radio_begin_connect(me) ? Q_TRAN(&Radio_starting)
-                                             : Q_HANDLED();
+            if ( radio_begin_connect(me) )
+            {
+                status = Q_TRAN(&Radio_starting);
+            }
+            else
+            {
+                radio_publish(me, KRADIO_OFF);   /* refused: still off */
+                status = Q_HANDLED();
+            }
             break;
         }
         case RADIO_TEST_REQ_SIG: {
@@ -12126,115 +11995,21 @@ static QState Radio_starting(Radio * const me, QEvt const * const e)
                             && ((uint8_t)INST_LINKING != me->inst);
                 me->wifi_adopted = false;
             }
-            if ( me->card_wait
-                && ((uint8_t)RADIO_OUT_LINK_LOST == job->evt) )
-            {
-                /* The link dropped while the card was coming back. What
-                 * Radio_up does with a lost link, from one step earlier. */
-                me->card_wait = false;
-                if ( (uint8_t)TEST_IDLE != me->test_phase )
-                {
-                    c5_test_end(me, false, "the link dropped as it came up");
-                }
-                radio_unmount_for_teardown(me);
-                radio_disconnect_after_loss(me);
-                status = Q_TRAN(&Radio_failed);
-            }
-            else if ( (uint8_t)RADIO_OUT_CONNECT_DONE != job->evt )
+            if ( (uint8_t)RADIO_OUT_CONNECT_DONE != job->evt )
             {
                 status = Q_HANDLED();   /* not ours - a stale outcome */
             }
             else if ( (uint8_t)KODE_OK != job->status )
             {
-                /* The driver deinitialised on every failure path, so the
-                 * plain mount path is already safe again. */
+                /* The driver deinitialised on every failure path. */
                 me->busy = false;
                 c5_test_link_failed(me, (kode_status_t)job->status);
-                radio_restore_plain_sd();
                 status = Q_TRAN(&Radio_failed);
             }
-            else if ( (uint8_t)INST_LINKING == me->inst )
-            {
-                /* Up for an image already verified in PSRAM: the card is
-                 * not remounted (Radio_up's entry says why), so there is
-                 * nothing to wait for. */
-                me->busy = false;
-                status = Q_TRAN(&Radio_up);
-            }
-            else if ( radio_ask(me, STORAGE_OP_MOUNT, RADIO_ASK_MOUNT) )
-            {
-                /* The link is up and the slave (plus the driver's belt) has
-                 * the card powered again: give it back, through the hosted
-                 * path, and hold here until that has run. The channel stays
-                 * busy meanwhile - nothing goes to the C5 while the card is
-                 * being asked who it is. */
-                me->card_wait = true;
-                status = Q_HANDLED();
-            }
             else
             {
-                /* No event left to carry the answer, so none will come:
-                 * ask the plain way rather than wait for ever. */
-                radio_storage_ask(STORAGE_OP_MOUNT);
                 me->busy = false;
                 status = Q_TRAN(&Radio_up);
-            }
-            break;
-        }
-        case STORAGE_CMD_RSP_SIG: {
-            /* An answer of AO_Storage, in the order the asks went: the
-             * unmount that gates the reset, the remount after the link, or
-             * an unmount of a teardown that was owed. "Mounted" or "no card"
-             * both mean the card has settled. */
-            switch ( radio_asked(me) )
-            {
-                case RADIO_ASK_CONNECT: {
-                    status = radio_connect_answer(me);
-                    break;
-                }
-                case RADIO_ASK_MOUNT: {
-                    if ( me->card_wait )
-                    {
-                        me->card_wait = false;
-                        me->busy      = false;
-                        status = Q_TRAN(&Radio_up);
-                    }
-                    else
-                    {
-                        status = Q_HANDLED();
-                    }
-                    break;
-                }
-                case RADIO_ASK_TEARDOWN: {
-                    radio_teardown_answered(me);
-                    status = Q_HANDLED();
-                    break;
-                }
-                default: {
-                    status = Q_HANDLED();
-                    break;
-                }
-            }
-            break;
-        }
-        case RADIO_UNMOUNT_RETRY_SIG: {
-            if ( (uint8_t)RADIO_ASK_CONNECT == me->retry_kind )
-            {
-                /* The card was still mounted at the last answer: asked
-                 * again, and when that cannot be done in the window left,
-                 * the bring-up ends as the last answer would have ended it. */
-                if ( radio_unmount_refire(me) )
-                {
-                    status = Q_HANDLED();
-                }
-                else
-                {
-                    status = radio_connect_answer(me);
-                }
-            }
-            else
-            {
-                status = Q_SUPER(&Radio_down);
             }
             break;
         }
@@ -12305,7 +12080,6 @@ static QState Radio_stopping(Radio * const me, QEvt const * const e)
             if ( (uint8_t)RADIO_OUT_DISCONNECT_DONE == job->evt )
             {
                 me->busy = false;
-                radio_restore_plain_sd();
                 status = Q_TRAN(&Radio_off);
             }
             else
@@ -12386,20 +12160,22 @@ static QState Radio_failed(Radio * const me, QEvt const * const e)
             radio_exp_no_link(me);
             /* And in the services' own voices: `wifi_up` and `ble_up` close on
              * WIFI_STATE_SIG and BLE_STATE_SIG with their watchdog disarmed,
-             * and without these the console waits until the board is reset. */
+             * and without these the console waits until the board is reset.
+             * A join the link took with it ends here. */
 #if CONFIG_KODEOS_WIFI
-            wifi_publish_state(me);
+            wifi_join_answer(me);
 #endif
 #if CONFIG_KODEOS_BLE
             ble_publish_state(me);
 #endif
-            /* The link that was claimed or owed things is gone with it. */
+            /* The link that was claimed or owed things is gone with it; a
+             * leave stays, for the next link. */
             me->wifi_stop_pending  = false;
             me->ble_stop_pending   = false;
             me->wifi_start_pending = false;
             me->ble_start_pending  = false;
 #if CONFIG_KODEOS_WIFI
-            wifi_owed_clear(me);
+            wifi_owed_link_gone(me);
 #endif
 #if RADIO_ASKS
             scan_ask_end(me, KODE_ERROR);   /* an asked scan waits for no link */
@@ -12449,8 +12225,15 @@ static QState Radio_failed(Radio * const me, QEvt const * const e)
             break;
         }
         case RADIO_UP_REQ_SIG: {
-            status = radio_begin_connect(me) ? Q_TRAN(&Radio_starting)
-                                             : Q_HANDLED();
+            if ( radio_begin_connect(me) )
+            {
+                status = Q_TRAN(&Radio_starting);
+            }
+            else
+            {
+                radio_publish(me, KRADIO_FAILED);   /* refused: still failed */
+                status = Q_HANDLED();
+            }
             break;
         }
         case RADIO_TEST_REQ_SIG: {
@@ -12474,7 +12257,6 @@ static QState Radio_failed(Radio * const me, QEvt const * const e)
         case RADIO_DOWN_REQ_SIG: {
             /* Nothing left to tear down - every path into this state
              * deinitialised (or has a DISCONNECT in flight); settle. */
-            radio_restore_plain_sd();
             status = Q_TRAN(&Radio_off);
             break;
         }
@@ -12506,12 +12288,10 @@ static QState Radio_failed(Radio * const me, QEvt const * const e)
                 }
                 else
                 {
-                    /* Nothing owed, or the card would not be asked: the next
-                     * wait, if there is one, is what is left. */
+                    /* Nothing owed, or the worker refused the connect: the
+                     * next wait, if there is one, is what is left. */
                 }
                 me->relink_owed = false;
-                /* The plain mount path is back. */
-                radio_restore_plain_sd();
             }
             status = Q_HANDLED();
             break;
@@ -12644,10 +12424,9 @@ static QState Radio_up_outcome(Radio * const me, RadioOutcome const * const job)
     switch ( (radio_out_t)job->evt )
     {
         case RADIO_OUT_LINK_LOST: {
-            /* The transport died under us and took the hosted
-             * mount's controller with it. Let go of the card, then
-             * have the worker deinitialise so `failed` always means
-             * "cleanly torn down, retry from scratch". */
+            /* The transport died under us. Have the worker
+             * deinitialise so `failed` always means "cleanly torn
+             * down, retry from scratch"; the card's slot stays. */
             probe_lost(me);
             if ( (uint8_t)TEST_IDLE != me->test_phase )
             {
@@ -12685,7 +12464,6 @@ static QState Radio_up_outcome(Radio * const me, RadioOutcome const * const job)
             kdrv_ble_scan_abort(false);
 #endif
             radio_relink_note(me, (kode_status_t)job->status);
-            radio_unmount_for_teardown(me);
             radio_disconnect_after_loss(me);
             settle = false;
             status = Q_TRAN(&Radio_failed);
@@ -12755,6 +12533,14 @@ static QState Radio_up_outcome(Radio * const me, RadioOutcome const * const job)
             {
                 radio_exp_said(me, on, KODE_OK);
             }
+#if CONFIG_KODEOS_WIFI
+            if ( ((uint8_t)RECON_ADOPT == me->recon)
+                || ((uint8_t)RECON_ADOPT_WAIT == me->recon) )
+            {
+                /* The switch went ahead of the adoption's next job. */
+                radio_adopt_resume(me);
+            }
+#endif
             status = Q_HANDLED();
             break;
         }
@@ -12811,6 +12597,22 @@ static QState Radio_up_outcome(Radio * const me, RadioOutcome const * const job)
             me->busy = false;
             if ( (uint8_t)RECON_ADOPT == me->recon )
             {
+                /* The adoption's connect: on to the wait for the lease,
+                 * or the chain goes on without the station. */
+                if ( (uint8_t)KODE_OK == job->status )
+                {
+                    me->recon = (uint8_t)RECON_ADOPT_WAIT;
+                    radio_adopt_resume(me);
+                }
+                else
+                {
+                    radio_adopt_done(me, (kode_status_t)job->status);
+                }
+                status = Q_HANDLED();
+                break;
+            }
+            if ( (uint8_t)RECON_ADOPT_WAIT == me->recon )
+            {
                 /* Not a join of ours: the kept station, taken over
                  * (or not). */
                 radio_adopt_done(me, (kode_status_t)job->status);
@@ -12840,7 +12642,7 @@ static QState Radio_up_outcome(Radio * const me, RadioOutcome const * const job)
             }
             (void)memset(me->pass, 0, sizeof(me->pass));
             me->remember = false;
-            wifi_publish_state(me);
+            wifi_join_answer(me);
             status = Q_HANDLED();
             break;
         }
@@ -12855,13 +12657,17 @@ static QState Radio_up_outcome(Radio * const me, RadioOutcome const * const job)
             }
             else
             {
-                wifi_publish_state(me);
+                wifi_join_answer(me);
             }
             status = Q_HANDLED();
             break;
         }
         case RADIO_OUT_WIFI_LEAVE_DONE: {
             me->busy = false;
+            if ( me->wifi_left )
+            {
+                wifi_off_note(true);   /* the person's leave, not a station's pass */
+            }
             wifi_publish_state(me);
             status = Q_HANDLED();
             break;
@@ -13105,9 +12911,7 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
                 /* The link came up for an image already verified in PSRAM:
                  * the push goes first and nothing is reconciled, since a
                  * service would hold the channel, and once the image is
-                 * activated the link is down for this boot. The card is not
-                 * remounted: the push unmounts it again before the C5
-                 * reboots, and the update's end mounts it. */
+                 * activated the link is down for this boot. */
                 me->recon = (uint8_t)RECON_DONE;
                 me->inst  = (uint8_t)INST_READY;
                 radio_publish(me, KRADIO_UP);
@@ -13115,10 +12919,13 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
                 status = Q_HANDLED();
                 break;
             }
-            /* The card is back already: Radio_starting held until its
-             * remount had run. */
             me->relink_dead = false;
             radio_publish(me, KRADIO_UP);
+            if ( KRADIO_C5_FIT_OLD == radio_c5_fit() )
+            {
+                KLOG_W(TAG, "the C5's kode_c5 is older than %s, the oldest this "
+                            "firmware works with", KDRV_C5_RELEASE_MIN);
+            }
             radio_name_board();
             radio_svc_link(me);
             /* Reconcile the link to the desired state, one service at a time,
@@ -13193,6 +13000,7 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
             radio_heard_gone(&me->heard);
 #endif
 #if CONFIG_KODEOS_WIFI
+            radio_vault_gone(me);
             /* The C5 boots on the default power save; nothing it held
              * survives the link. */
             me->fast_want = false;
@@ -13330,8 +13138,8 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
         }
         case RADIO_INSTALL_GO_SIG: {
             /* The verified image asks for the channel. Busy means owed, paid
-             * by the settle; free means the start `install dst=c5` makes,
-             * the card let go of before the C5 reboots. A row waiting its turn
+             * by the settle; free means the start `install dst=c5` makes:
+             * the session opens at once. A row waiting its turn
              * is ended first: the update holds the channel for a minute and
              * reboots the chip the row was about to describe. */
             if ( (uint8_t)INST_READY != me->inst )
@@ -13350,24 +13158,15 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
             {
                 c5_test_end(me, false, "a C5 firmware update started");
             }
-            /* The activate reboots the C5 and the C5 switches the card's
-             * supply: the card is let go of first, asked for WITH an answer
-             * and waited for, and the session opens only when the card is
-             * no longer mounted (radio_begin_after_unmount()). */
-            if ( !radio_ask(me, STORAGE_OP_UNMOUNT, RADIO_ASK_BEGIN) )
-            {
-                c5_release(me);
-                ota_fail(me, "the card could not be asked to let go; the C5 "
-                             "was not touched");
-                status = Q_HANDLED();
-                break;
-            }
-            me->begin_wait = true;
-            me->busy       = true;
             me->push_off   = 0U;
             me->written    = 0U;
             me->pct        = 0U;
             me->c5_open    = false;
+            if ( !radio_c5_begin(me) )
+            {
+                status = Q_HANDLED();
+                break;
+            }
             me->phase      = (uint8_t)OTA_BEGIN;
             me->inst       = (uint8_t)INST_PUSHING;
 #if RADIO_ASKS
@@ -13385,10 +13184,7 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
                 break;
             }
             /* Whoever asked for the link by itself gives it back here.
-             *
-             * Unmount while esp-hosted still holds the controller (the
-             * hosted unmount's deinit is a no-op), then end the
-             * conversation. A refused job restores the card and stays up. */
+             * A refused job stays up. */
             me->link_asked = false;
             KLOG_N(TAG, "taking the C5 link down");
             if ( radio_teardown_begin(me) )
@@ -13422,21 +13218,6 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
             }
             break;
         }
-        case STORAGE_CMD_RSP_SIG: {
-            /* An answer of AO_Storage: only a teardown's unmount means
-             * anything here (the others belong to the states that asked). */
-            if ( radio_asked(me) == RADIO_ASK_TEARDOWN )
-            {
-                radio_teardown_answered(me);
-            }
-            status = Q_HANDLED();
-            break;
-        }
-        case RADIO_UNMOUNT_RETRY_SIG: {
-            radio_teardown_retry(me);
-            status = Q_HANDLED();
-            break;
-        }
         case RADIO_UP_REQ_SIG: {
             /* Already there - and from now on somebody has asked for the
              * link itself, so no service going off will take it down. */
@@ -13463,6 +13244,7 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
              * or the next boot delivers it. */
             bool const was_on = me->wifi_want;
 
+            wifi_start_asked(me);
             radio_flag_set(me, SVC_WIFI, true);
             if ( me->busy )
             {
@@ -13602,8 +13384,9 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
             if ( me->busy )
             {
                 /* The Wi-Fi page sweeps most of the time it is open, and a
-                 * sweep is about 38 s: behind a whole one the join waited as
-                 * long. A scan somebody asked for ends for the join, which
+                 * sweep runs up to KDRV_WIFI_SCAN_TIMEOUT_MS: behind a whole
+                 * one the join waited as long. A scan somebody asked for ends
+                 * for the join, which
                  * goes out when the step on the air ends, a few seconds at
                  * most; the sweep's end withdraws the cut
                  * (RADIO_OUT_WIFI_SCAN_DONE). A Bluetooth listen is not
@@ -13624,7 +13407,8 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
                 (void)snprintf(req.ssid, sizeof(req.ssid), "%s", j->ssid);
                 (void)snprintf(me->ssid, sizeof(me->ssid), "%s", j->ssid);
                 me->autojoin  = false;
-                me->wifi_left = false;
+                wifi_left_end(me);
+                me->join_gen  = j->gen;
                 /* A network asked for by name is kept through a pass. */
                 me->quiet_left = me->quiet;
                 if ( by_vault )
@@ -13649,7 +13433,7 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
                 if ( !radio_submit_req(me, &req) )
                 {
                     (void)memset(me->pass, 0, sizeof(me->pass));
-                    wifi_publish_state(me);
+                    wifi_join_answer(me);
                 }
                 else
                 {
@@ -13672,14 +13456,17 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
             break;
         }
         case WIFI_LEAVE_REQ_SIG: {
-            wifi_owed_clear(me);
             if ( me->busy )
             {
-                radio_say_busy("wifi_leave", RADIO_BUSY_NO);
+                /* Made when the job in flight ends, a join included: the
+                 * network it lands on is left. */
+                radio_say_busy("wifi_leave", RADIO_BUSY_OWED);
+                wifi_owe(me, e);
                 wifi_publish_state(me);
             }
             else
             {
+                wifi_owed_clear(me);
                 /* Leaving is not forgetting: `wifi_forget` is the verb for
                  * that, and conflating them meant you could not step off a
                  * network without losing it. And it is leaving: nothing goes
@@ -13771,8 +13558,8 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
             {
                 me->nets_none_said = false;
                 /* The hints first: one channel per network the Dot was last
-                 * on, against a sweep of 35 s. A round with none, or none
-                 * heard, sweeps. */
+                 * on, against a sweep of every channel. A round with none, or
+                 * none heard, sweeps. */
                 me->hint_at = 0U;
                 me->hint_on = auto_hint_next(me);
                 if ( me->hint_on || radio_submit(me, KDRV_RADIO_JOB_WIFI_SCAN) )
@@ -13788,7 +13575,7 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
                     /* Its end starts the next wait, if there is to be one. */
                     (void)QTimeEvt_disarm(&me->wifi_retry);
                     me->retry_owed = false;
-                    me->wifi_left  = false;
+                    wifi_left_end(me);
                     me->retry_on   = me->wifi_want;
                     KLOG_I(TAG, "looking for a network we know");
                     status = Q_TRAN(&Radio_autojoin);
@@ -13820,11 +13607,18 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
             kode_vault_ssid_t v;
             (void)memset(&v, 0, sizeof(v));
             (void)snprintf(v.ssid, sizeof(v.ssid), "%s", f->ssid);
-            if ( !radio_vault_send(me, KODE_VAULT_FORGET, (uint8_t)VOP_FORGET,
+            if ( radio_vault_send(me, KODE_VAULT_FORGET, (uint8_t)VOP_FORGET,
                                   &v, sizeof(v)) )
+            {
+                /* Answered by the vault, or by what ends its wait. */
+                (void)snprintf(me->forget_ssid, sizeof(me->forget_ssid), "%s",
+                               f->ssid);
+            }
+            else
             {
                 KLOG_W(TAG, "the C5's vault is busy; '%s' is not forgotten - "
                             "ask again", f->ssid);
+                wifi_forget_answer(f->ssid, WIFI_FORGET_RES_BUSY);
             }
             status = Q_HANDLED();
             break;
@@ -14284,6 +14078,16 @@ static QState auto_finish(Radio * const me);
 static QState auto_quiet(Radio * const me);
 
 /**
+ * @brief Whether a join or a leave somebody asked for waits for the round.
+ * @param me The AO.
+ * @return true when one does: the round begins nothing more and ends.
+ */
+static bool auto_asked(Radio const * const me)
+{
+    return ((uint8_t)WOWED_JOIN == me->wifi_owed) || ((uint8_t)WOWED_LEAVE == me->wifi_owed);
+}
+
+/**
  * @brief The next candidate of the round: ready this side for the C5's join
  *        of the strongest saved network still untried, or end the round.
  * @param me The AO (its busy flag already cleared by the caller).
@@ -14295,9 +14099,9 @@ static QState auto_try(Radio * const me)
     {
         return auto_quiet(me);
     }
-    if ( (uint8_t)WOWED_JOIN == me->wifi_owed )
+    if ( auto_asked(me) )
     {
-        return auto_finish(me);   /* somebody chose a network: it goes first */
+        return auto_finish(me);   /* somebody chose a network, or none: it goes first */
     }
     if ( me->lp_yield )
     {
@@ -14493,10 +14297,11 @@ static QState Radio_autojoin(Radio * const me, QEvt const * const e)
                         status = auto_quiet(me);
                         break;
                     }
-                    if ( (uint8_t)WOWED_JOIN == me->wifi_owed )
+                    if ( auto_asked(me) )
                     {
-                        /* Cut for the network somebody chose, or ended on its
-                         * own: the join goes now, and the cut is withdrawn. */
+                        /* Cut for the network somebody chose or the leave
+                         * somebody asked for, or ended on its own: that goes
+                         * now, and the cut is withdrawn. */
                         kdrv_wifi_scan_abort(false);
                         status = auto_finish(me);
                         break;
@@ -14581,7 +14386,7 @@ static QState Radio_autojoin(Radio * const me, QEvt const * const e)
                     bool                      go = false;
 
                     kdrv_radio_probe_result(&heard);
-                    go = ((uint8_t)WOWED_JOIN != me->wifi_owed)
+                    go = (!auto_asked(me))
                          && ((uint8_t)KODE_OK == job->status) && heard.net[0].seen;
                     if ( me->hint_alt )
                     {
@@ -14601,7 +14406,7 @@ static QState Radio_autojoin(Radio * const me, QEvt const * const e)
                             }
                             me->hint_fall = 0U;
                         }
-                        if ( ((uint8_t)WOWED_JOIN != me->wifi_owed)
+                        if ( (!auto_asked(me))
                             && auto_hint_try(me, me->hint_chan, me->hint_rssi, 0U) )
                         {
                             status = Q_HANDLED();
@@ -14646,7 +14451,7 @@ static QState Radio_autojoin(Radio * const me, QEvt const * const e)
                         status = auto_quiet(me);
                         break;
                     }
-                    if ( ((uint8_t)WOWED_JOIN != me->wifi_owed)
+                    if ( (!auto_asked(me))
                         && ((uint8_t)KODE_OK == job->status)
                         && radio_vault_join(me, me->ssid) )
                     {
@@ -14847,8 +14652,16 @@ static QState Radio_autojoin(Radio * const me, QEvt const * const e)
             break;
         }
         case WIFI_LEAVE_REQ_SIG: {
-            wifi_owed_clear(me);
-            radio_say_busy("the request", RADIO_BUSY_NO);
+            /* The round ends for it: no look, sweep or join is begun after
+             * the job in hand, and a join already with the C5 is left once it
+             * lands. */
+            radio_say_busy("wifi_leave", RADIO_BUSY_OWED);
+            wifi_owe(me, e);
+            if ( me->winflight && (NULL != me->jobs)
+                && (KDRV_RADIO_JOB_WIFI_SCAN == me->jobs->wreq.type) )
+            {
+                kdrv_wifi_scan_abort(true);
+            }
             status = Q_HANDLED();
             break;
         }
@@ -15045,8 +14858,8 @@ static QState Radio_updating(Radio * const me, QEvt const * const e)
          * the update does not use; the BLE stop is a job of the radio worker,
          * submitted only when the worker is free. On the file or URL path it
          * is (nothing is in flight until the first chunk is read), and on the
-         * cable (staged) path the worker is held already for the card's
-         * unmount, so no stop is submitted: the asker is told BUSY, the
+         * cable (staged) path the worker is held already by the session's
+         * opening, so no stop is submitted: the asker is told BUSY, the
          * stream's scan stays on until the C5 reboots, and the knocks it
          * sends are dropped one at a time (RADIO_HEARD_KNOCK_SIG below). */
         case RADIO_QUIET_REQ_SIG: {
@@ -15099,25 +14912,6 @@ static QState Radio_updating(Radio * const me, QEvt const * const e)
             break;
         }
 #endif
-        case STORAGE_CMD_RSP_SIG: {
-            switch ( radio_asked(me) )
-            {
-                case RADIO_ASK_BEGIN: {
-                    status = radio_begin_answer(me);
-                    break;
-                }
-                case RADIO_ASK_TEARDOWN: {
-                    radio_teardown_answered(me);
-                    status = Q_HANDLED();
-                    break;
-                }
-                default: {
-                    status = Q_HANDLED();
-                    break;
-                }
-            }
-            break;
-        }
         case STORAGE_OPEN_RSP_SIG:
         case NET_STREAM_OPEN_RSP_SIG: {
             StorageOpenRspEvt const * const r = Q_EVT_CAST(StorageOpenRspEvt);
@@ -15177,17 +14971,8 @@ static QState Radio_updating(Radio * const me, QEvt const * const e)
             }
             if ( d->eof )
             {
-                /* The card's power is switched by the C5, and activate
-                 * reboots it - so let go of the medium before, not after. */
+                /* The image is all in PSRAM: the file is done with. */
                 c5_medium_close(me);
-                if ( !radio_ask(me, STORAGE_OP_UNMOUNT, RADIO_ASK_BEGIN) )
-                {
-                    c5_release(me);
-                    ota_fail(me, "the card could not be asked to let go; the "
-                                 "C5 was not touched");
-                    status = Q_TRAN(&Radio_up);
-                    break;
-                }
 
                 if ( kfw_end() != KODE_OK )
                 {
@@ -15206,12 +14991,17 @@ static QState Radio_updating(Radio * const me, QEvt const * const e)
                     status = Q_TRAN(&Radio_up);
                     break;
                 }
-                me->push_off   = 0U;
-                me->written    = 0U;
-                me->phase      = (uint8_t)OTA_BEGIN;
-                me->begin_wait = true;
-                me->busy       = true;
-                status = Q_HANDLED();
+                me->push_off = 0U;
+                me->written  = 0U;
+                me->phase    = (uint8_t)OTA_BEGIN;
+                if ( radio_c5_begin(me) )
+                {
+                    status = Q_HANDLED();
+                }
+                else
+                {
+                    status = Q_TRAN(&Radio_up);
+                }
                 break;
             }
 
@@ -15336,12 +15126,9 @@ static QState Radio_updating(Radio * const me, QEvt const * const e)
                     {
                         /* The same ending as Radio_stopping's: nothing failed,
                          * there is simply no link this boot, and the C5 runs
-                         * its firmware unbothered - which is Radio_off. The
-                         * card goes back to the plain path it takes whenever
-                         * there is no link to carry it. */
+                         * its firmware unbothered - which is Radio_off. */
                         me->phase = (uint8_t)OTA_IDLE;
                         c5_update_done(me);
-                        radio_restore_plain_sd();
                         /* The C5 restarted into the new image: what IO5
                          * holds is that image's, not known here. */
                         me->exp_known = false;
@@ -15369,7 +15156,6 @@ static QState Radio_updating(Radio * const me, QEvt const * const e)
                      * is still with the worker or already back. */
                     me->c5_open = false;
                     ota_fail(me, "the link dropped mid-transfer");
-                    radio_unmount_for_teardown(me);
                     radio_disconnect_after_loss(me);
                     status = Q_TRAN(&Radio_failed);
                     break;
@@ -15419,10 +15205,12 @@ static QState Radio_updating(Radio * const me, QEvt const * const e)
         case WIFI_STOP_REQ_SIG: {
             if ( (QSignal)WIFI_LEAVE_REQ_SIG == e->sig )
             {
-                wifi_owed_clear(me);
+                /* The waits for a next round stop; the update ends with the
+                 * link down, which leaves the network. */
+                wifi_owe(me, e);
             }
             radio_say_busy("the request", RADIO_BUSY_NO);
-            wifi_publish_state(me);
+            wifi_publish_refusal(me, e);
             status = Q_HANDLED();
             break;
         }
@@ -15509,24 +15297,6 @@ static QState Radio_updating(Radio * const me, QEvt const * const e)
             break;
         }
 #endif
-        case RADIO_UNMOUNT_RETRY_SIG: {
-            if ( ((uint8_t)RADIO_ASK_BEGIN == me->retry_kind) && me->begin_wait )
-            {
-                if ( radio_unmount_refire(me) )
-                {
-                    status = Q_HANDLED();
-                }
-                else
-                {
-                    status = radio_begin_answer(me);
-                }
-            }
-            else
-            {
-                status = Q_SUPER(&Radio_up);
-            }
-            break;
-        }
         default: {
             status = Q_SUPER(&Radio_up);
             break;

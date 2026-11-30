@@ -101,13 +101,12 @@ KAOS_WEAK bool appmgr_recv_request(uint8_t dst, uint32_t size, uint32_t crc32,
 KAOS_WEAK bool c5_flash_request(uint8_t src_kind, const char *src);
 KAOS_WEAK bool c5_recv_request(uint32_t size, uint32_t crc32, uint8_t src);
 KAOS_WEAK kode_status_t radio_c5_release(char *out, size_t len);
+KAOS_WEAK kradio_c5_fit_t radio_c5_fit(void);
 KAOS_WEAK const uint8_t *display_capture_buf(void);
 KAOS_WEAK void display_capture_release(void);
 KAOS_WEAK void display_capture_request(QActive *who);
 #if CONFIG_KODEOS_SHOT_HTTP
-KAOS_WEAK void net_shot_stop_request(QActive *who);
-KAOS_WEAK void net_shot_request(QActive *who, const char *token, uint8_t fps,
-                                uint16_t secs);
+KAOS_WEAK void net_shot_request(QActive *who, const char *token);
 #endif
 #if CONFIG_KODEOS_NET
 KAOS_WEAK kode_status_t kdrv_net_sntp_sync_now(void);
@@ -202,8 +201,7 @@ _Static_assert(((sizeof(">|member= verb= key=") - 1U) + KARG_MEMBER_NAME_MAX
  * refuse every write before the next one is tried. See h_screenshot. */
 #define KCLI_SHOT_FILE_TIMEOUT_MS 20000U
 /* `screenshot dst=http` waits for AO_Net, which asks the display for a JPEG
- * and runs a PUT over TLS: a handshake and a frame on a slow link. A stream is
- * answered at once and never waits this long. */
+ * and runs a PUT over TLS: a handshake and a capture on a slow link. */
 #define KCLI_SHOT_HTTP_TIMEOUT_MS 20000U
 /* `cat`'s budget: AO_Storage paces the line records (cat_step() in
  * storage_ao.c). Worst case: KODE_FS_CAT_MAX_CEIL = 32768 one-byte lines at
@@ -302,8 +300,7 @@ typedef enum {
     KCLI_SHOT_FILE, /**< screenshot dst=file: closed by
                      *   STORAGE_WRITE_RSP_SIG.                            */
     KCLI_SHOT_HTTP, /**< screenshot dst=http: closed by NET_SHOT_RSP_SIG
-                     *   (a capture at the end of its upload, a stream
-                     *   when AO_Net accepts it, a stop at once).          */
+                     *   at the end of its upload.                         */
     KCLI_FILE,      /**< file_get: base64 records out of the borrowed
                      *   storage buffers, closed by this AO at EOF.        */
     KCLI_APPDATA_LS,  /**< appdata_ls: one record per project, closed by
@@ -521,6 +518,9 @@ typedef struct {
                              *   owed is its own.                          */
     bool        inj_stalled;/**< A sample has retried at least once; gates
                              *   the KLOG_W to once per stall.             */
+    bool        inj_remote; /**< The gesture in flight came from a remote
+                             *   line (src_remote()): the samples it still
+                             *   owes say so, as its press did.            */
     kcli_swipe_t swipe;     /**< KCLI_INJ_SWIPE: the plan.                 */
 #ifdef CONFIG_KODEOS_BLE
     bool        heard_stop; /**< AO_Radio took a stop for a BLE advertisement
@@ -1185,15 +1185,7 @@ const char *console_ip4(char *dst, size_t cap, uint32_t ip4)
  * will answer a request that was never posted.
  */
 
-/**
- * @brief Refuse a verb whose owner the app did not link: `>err code=5 msg=absent`.
- *
- * A verb asks before cmd_begin(), so nothing is in flight to close.
- *
- * @param start The owner's start, named weakly at the top of this file.
- * @return true when the owner is absent and the refusal has been sent.
- */
-static bool console_owner_absent(kaos_start_fn_t start)
+bool console_owner_absent(kaos_start_fn_t start)
 {
     bool const absent = !kaos_linked(start);
 
@@ -2700,9 +2692,22 @@ _Static_assert(Q_DIM(A_BTN_STATES) == A_BTN_N_STATES,
 
 /* ---- Handlers: the injected finger ---------------------------------------
  * These publish the SAME events AO_Touch and AO_Buttons publish; no device is
- * touched, so no claim is needed. Nothing marks a sample as injected, on
- * purpose: do not add a flag a subscriber could start to depend on.
+ * touched, so no claim is needed. The verbs run from every source. One field
+ * says who pressed: `remote` is true when the line came from the Kode channel
+ * or a cron entry, where nobody need be at the board, and false over the
+ * cable, the dock or BLE, as for a thumb. Nothing else marks an injection.
  */
+
+/**
+ * @brief Whether a line from @p src has nobody at the board behind it.
+ * @param src KODE_CONSOLE_SRC_*.
+ * @return true for the Kode channel and a scheduled entry.
+ */
+static bool src_remote(uint8_t src)
+{
+    return ((uint8_t)KODE_CONSOLE_SRC_NET == src)
+           || ((uint8_t)KODE_CONSOLE_SRC_SCHED == src);
+}
 
 /**
  * @brief Publish one touch sample, as AO_Touch would.
@@ -2711,9 +2716,11 @@ _Static_assert(Q_DIM(A_BTN_STATES) == A_BTN_N_STATES,
  * @param y       Where the finger is.
  * @param pressed Whether it is down.
  * @param t_ms    The stamp the sample carries.
+ * @param remote  A remote line injected it (src_remote()).
  * @return false when the pool had no block: nothing was published.
  */
-static bool touch_publish(int16_t x, int16_t y, bool pressed, uint32_t t_ms)
+static bool touch_publish(int16_t x, int16_t y, bool pressed, uint32_t t_ms,
+                          bool remote)
 {
     TouchEvt *e = Q_NEW_X(TouchEvt, 0U, TOUCH_EVT_SIG);
 
@@ -2725,6 +2732,8 @@ static bool touch_publish(int16_t x, int16_t y, bool pressed, uint32_t t_ms)
     e->y       = y;
     e->pressed = pressed;
     e->t_ms    = t_ms;
+    e->stale   = false;
+    e->remote  = remote;
     QACTIVE_PUBLISH(&e->super, &l_console.super);
     return true;
 }
@@ -2745,7 +2754,8 @@ static void h_touch(Console *me, const kcmd_t *c, const karg_val_t *v)
     /* "move" is a sample with the finger still down: index 1 is "up" and
      * it is the only one of the three that is not pressed. */
     bool const sent = touch_publish((int16_t)v[0].u, (int16_t)v[1].u,
-                                    (1U != v[2].u), khal_time_ms());
+                                    (1U != v[2].u), khal_time_ms(),
+                                    src_remote(me->src));
     /* down/up only: logging every "move" would flood the log. */
     if ( sent && (2U != v[2].u) )
     {
@@ -2779,7 +2789,7 @@ static void h_touch(Console *me, const kcmd_t *c, const karg_val_t *v)
 static bool inj_send(Console *me, int16_t x, int16_t y, bool pressed,
                      uint32_t t_ms)
 {
-    bool const sent = touch_publish(x, y, pressed, t_ms);
+    bool const sent = touch_publish(x, y, pressed, t_ms, me->inj_remote);
 
     if ( sent )
     {
@@ -2839,8 +2849,10 @@ static void h_tap(Console *me, const kcmd_t *c, const karg_val_t *v)
         console_reply_err(KCLI_ERR_BUSY, "busy");
         return;
     }
+    bool const remote = src_remote(me->src);
+
     if ( !touch_publish((int16_t)v[0].u, (int16_t)v[1].u, true,
-                       khal_time_ms()) )
+                       khal_time_ms(), remote) )
     {
         console_reply_posted(c->verb, false);
         return;
@@ -2849,10 +2861,12 @@ static void h_tap(Console *me, const kcmd_t *c, const karg_val_t *v)
 
     /* The release cannot go out in this same step: LVGL reads the last
      * sample once per pass, so a press and a release in one
-     * run-to-completion is a press nobody ever saw. */
+     * run-to-completion is a press nobody ever saw. It goes out from the
+     * timer, when the line is long gone, so the source is kept with it. */
     me->inj_x       = (int16_t)v[0].u;
     me->inj_y       = (int16_t)v[1].u;
     me->inj_stalled = false;
+    me->inj_remote  = remote;
     me->inj         = KCLI_INJ_TAP;
     QTimeEvt_armX(&me->inj_tmo, KQP_TICKS_PER_MS(KCLI_TAP_HOLD_MS), 0U);
     console_reply_posted(c->verb, true);
@@ -2961,9 +2975,10 @@ static void h_swipe(Console *me, const kcmd_t *c, const karg_val_t *v)
     {
         hold = v[5].u;
     }
-    uint32_t const t0 = khal_time_ms();
+    uint32_t const t0     = khal_time_ms();
+    bool const     remote = src_remote(me->src);
 
-    if ( !touch_publish(x0, y0, true, t0) )
+    if ( !touch_publish(x0, y0, true, t0, remote) )
     {
         console_reply_posted(c->verb, false);
         return;
@@ -2982,6 +2997,7 @@ static void h_swipe(Console *me, const kcmd_t *c, const karg_val_t *v)
     me->inj_x       = x1;
     me->inj_y       = y1;
     me->inj_stalled = false;
+    me->inj_remote  = remote;
     me->inj         = KCLI_INJ_SWIPE;
     QTimeEvt_armX(&me->inj_tmo, KQP_TICKS_PER_MS(KODE_TOUCH_POLL_MS),
                   KQP_TICKS_PER_MS(KODE_TOUCH_POLL_MS));
@@ -2993,7 +3009,8 @@ static void h_swipe(Console *me, const kcmd_t *c, const karg_val_t *v)
  *        AO_Buttons would have said it.
  *
  * A press or a release goes through buttons_inject(), so a polling app sees
- * it too. A hold or a double is published here: an injected press never
+ * it too, marked remote when the line came from the Kode channel or a cron
+ * entry. A hold or a double is published here: an injected press never
  * starts AO_Buttons' hold clock or double detector, and neither changes a
  * button's state. The bottom button's hold publishes BUTTON_HOLD_SIG and then
  * BUTTON_HOME_HOLD_SIG, as a thumb that holds it to go home does. Only the top
@@ -3050,7 +3067,7 @@ static void h_btn(Console *me, const kcmd_t *c, const karg_val_t *v)
     }
     else
     {
-        ok = buttons_inject(id, A_BTN_PRESS == v[1].u);
+        ok = buttons_inject(id, A_BTN_PRESS == v[1].u, src_remote(me->src));
     }
     if ( ok )
     {
@@ -4108,7 +4125,9 @@ static void h_board_rev(Console *me, const kcmd_t *c, const karg_val_t *v)
  * `-` with no link up now, for a slave that is not kode_c5, for a kode_c5
  * from before its own releases, or in an image without AO_Radio. Never the
  * version the link negotiates: that one is esp-hosted's, and the `c5` verb
- * gives it.
+ * gives it. `c5_min` is the oldest kode_c5 this firmware works with, and
+ * `c5_fit` whether the C5's meets it: `yes`, `old`, or `-` where radio_c5_fit()
+ * cannot say.
  *
  * @param kodeos The kodeOS release h_info() chose; empty prints `-`.
  */
@@ -4117,6 +4136,8 @@ static void info_fw(const char *kodeos)
     char c5[KDRV_C5_VERSION_MAX];
     char qk[CONSOLE_QUOTED_MAX(KDRV_SLOT_VERSION_MAX)];
     char qc[CONSOLE_QUOTED_MAX(sizeof(c5))];
+    char qm[CONSOLE_QUOTED_MAX(sizeof(KDRV_C5_RELEASE_MIN))];
+    const char *fit = "-";
 
     c5[0] = '\0';
     if ( kaos_linked(&kaos_radio_start) )
@@ -4125,10 +4146,24 @@ static void info_fw(const char *kodeos)
         {
             c5[0] = '\0';
         }
+        switch ( radio_c5_fit() )
+        {
+            case KRADIO_C5_FIT_YES:
+                fit = "yes";
+                break;
+            case KRADIO_C5_FIT_OLD:
+                fit = "old";
+                break;
+            default:
+                /* KRADIO_C5_FIT_UNKNOWN: the dash */
+                break;
+        }
     }
-    console_reply(">|fw kodeos=%s c5=%s",
+    console_reply(">|fw kodeos=%s c5=%s c5_min=%s c5_fit=%s",
                   console_kv_text(qk, sizeof(qk), kodeos),
-                  console_kv_text(qc, sizeof(qc), c5));
+                  console_kv_text(qc, sizeof(qc), c5),
+                  console_kv_text(qm, sizeof(qm), KDRV_C5_RELEASE_MIN),
+                  fit);
 }
 
 /**
@@ -4309,14 +4344,14 @@ static void h_info(Console *me, const kcmd_t *c, const karg_val_t *v)
 
 /**
  * @brief The capability letters `exp` prints: d igital, m atrix, a dc, l p.
- * @param info The position, as khal_exp_info() reported it.
+ * @param info The pin, as khal_exp_info() reported it.
  * @param out  At least KCLI_EXP_CAPS_LEN bytes; filled and terminated.
  */
 static void exp_caps(const khal_exp_info_t *info, char *out)
 {
     size_t n = 0U;
 
-    /* Every position is digital and matrix-routed. */
+    /* Every pin is digital and matrix-routed. */
     out[n] = 'd';
     ++n;
     out[n] = 'm';
@@ -4355,9 +4390,9 @@ static const char *exp_mode_name(khal_exp_mode_t m)
 /** @brief How much of a loan tag a record carries. `ps`'s entries and
  *         `exp`'s lent row both clip to this. */
 #define KCLI_EXP_TAG_MAX  8U
-/** @brief The widest entry: `<pos>:<mode>:<tag>` plus its separator. */
+/** @brief The widest entry: `<io>:<mode>:<tag>` plus its separator. */
 #define KCLI_EXP_PS_ENTRY    (2U + 1U + 4U + 1U + KCLI_EXP_TAG_MAX + 1U)
-/** @brief Every position busy and lent, which is the worst this can be. */
+/** @brief Every pin busy and lent, which is the worst this can be. */
 #define KCLI_EXP_PS_LEN      ((KBSP_EXP_COUNT * KCLI_EXP_PS_ENTRY) + 1U)
 /* The tag cap bounds the worst case, which must fit one line: console_reply()
  * would cut a longer record mid-entry. */
@@ -4366,9 +4401,9 @@ _Static_assert((KCLI_EXP_PS_LEN + 2U + sizeof(">|exp="))
                "one ps expansion record, quoted, must fit inside one log line");
 
 /**
- * @brief `ps`: the header's busy positions, as ONE record or as none at all.
+ * @brief `ps`: the header's busy pins, as ONE record or as none at all.
  *
- * A free position contributes nothing and an all-free header prints no
+ * A free pin contributes nothing and an all-free header prints no
  * record: fourteen `free` entries would bury the two that matter.
  */
 static void ps_exp_record(void)
@@ -4378,11 +4413,11 @@ static void ps_exp_record(void)
     size_t used = 0U;
 
     list[0] = '\0';
-    for ( uint8_t pos = (uint8_t)KHAL_EXP_POS_MIN;
-         (uint8_t)KHAL_EXP_POS_MAX >= pos; ++pos )
+    for ( uint8_t io = (uint8_t)KHAL_EXP_IO_FIRST;
+         (uint8_t)KHAL_EXP_IO_LAST >= io; ++io )
     {
         khal_exp_info_t info;
-        khal_exp_info(pos, &info);
+        khal_exp_info(io, &info);
         if ( KHAL_EXP_FREE != info.mode )
         {
             const char *sep = "";
@@ -4398,12 +4433,12 @@ static void ps_exp_record(void)
                  * and may carry a space. */
                 (void)snprintf(tag, sizeof(tag), "%s", info.tag);
                 n = snprintf(&list[used], sizeof(list) - used, "%s%u:lent:%s",
-                             sep, (unsigned)pos, tag);
+                             sep, (unsigned)io, tag);
             }
             else
             {
                 n = snprintf(&list[used], sizeof(list) - used, "%s%u:%s",
-                             sep, (unsigned)pos, exp_mode_name(info.mode));
+                             sep, (unsigned)io, exp_mode_name(info.mode));
             }
             if ( (0 < n) && ((size_t)n < (sizeof(list) - used)) )
             {
@@ -4787,7 +4822,7 @@ static const char *exp_bus_name(kbsp_exp_bus_t bus)
 
 /**
  * @brief One `>|exp_ctrl` record per controller an app may take for J3, after
- *        the position rows: its kind, its number, and who holds it.
+ *        the pin rows: its kind, its number, and who holds it.
  */
 static void exp_ctrl_records(void)
 {
@@ -4815,7 +4850,7 @@ static void exp_ctrl_records(void)
 }
 
 /**
- * @brief exp: the expansion header's fourteen positions, or one of them.
+ * @brief exp: the expansion header's fourteen pins, or one of them.
  *
  * Synchronous: nothing in khal_exp blocks. With KBSP_RES_EXP held by another
  * owner, every write is refused naming it; with none, the first write claims
@@ -4827,20 +4862,20 @@ static void h_exp(Console *me, const kcmd_t *c, const karg_val_t *v)
 
     if ( !v[0].present )
     {
-        /* A write key with no position (`exp mode=out level=1`) is refused
-         * naming `pos`, not answered with the table and `>ok`. */
+        /* A write key with no pin (`exp mode=out level=1`) is refused
+         * naming `io`, not answered with the table and `>ok`. */
         if ( v[1].present || v[2].present || v[3].present || v[4].present
             || v[5].present )
         {
-            console_reply_err(KCLI_ERR_MISSING, "pos");
+            console_reply_err(KCLI_ERR_MISSING, "io");
             return;
         }
         /* The table. */
-        for ( uint8_t pos = (uint8_t)KHAL_EXP_POS_MIN;
-             (uint8_t)KHAL_EXP_POS_MAX >= pos; ++pos )
+        for ( uint8_t io = (uint8_t)KHAL_EXP_IO_FIRST;
+             (uint8_t)KHAL_EXP_IO_LAST >= io; ++io )
         {
             khal_exp_info_t info;
-            khal_exp_info(pos, &info);
+            khal_exp_info(io, &info);
             exp_caps(&info, caps);
             if ( KHAL_EXP_LENT == info.mode )
             {
@@ -4849,7 +4884,7 @@ static void h_exp(Console *me, const kcmd_t *c, const karg_val_t *v)
                 /* Clipped as ps_exp_record() clips it, and quoted: a
                  * tenant's tag is a string it chose. */
                 (void)snprintf(tag, sizeof(tag), "%s", info.tag);
-                console_reply(">|exp=%u gpio=%u caps=%s mode=lent tag=%s", (unsigned)pos,
+                console_reply(">|exp=%u gpio=%u caps=%s mode=lent tag=%s", (unsigned)io,
                       (unsigned)info.gpio, caps,
                       console_quote(qt, sizeof(qt), tag));
             }
@@ -4864,28 +4899,28 @@ static void h_exp(Console *me, const kcmd_t *c, const karg_val_t *v)
                  * number either: both print `?`, never stale zeros. */
                 if ( exp_may_convert(me) )
                 {
-                    read = (khal_exp_adc_read(pos, &raw, &mv, &cal) == KODE_OK);
+                    read = (khal_exp_adc_read(io, &raw, &mv, &cal) == KODE_OK);
                 }
                 if ( read )
                 {
                     console_reply(">|exp=%u gpio=%u caps=%s mode=adc raw=%u mv=%ld cal=%u",
-                          (unsigned)pos, (unsigned)info.gpio, caps,
+                          (unsigned)io, (unsigned)info.gpio, caps,
                           (unsigned)raw, (long)mv, (unsigned)cal);
                 }
                 else
                 {
                     console_reply(">|exp=%u gpio=%u caps=%s mode=adc raw=? mv=? cal=?",
-                          (unsigned)pos, (unsigned)info.gpio, caps);
+                          (unsigned)io, (unsigned)info.gpio, caps);
                 }
             }
             else
             {
                 unsigned level = 0U;
-                if ( khal_exp_level(pos) )
+                if ( khal_exp_level(io) )
                 {
                     level = 1U;
                 }
-                console_reply(">|exp=%u gpio=%u caps=%s mode=%s level=%u", (unsigned)pos,
+                console_reply(">|exp=%u gpio=%u caps=%s mode=%s level=%u", (unsigned)io,
                       (unsigned)info.gpio, caps, exp_mode_name(info.mode),
                       level);
             }
@@ -4915,7 +4950,7 @@ static void h_exp(Console *me, const kcmd_t *c, const karg_val_t *v)
         return;
     }
     {
-        uint8_t const pos = (uint8_t)v[0].u;
+        uint8_t const io = (uint8_t)v[0].u;
         /* The parser fills an absent key with zero rather than with its
          * printed default, so the two keys whose default is not zero are
          * applied here. `pull` and `level` want zero when they are absent -
@@ -4934,11 +4969,11 @@ static void h_exp(Console *me, const kcmd_t *c, const karg_val_t *v)
         }
         switch ( v[1].u )
         {
-            case 0U: rc = khal_exp_release(pos); break;
-            case 1U: rc = khal_exp_input(pos, (khal_gpio_pull_t)v[2].u); break;
-            case 2U: rc = khal_exp_output(pos, 0U != v[3].u); break;
-            case 3U: rc = khal_exp_adc(pos); break;
-            case 4U: rc = khal_exp_pwm(pos, hz, duty); break;
+            case 0U: rc = khal_exp_release(io); break;
+            case 1U: rc = khal_exp_input(io, (khal_gpio_pull_t)v[2].u); break;
+            case 2U: rc = khal_exp_output(io, 0U != v[3].u); break;
+            case 3U: rc = khal_exp_adc(io); break;
+            case 4U: rc = khal_exp_pwm(io, hz, duty); break;
             default: break;
         }
         if ( KODE_OK != rc )
@@ -4951,7 +4986,7 @@ static void h_exp(Console *me, const kcmd_t *c, const karg_val_t *v)
 }
 
 /**
- * @brief exp_help: what each position may become, and the grammar of the keys.
+ * @brief exp_help: what each pin may become, and the grammar of the keys.
  *
  * Read from kbsp's own table, so the listing follows the board. About
  * eighteen records, sent in one step.
@@ -4962,16 +4997,16 @@ static void h_exp_help(Console *me, const kcmd_t *c, const karg_val_t *v)
 
     (void)me; (void)c; (void)v;
 
-    for ( uint8_t pos = (uint8_t)KHAL_EXP_POS_MIN;
-         (uint8_t)KHAL_EXP_POS_MAX >= pos; ++pos )
+    for ( uint8_t io = (uint8_t)KHAL_EXP_IO_FIRST;
+         (uint8_t)KHAL_EXP_IO_LAST >= io; ++io )
     {
         khal_exp_info_t info;
         const char     *may  = "in,out,pwm";
         const char     *lent = "no";
 
-        khal_exp_info(pos, &info);
+        khal_exp_info(io, &info);
         exp_caps(&info, caps);
-        /* Every position does in, out and pwm; only the ADC channel varies. */
+        /* Every pin does in, out and pwm; only the ADC channel varies. */
         if ( info.adc )
         {
             may = "in,out,adc,pwm";
@@ -4980,13 +5015,13 @@ static void h_exp_help(Console *me, const kcmd_t *c, const karg_val_t *v)
         {
             lent = "yes";
         }
-        console_reply(">|exp=%u gpio=%u caps=%s may=%s lent=%s", (unsigned)pos,
+        console_reply(">|exp=%u gpio=%u caps=%s may=%s lent=%s", (unsigned)io,
               (unsigned)info.gpio, caps, may, lent);
     }
     /* The grammar, one record per mode, so a host parses keys, not prose.
-     * `syntax=` keeps them apart from the position rows. */
-    console_reply(">|syntax=exp pos=%u..%u mode=free|in|out|adc|pwm",
-          (unsigned)KHAL_EXP_POS_MIN, (unsigned)KHAL_EXP_POS_MAX);
+     * `syntax=` keeps them apart from the pin rows. */
+    console_reply(">|syntax=exp io=%u..%u mode=free|in|out|adc|pwm",
+          (unsigned)KHAL_EXP_IO_FIRST, (unsigned)KHAL_EXP_IO_LAST);
     console_reply(">|syntax=in pull=none|up|down");
     console_reply(">|syntax=out level=0|1");
     console_reply(">|syntax=pwm hz=%u..%u duty=0..%u",
@@ -6132,9 +6167,6 @@ static void payload_pump(Console *me)
 #define SHOT_ARG_DST    0U   /**< `dst`.                                    */
 #define SHOT_ARG_NAME   1U   /**< `name`.                                   */
 #define SHOT_ARG_TOKEN  2U   /**< `token`.                                  */
-#define SHOT_ARG_FPS    3U   /**< `fps`.                                    */
-#define SHOT_ARG_SECS   4U   /**< `secs`.                                   */
-#define SHOT_ARG_STOP   5U   /**< `stop`.                                   */
 #define SHOT_DST_FILE   1U   /**< `dst=file`.                               */
 #define SHOT_DST_HTTP   2U   /**< `dst=http`; the enum has it only when the
                               *   build has the upload.                     */
@@ -6142,34 +6174,10 @@ static void payload_pump(Console *me)
 #if CONFIG_KODEOS_SHOT_HTTP
 
 /**
- * @brief screenshot dst=http stop=on: ask AO_Net to end the running stream.
- *
- * A stop names nothing else: `token`, `fps`, `secs` and `name` with it, or
- * `stop=off`, are a bad value for `stop`. AO_Net answers at once, `>ok` when a
- * stream ended and an error when none was running.
- */
-static void shot_http_stop(Console *me, const kcmd_t *c, const karg_val_t *v)
-{
-    if ( (!v[SHOT_ARG_STOP].b) || v[SHOT_ARG_TOKEN].present
-        || v[SHOT_ARG_FPS].present || v[SHOT_ARG_SECS].present
-        || v[SHOT_ARG_NAME].present )
-    {
-        console_reply_err(KCLI_ERR_VALUE, "stop");
-    }
-    else
-    {
-        cmd_begin(me, KCLI_SHOT_HTTP, c->verb);
-        console_extend(KCLI_SHOT_HTTP_TIMEOUT_MS);
-        net_shot_stop_request(&me->super);
-    }
-}
-
-/**
  * @brief screenshot dst=http: check the order and hand it to AO_Net.
  *
  * Open to every source: the picture does not come down this wire. The token
- * is checked here too, so the caller gets a reason. `fps` or `secs` makes a
- * stream (the other takes its default); neither is one capture.
+ * is checked here too, so the caller gets a reason.
  */
 static void shot_http_order(Console *me, const kcmd_t *c, const karg_val_t *v)
 {
@@ -6187,25 +6195,9 @@ static void shot_http_order(Console *me, const kcmd_t *c, const karg_val_t *v)
     }
     else
     {
-        uint8_t  fps  = 0U;
-        uint16_t secs = 0U;
-
-        if ( v[SHOT_ARG_FPS].present || v[SHOT_ARG_SECS].present )
-        {
-            fps  = (uint8_t)KSHOT_FPS_DEFAULT;
-            secs = (uint16_t)KSHOT_SECS_DEFAULT;
-            if ( v[SHOT_ARG_FPS].present )
-            {
-                fps = (uint8_t)v[SHOT_ARG_FPS].u;
-            }
-            if ( v[SHOT_ARG_SECS].present )
-            {
-                secs = (uint16_t)v[SHOT_ARG_SECS].u;
-            }
-        }
         cmd_begin(me, KCLI_SHOT_HTTP, c->verb);
         console_extend(KCLI_SHOT_HTTP_TIMEOUT_MS);
-        net_shot_request(&me->super, v[SHOT_ARG_TOKEN].s, fps, secs);
+        net_shot_request(&me->super, v[SHOT_ARG_TOKEN].s);
     }
 }
 
@@ -6214,8 +6206,7 @@ static void shot_http_order(Console *me, const kcmd_t *c, const karg_val_t *v)
  *
  * One line a case, the spec's table: a capture taken is a record and `>ok`, a
  * refusal is a record carrying the server's code and then the error, and the
- * rest are errors on their own. A stream is accepted here, not finished: its
- * record is the rate and length AO_Net will use.
+ * rest are errors on their own.
  *
  * @param r The answer. Its id is read as a text that may lack a terminator.
  */
@@ -6252,17 +6243,6 @@ static void shot_http_answer(NetShotRspEvt const *r)
         case (uint8_t)KSHOT_R_CHANNEL:
             console_reply_err(KCLI_ERR_REJECT, "channel");
             break;
-        case (uint8_t)KSHOT_R_STREAM:
-            console_reply(">|screenshot dst=http mode=stream fps=%u secs=%u",
-                  (unsigned)r->fps, (unsigned)r->secs);
-            console_reply(">ok");
-            break;
-        case (uint8_t)KSHOT_R_STOPPED:
-            console_reply(">ok");
-            break;
-        case (uint8_t)KSHOT_R_NO_STREAM:
-            console_reply_err(KCLI_ERR_REJECT, "stream");
-            break;
         default:
             console_reply_err(KCLI_ERR_REJECT, "http");
             break;
@@ -6276,8 +6256,7 @@ static void shot_http_answer(NetShotRspEvt const *r)
  *
  * `dst=console` and `dst=file` first freeze a copy of the panel; the in-flight
  * kind says which runs. `dst=http` asks AO_Net, which gets a JPEG itself.
- * `token`, `fps`, `secs` and `stop` belong to `dst=http` alone; `stop=on` ends
- * the running stream.
+ * `token` belongs to `dst=http` alone.
  */
 static void h_screenshot(Console *me, const kcmd_t *c, const karg_val_t *v)
 {
@@ -6290,28 +6269,10 @@ static void h_screenshot(Console *me, const kcmd_t *c, const karg_val_t *v)
     bool const to_http = false;
 #endif
 
-    if ( !to_http )
+    if ( (!to_http) && v[SHOT_ARG_TOKEN].present )
     {
-        if ( v[SHOT_ARG_TOKEN].present )
-        {
-            console_reply_err(KCLI_ERR_VALUE, "token");
-            return;
-        }
-        if ( v[SHOT_ARG_FPS].present )
-        {
-            console_reply_err(KCLI_ERR_VALUE, "fps");
-            return;
-        }
-        if ( v[SHOT_ARG_SECS].present )
-        {
-            console_reply_err(KCLI_ERR_VALUE, "secs");
-            return;
-        }
-        if ( v[SHOT_ARG_STOP].present )
-        {
-            console_reply_err(KCLI_ERR_VALUE, "stop");
-            return;
-        }
+        console_reply_err(KCLI_ERR_VALUE, "token");
+        return;
     }
 #if CONFIG_KODEOS_SHOT_HTTP
     if ( to_http )
@@ -6320,14 +6281,7 @@ static void h_screenshot(Console *me, const kcmd_t *c, const karg_val_t *v)
         {
             return;
         }
-        if ( v[SHOT_ARG_STOP].present )
-        {
-            shot_http_stop(me, c, v);
-        }
-        else
-        {
-            shot_http_order(me, c, v);
-        }
+        shot_http_order(me, c, v);
         return;
     }
 #endif
@@ -6749,12 +6703,12 @@ _Static_assert((int)KHAL_GPIO_PULL_NONE == 0, "EN_EXP_PULL[0] is none");
 _Static_assert((int)KHAL_GPIO_PULL_UP   == 1, "EN_EXP_PULL[1] is up");
 _Static_assert((int)KHAL_GPIO_PULL_DOWN == 2, "EN_EXP_PULL[2] is down");
 
-/* `exp [pos= mode= pull= level= hz= duty=]`. No keys prints the table; a
- * `pos` with a `mode` acts on one position. `pull` goes with `mode=in`,
+/* `exp [io= mode= pull= level= hz= duty=]`. No keys prints the table; a
+ * `io` with a `mode` acts on one pin. `pull` goes with `mode=in`,
  * `level` with `mode=out`, `hz`/`duty` with `mode=pwm`. */
 static const karg_spec_t A_EXP[] = {
-    { .key = "pos",   .required = false, .type = KARG_UINT,
-      .min = KHAL_EXP_POS_MIN, .max = KHAL_EXP_POS_MAX },
+    { .key = "io",   .required = false, .type = KARG_UINT,
+      .min = KHAL_EXP_IO_FIRST, .max = KHAL_EXP_IO_LAST },
     { .key = "mode",  .required = false, .type = KARG_ENUM,
       .enums = EN_EXP_MODE,
       .n_enums = (uint8_t)(sizeof(EN_EXP_MODE) / sizeof(EN_EXP_MODE[0])) },
@@ -6839,9 +6793,9 @@ static const char *const EN_SHOT_DST[] = {
     "http",
 #endif
 };
-/* The positions are SHOT_ARG_*'s. `token`, `fps`, `secs` and `stop` are
- * `dst=http`'s: every other destination refuses them, and a build without the
- * upload has no `http` to give them a meaning. */
+/* The positions are SHOT_ARG_*'s. `token` is `dst=http`'s: every other
+ * destination refuses it, and a build without the upload has no `http` to give
+ * it a meaning. */
 static const karg_spec_t A_SHOT[] = {
     { .key = "dst", .required = false, .type = KARG_ENUM,
       .enums = EN_SHOT_DST,
@@ -6850,11 +6804,6 @@ static const karg_spec_t A_SHOT[] = {
     { .key = "name", .required = false, .type = KARG_STRING,
       .def = "shot.bmp" },
     { .key = "token", .required = false, .type = KARG_STRING },
-    { .key = "fps", .required = false, .type = KARG_UINT,
-      .min = 1U, .max = KSHOT_FPS_MAX },
-    { .key = "secs", .required = false, .type = KARG_UINT,
-      .min = 1U, .max = KSHOT_SECS_MAX },
-    { .key = "stop", .required = false, .type = KARG_BOOL },
 };
 /* `install src= dst= [run=] [size= crc32=] [name=]`. `size`, `crc32` and
  * `name` are optional to the parser: h_install requires or refuses them by
@@ -6989,7 +6938,7 @@ static const kcmd_t CMDS[] = {
     { "file_put",   A_FILE_PUT,  3U, h_file_put   },
     { "file_get",   A_NAME,      1U, h_file_get   },
     { "file_sha",   A_NAME,      1U, h_file_sha   },
-    { "screenshot", A_SHOT,      6U, h_screenshot },
+    { "screenshot", A_SHOT,      3U, h_screenshot },
     { "install",    A_INSTALL,   6U, h_install    },
     { "appdata_ls",   NULL,      0U, h_appdata_ls   },
     { "appdata_info", A_NAME,    1U, h_appdata_info },
@@ -7475,6 +7424,7 @@ static QState Console_initial(Console * const me, void const * const par)
     QActive_subscribe(&me->super, WIFI_SCAN_AGAIN_SIG);
     QActive_subscribe(&me->super, WIFI_SAVED_ENTRY_SIG);
     QActive_subscribe(&me->super, WIFI_SAVED_END_SIG);
+    QActive_subscribe(&me->super, WIFI_FORGET_SIG);
 #endif
 #if CONFIG_KODEOS_BLE
     QActive_subscribe(&me->super, BLE_STATE_SIG);
@@ -7544,15 +7494,22 @@ static QState console_own(Console * const me, QEvt const * const e)
             if ( (uint8_t)KCLI_FS_LIST == me->inflight )
             {
                 /* sd_ls's record plus `type=`. Only a path listing knows
-                 * directories: the medium walk sets is_dir false. */
+                 * directories: the medium walk sets is_dir false. A name
+                 * longer than an entry holds ends the record with `cut=yes`:
+                 * no path reaches the entry by the name printed. */
                 const char *type = "file";
+                const char *cut  = "";
                 if ( en->is_dir )
                 {
                     type = "dir";
                 }
-                console_reply(">|name=%s type=%s size=%lu medium=%s",
+                if ( en->name_cut )
+                {
+                    cut = " cut=yes";
+                }
+                console_reply(">|name=%s type=%s size=%lu medium=%s%s",
                       console_quote(qn, sizeof(qn), en->name), type,
-                      (unsigned long)en->size, medium);
+                      (unsigned long)en->size, medium, cut);
             }
             else if ( ((uint8_t)KCLI_APPDATA_LS == me->inflight)
                      || ((uint8_t)KCLI_APPDATA_INFO == me->inflight) )

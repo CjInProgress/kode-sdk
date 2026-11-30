@@ -6,7 +6,7 @@
 #ifndef KQP_CONFIG_H_
 #define KQP_CONFIG_H_
 
-#include "sdkconfig.h"   /* CONFIG_KODE_SCHEDULER, CONFIG_KODE_TEST_DOT: whether KODE_PRIO_USER_HIGH and _LOW exist */
+#include "sdkconfig.h"   /* CONFIG_KODE_SCHEDULER, CONFIG_KODE_TEST_DOT: whether KODE_PRIO_USER_HIGH and _LOW exist; CONFIG_KODEOS_DUMP_HTTP: the fault report's margin */
 
 
 /* ---- Priorities ---------------------------------------------------------
@@ -249,7 +249,7 @@
 #define KODE_TEST_DOT_POOL_MARGIN   8U      /**< Blocks a record leaves free in its pool, for everybody else's events. */
 #define KODE_TEST_DOT_WORKER_STACK  16384U  /**< The worker's stack, in PSRAM: the analysis and the JPEG encoder run on it. */
 #define KODE_TEST_DOT_WORKER_DEPTH  2U      /**< Jobs the worker holds besides the one running. */
-#define KODE_TEST_DOT_RAIL_MS       45000U  /**< The longest the wake waits for J3's rail: a Wi-Fi sweep can hold the C5 ~40 s. */
+#define KODE_TEST_DOT_RAIL_MS       45000U  /**< The longest the wake waits for J3's rail, which waits for a Wi-Fi sweep that holds the C5. */
 #define KODE_TEST_DOT_PROBE_MS      2000U   /**< The camera's probe on J3: it answers in well under a second when it is there. */
 #define KODE_TEST_DOT_CHECK_MARGIN_MS 3000U /**< What the fixture check adds to the rail and the probe: the station's I2C and the posts. */
 /** @brief The longest the fixture check takes: the rail, the probe and the margin. */
@@ -270,7 +270,7 @@
 #define KODE_TEST_DOT_RADIO_MS      (KODE_RADIO_PROBE_MS + KODE_TEST_DOT_RADIO_QUEUE_MS)
 /** @brief A whole Wi-Fi sweep at its bound: KDRV_WIFI_SCAN_TIMEOUT_MS, checked
  *         between steps, plus the last step's KDRV_WIFI_SCAN_STEP_TIMEOUT_MS
- *         (test_dot_ao.c asserts both). One sweep measures ~36 s. */
+ *         (test_dot_ao.c asserts both). */
 #define KODE_TEST_DOT_SWEEP_MS      102000U
 #define KODE_TEST_DOT_DISCOVER_MARGIN_MS 5000U /**< What the discovery's bound adds to its parts: the posts and the card's RPCs. */
 /**
@@ -639,9 +639,9 @@ _Static_assert(KODE_PRIO_STANDARD_READER > KODE_PRIO_USER_GUI, "the background r
  *         advertiser at a 100 ms interval several times. */
 #define KODE_BLE_SCAN_MIN_MS    500U
 
-/** @brief The longest: under the radio worker's longest job, a dual-band
- *         Wi-Fi sweep of about 38 s, so a scan never holds the link longer
- *         than one already does. */
+/** @brief The longest: under the bound of the radio worker's longest job, a
+ *         dual-band Wi-Fi sweep (KDRV_WIFI_SCAN_TIMEOUT_MS), so a scan never
+ *         holds the link longer than one may. */
 #define KODE_BLE_SCAN_MAX_MS    30000U
 
 /** @brief After AO_Radio tells of a pairing refused with no code, how long it
@@ -688,8 +688,8 @@ _Static_assert(KODE_PRIO_STANDARD_READER > KODE_PRIO_USER_GUI, "the background r
  * The client keeps trying underneath - what expires here is the *answer*, so
  * a console command closes instead of hanging on an unreachable host. */
 #define KODE_MQTT_CONNECT_MS 15000U
-/** @brief How long one of kdrv_net's six jobs (ping, GET, POST, datagram,
- *         MQTT start and stop) may be with AO_Net's worker before its guard
+/** @brief How long a job of AO_Net's first worker, any of kdrv_net's
+ *         (kdrv_net_job_t) or an app's ask, may be with it before its guard
  *         fires: past the longest honest one, a ten-echo ping or a TLS GET
  *         against a slow server. The point past which the worker is wedged
  *         rather than working. */
@@ -1154,7 +1154,7 @@ _Static_assert((KODE_LEAVE_LOG_MS + KODE_LEAVE_NET_MS + KODE_LEAVE_RADIO_MS)
  * kqp cannot include kdrv, so the figure is repeated under its own name and
  * kdrv_radio.c names this one back), the snapshot (a handful of RPCs), the
  * WiFi scan (kdrv_wifi sweeps the air in seven steps under a whole-sweep
- * budget of KDRV_WIFI_SCAN_TIMEOUT_MS; 38 s measured on this board), and the
+ * budget of KDRV_WIFI_SCAN_TIMEOUT_MS), and the
  * BLE step (the controller's handshake, then KODE_BLE_SCAN_MS of listening).
  * Plus the five seconds every row gets. Long, and honestly so: a row that
  * could be timed out underneath a scan that is still running would report
@@ -1204,11 +1204,13 @@ _Static_assert((KODE_LEAVE_LOG_MS + KODE_LEAVE_NET_MS + KODE_LEAVE_RADIO_MS)
 /** @brief How long AO_Ir holds a request with no budget of its own - a NEC
  *         frame, the row - for the C5 link: a bring-up's wait for the C5. */
 #define KODE_IR_LINK_WAIT_MS      KODE_C5_TEST_LINK_MS
-/** @brief The row with the link down: its wait for the link, then the row. */
+/** @brief One attempt's wait for the C5's word on its frame: KDRV_IR_SENT_MS,
+ *         which ir_ao.c asserts it is. */
+#define KODE_IR_TEST_SENT_MS     2500U
+/** @brief The row with the link down: its wait for the link, the probe, then
+ *         every attempt's wait for the C5's word and for its echo. */
 #define KODE_IR_TEST_BUDGET_MS    (KODE_IR_LINK_WAIT_MS + KODE_IR_TEST_PROBE_MS \
-                                   + (KODE_IR_TEST_TRIES * KODE_IR_TEST_ECHO_MS))
-_Static_assert(KODE_IR_TEST_BUDGET_MS > (KODE_IR_LINK_WAIT_MS + (KODE_IR_TEST_TRIES * KODE_IR_TEST_ECHO_MS)),
-               "the IR row's budget covers a bring-up of the link and every attempt");
+                                   + (KODE_IR_TEST_TRIES * (KODE_IR_TEST_SENT_MS + KODE_IR_TEST_ECHO_MS)))
 
 /* ---- AO_Ir's calls to the C5 ----------------------------------------------
  * A frame, a line reading and an arm are requests over the link, run by
@@ -1673,22 +1675,19 @@ _Static_assert(KODE_MAG_TEST_WAIT_MS < KODE_MAG_TEST_BUDGET_MS,
 
 /* ---- Echo suppression -----------------------------------------------------
  * The receiver hears the emitter, so every frame this board sends comes back
- * a few milliseconds later. AO_Ir stays deaf for the frame's own duration -
- * which it measures from the symbols it is about to send, 52 ms for a typical
- * NEC frame and 86 ms for one of all ones - plus this tail.
+ * as a capture. A send returns once the C5 says the frame has ended, and AO_Ir
+ * then stays deaf for this tail. A send the C5 said nothing of may have gone
+ * out as late as that moment: AO_Ir stays deaf for the frame's own duration,
+ * measured from its symbols, plus this tail.
  *
- * The tail is not slack. A capture is not delivered when the last mark ends:
- * the receive channel calls a frame over only after the line has been idle
- * for its inter-frame gap, which is 12 ms on this channel (IR_RX_MAX_NS in
- * kdrv_ir.c), and the interrupt's event then has to reach the AO. 30 ms is
- * that 12, plus the 10 ms the QP tick itself is worth, plus room for a step
- * that was preempted. Longer would start eating real frames from a real
- * remote; shorter publishes the board's own keypresses back to the app that
- * pressed them.
+ * The tail is not slack. The C5's receive channel calls a frame over after
+ * 12 ms of idle line, inside the frame's own closing space (32.8 ms, which
+ * the C5 waits out before it says the frame ended), and its capture goes out
+ * on the same task right after that word: one more trip over the link, and
+ * the step that reaches the AO. Longer would start eating real frames from a
+ * real remote; shorter publishes the board's own keypresses back to the app
+ * that pressed them.
  */
-/* The block is on the C5: the capture comes home behind the frame's own
- * closing space (32.8 ms, which the C5 waits out before it reports anything)
- * and two trips over the link. */
 #define KODE_IR_ECHO_TAIL_MS      120U
 
 /**
@@ -2017,6 +2016,12 @@ _Static_assert(KQP_FRAMES_POOL_MARGIN < KQP_MEDIUM_POOL_COUNT,
                "a frame leaves some of the medium tier free, and the tier has more than that");
 #define KQP_HEARD_MARGIN        4U    /**< The fewest slots a BLE advertisement leaves free in its asker's queue, which is half of it when that is more: room for its own traffic and the answer to a stop. */
 #define KQP_HEARD_ANSWER_MARGIN 0U    /**< Slots a BLE advertisement stream's answer leaves free: 0 only asks that there be one. */
+#if CONFIG_KODEOS_DUMP_HTTP
+#define KQP_DUMP_ANSWER_MARGIN  0U    /**< Slots a fault report's answer leaves free in its asker's queue: 0 only asks that there be one; an answer with no room is lost, and the asker's own guard ends its wait. */
+#endif
+#if CONFIG_KODEOS_MIRROR_HTTP
+#define KQP_MIRROR_ANSWER_MARGIN 0U   /**< Slots a mirror's answer leaves free in its asker's queue: 0 only asks that there be one; an answer with no room is lost, and the asker's own guard ends its wait. */
+#endif
 #define KQP_HEARD_POOL_MARGIN   16U   /**< Blocks a BLE advertisement (the medium tier) leaves free in its tier, for every other AO's events; kqp.c pins the event to its tier. */
 _Static_assert(KQP_HEARD_MARGIN > 0U,
                "an advertisement leaves some of its asker's queue free for the answer to a stop");

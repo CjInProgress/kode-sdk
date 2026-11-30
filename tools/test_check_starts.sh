@@ -47,13 +47,13 @@ check() {   # check <name> <expected_exit> [<text expected in the output> [<opti
     shift 3 2>/dev/null || shift $#
     out="$(NM="$nm_tool" tools/check_starts.sh "$work/$name" "$@" 2>&1)"
     rc=$?
-    if printf '%s' "$out" | grep -q 'check_starts.sh: line'; then
+    if grep -q 'check_starts.sh: line' <<<"$out"; then
         printf 'FAIL  %s  the script tripped over its own input:\n%s\n' "$name" "$out"
         fail=1
     elif [ "$rc" -ne "$expected_exit" ]; then
         printf 'FAIL  %s  expected exit %s, got %s\n%s\n' "$name" "$expected_exit" "$rc" "$out"
         fail=1
-    elif [ -n "$expected_text" ] && ! printf '%s' "$out" | grep -qF -- "$expected_text"; then
+    elif [ -n "$expected_text" ] && ! grep -qF -- "$expected_text" <<<"$out"; then
         printf 'FAIL  %s  expected the output to say %q, got:\n%s\n' "$name" "$expected_text" "$out"
         fail=1
     else
@@ -111,12 +111,27 @@ archive dep_haptic kaos \
 archive dep_haptic kode_sys "$SYS_OK"
 check dep_haptic 1 "AO_Haptic (haptic_ao"
 
+# The panel's bring-up powers the touch controller and releases the reset line
+# the two share: an AO_Touch that names nothing of AO_Display fails, and one
+# that subscribes through AO_Display's door passes.
+archive dep_touch kaos \
+    'touch_ao=void *const AO_Touch = 0; void kaos_touch_start(void) {}' \
+    'display_ao=void *const AO_Display = 0; void kaos_display_start(void) {} void display_state_subscribe(void) {}'
+archive dep_touch kode_sys "$SYS_OK"
+check dep_touch 1 "AO_Touch (touch_ao"
+
+archive dep_touch_ok kaos \
+    'touch_ao=void display_state_subscribe(void); void *const AO_Touch = 0; void kaos_touch_start(void) { display_state_subscribe(); }' \
+    'display_ao=void *const AO_Display = 0; void kaos_display_start(void) {} void display_state_subscribe(void) {}'
+archive dep_touch_ok kode_sys "$SYS_OK"
+check dep_touch_ok 0 "starts: 2 Active Objects"
+
 # Only where nm tells a weak reference from a strong one, as GNU nm on ELF
 # does ("w"); Mach-O's prints both as "U", so the case skips there.
 printf '__attribute__((weak)) void probe(void); void f(void) { if (probe) { probe(); } }\n' \
     > "$work/weak_probe.c"
 "$cc_tool" -c -o "$work/weak_probe.o" "$work/weak_probe.c" || exit 1
-if "$nm_tool" "$work/weak_probe.o" | grep -q ' w '; then
+if grep -q ' w ' <<<"$("$nm_tool" "$work/weak_probe.o")"; then
     archive dep_weak kaos \
         'audio_ao=__attribute__((weak)) void radio_amp_request(int on); void *const AO_Audio = 0; void kaos_audio_start(void) { if (radio_amp_request) { radio_amp_request(1); } }' \
         'radio_ao=void *const AO_Radio = 0; void kaos_radio_start(void) {} void radio_amp_request(int on) { (void)on; }'
@@ -132,6 +147,12 @@ archive door kaos \
     'touch_door=void touch_subscribe(void) {}'
 archive door kode_sys "$SYS_OK"
 check door 1 "touch_subscribe is in touch_door"
+
+archive door_display kaos \
+    'display_ao=void *const AO_Display = 0; void kaos_display_start(void) {}' \
+    'display_door=void display_state_subscribe(void) {}'
+archive door_display kode_sys "$SYS_OK"
+check door_display 1 "display_state_subscribe is in display_door"
 
 # ---- the image's promises ------------------------------------------------------
 # image <case> <source>: the "image" the promises read; an object is all nm needs.
@@ -193,7 +214,7 @@ image os_noinit "$OS_IMAGE"
 role os_noinit OS
 check os_noinit 1 "no object defines kode_init" --all
 
-if "$nm_tool" "$work/weak_probe.o" | grep -q ' w '; then
+if grep -q ' w ' <<<"$("$nm_tool" "$work/weak_probe.o")"; then
     archive os_weak kaos "${OS_KAOS[@]}"
     archive os_weak kode_sys "$SYS_OK" \
         'kode_sys=__attribute__((weak)) void kaos_radio_start(void); void kaos_ledmgr_start(void); void kode_sys_ir_init(void); void (*const rows[])(void) = { kaos_radio_start, kaos_ledmgr_start, kode_sys_ir_init }; void kode_init(void) {}'

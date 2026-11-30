@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "kode_defs.h"
+#include "sdkconfig.h"   /* CONFIG_KODEOS_DUMP_HTTP: how large a PUT's body may be */
 
 #ifdef __cplusplus
 extern "C" {
@@ -57,9 +58,17 @@ extern "C" {
  *  rounds together, waiting for bytes that do not come. AO_Net's guard on the
  *  read job is this plus a margin. */
 #define KDRV_NET_STREAM_READ_MAX_MS  20000U
-/** Body bytes one HTTP_PUT job can send: a JPEG of the glass. */
-/* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c alone, no twin */
+#if CONFIG_KODEOS_DUMP_HTTP
+/** Body bytes one HTTP_PUT job can send: a core dump whole and a JPEG of the
+ *  glass (AO_Net asserts it holds KDRV_COREDUMP_MAX and KSHOT_JPEG_CAP). */
+/* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c and by AO_Net's asserts against KDRV_COREDUMP_MAX and KSHOT_JPEG_CAP */
+#define KDRV_NET_PUT_MAX      (128U * 1024U)
+#else
+/** Body bytes one HTTP_PUT job can send: a JPEG of the glass (AO_Net asserts
+ *  it holds KSHOT_JPEG_CAP, which kaos.h owns and this header cannot see). */
+/* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c and by AO_Net's assert against KSHOT_JPEG_CAP */
 #define KDRV_NET_PUT_MAX      (64U * 1024U)
+#endif
 /** A PUT's URL, terminator included: the Kode channel's upload link carries a
  *  token in its path, so it does not fit the console-sized KDRV_NET_URL_MAX.
  *  It holds the longest link the api may name (128) and the longest token
@@ -67,12 +76,26 @@ extern "C" {
 /* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c and AO_Net, no twin */
 #define KDRV_NET_PUT_URL_MAX  260U
 /** The Authorization header's value, terminator included: "Bearer " and a JWT
- *  of up to 511 characters (the Kode channel's measures 379). */
+ *  of up to 512 characters (the Kode channel's measures 379). */
 /* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c alone, no twin */
 #define KDRV_NET_AUTH_MAX     520U
-/** A PUT's content type, terminator included. */
+/** A PUT's or a feed's content type, terminator included. */
 /* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c alone, no twin */
-#define KDRV_NET_PUT_TYPE_MAX  32U
+#define KDRV_NET_PUT_TYPE_MAX  64U
+/** What a part's head and tail may add to its body: the room the PUT's buffer,
+ *  which is the part's too, has past KDRV_NET_PUT_MAX. */
+/* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c and by AO_Net's assert against a part's head and tail */
+#define KDRV_NET_FEED_EXTRA_MAX  96U
+/** The most one of the feed's three jobs waits on the network altogether: each
+ *  wait is given what is left, on the client and on its socket, and AO_Net's
+ *  guard on the job is past it. What ESP-IDF's client does not let it bound: in
+ *  FEED_OPEN the name's lookup, and the connection's TCP and TLS steps, which
+ *  wait this long each; in FEED_PART an answer's headers that come a few bytes
+ *  at a time, an answer that never reads as headers for as long as its bytes
+ *  come, and a socket with room but no memory to send with; in all three the
+ *  client's own events, which wait on a default event loop that is full. */
+/* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c and by AO_Net's assert against KODE_NET_GUARD_MS */
+#define KDRV_NET_FEED_TIMEOUT_MS  15000U
 
 /* ---- The one-shots (blocking, reentrant, never from an AO) -------------- */
 
@@ -354,16 +377,34 @@ typedef enum {
                                 *   stored to req.url; the answer lands where
                                 *   GET's does.                             */
     KDRV_NET_JOB_HTTP_PUT,     /**< PUT what kdrv_net_http_put_prepare()
-                                *   stored; req.keep leaves the connection open
-                                *   for the next PUT to the same URL. The
-                                *   answer lands where GET's does.            */
-    KDRV_NET_JOB_HTTP_CLOSE,   /**< Close the connection a kept PUT left open;
-                                *   answers with status 0 and
-                                *   KODE_OK, also when nothing was open.      */
+                                *   stored. The answer lands where GET's
+                                *   does.                                     */
     KDRV_NET_JOB_UDP_SEND,     /**< req.data to req.host:req.port.          */
     KDRV_NET_JOB_MQTT_START,   /**< Create and start the client on req.uri,
                                 *   with the session if one is set.        */
     KDRV_NET_JOB_MQTT_STOP,    /**< Stop and destroy it.                    */
+    KDRV_NET_JOB_FEED_OPEN,    /**< Open the request kdrv_net_feed_prepare()
+                                *   named, its body to come in parts. The
+                                *   server's answer is not waited for.
+                                *   KODE_DENIED: one is open, and stays so;
+                                *   KODE_ERROR: nothing was prepared, or it
+                                *   could not be opened.                     */
+    KDRV_NET_JOB_FEED_PART,    /**< Write what kdrv_net_feed_part() stored
+                                *   into the open request. KODE_OK with a
+                                *   status of 0 (kdrv_net_http_result()): it
+                                *   is written; KODE_OK with any other: the
+                                *   server answered, which ends the request
+                                *   (a 1xx is no answer);
+                                *   KODE_ERROR: the connection failed, the
+                                *   request was over or not open, or no part
+                                *   was there;
+                                *   KODE_NO_RESOURCES: no result table, and
+                                *   nothing was written.                     */
+    KDRV_NET_JOB_FEED_CLOSE    /**< End the request and let go of it, and of
+                                *   what was stored for it: KODE_OK, also
+                                *   when none is open. Waits a second to
+                                *   write the request's end and another to
+                                *   close the socket at most.                */
 } kdrv_net_job_t;
 
 /** @brief One job, carrying copies of everything it needs (kodeOS rule 7). */
@@ -378,8 +419,6 @@ typedef struct {
     char           uri[KDRV_MQTT_URI_MAX];   /**< MQTT_START.               */
     char           user[KDRV_MQTT_USER_MAX];
     char           pass[KDRV_MQTT_PASS_MAX];
-    bool           keep;                     /**< HTTP_PUT: leave the handle
-                                              *   open after the answer.     */
 } kdrv_net_req_t;
 
 /**
@@ -456,10 +495,12 @@ void kdrv_net_http_result(kdrv_net_http_result_t *out);
 uint32_t kdrv_net_http_body(uint32_t off, uint8_t *dst, uint32_t cap);
 
 /**
- * @brief Wipe the kept body of the last HTTP job, once its reader has it.
+ * @brief Wipe the kept body of the last HTTP job, once its reader has it,
+ *        and a PUT prepared whose job never ran. What the feed stored stays.
  *
- * A body can carry a token; it does not wait in the driver for the next job.
- * A running job writes the body itself, so this is not safe while one runs.
+ * A body can carry a token, and a PUT's body a core dump; neither waits in the
+ * driver for the next job. A running job writes the body itself and reads the
+ * PUT's, so this is not safe while one runs.
  * Called by AO_Net only while no job is in flight, because it knows when its
  * worker is idle.
  */
@@ -492,12 +533,16 @@ kode_status_t kdrv_net_http_post_body(const char *json, size_t len);
  * @brief Store everything the next HTTP_PUT job sends.
  *
  * Like the POST body, none of it travels in the job. All five are copied into
- * buffers this driver owns (PSRAM, taken on the first call, never freed) and
- * stay until the next call replaces them - except the bearer, which the job
- * wipes once it is done, so every PUT needs its own call. The PUT sends the
- * body as is, with `Content-Type: <content_type>` and `Authorization: Bearer
- * <bearer>`, follows no redirect, and never logs @p url's path (the host
- * alone, see kdrv_net_url_host()). The answer lands where GET's does.
+ * buffers this driver owns (PSRAM, taken on the first call, never freed).
+ * The job wipes the body, the URL and the bearer once it is done, whatever it
+ * came to, and kdrv_net_http_forget() wipes them when no job ran: every PUT
+ * needs its own call, and no copy of a body (a core dump among them) waits in
+ * PSRAM. The buffers are the feed's too, and hold what was stored last: the
+ * job of what it replaced answers KODE_ERROR and sends nothing. The PUT
+ * sends the body as is, with `Content-Type: <content_type>` and
+ * `Authorization: Bearer <bearer>`, follows no redirect, and never logs
+ * @p url's path (the host alone, see kdrv_net_url_host()). The answer lands
+ * where GET's does.
  *
  * The driver keeps no record of a job running: the caller (AO_Net) calls this
  * only while its worker is idle, because the buffers could be the ones a job
@@ -518,6 +563,54 @@ kode_status_t kdrv_net_http_post_body(const char *json, size_t len);
 kode_status_t kdrv_net_http_put_prepare(const char *url, const uint8_t *body,
                                         size_t len, const char *content_type,
                                         const char *bearer);
+
+/**
+ * @brief Store what the next FEED_OPEN job opens: one POST whose body is
+ *        written part by part.
+ *
+ * All three are copied into a PUT's buffers, and the rules are its rules: only
+ * while AO_Net's worker is idle, no redirect followed, @p url's path in no log
+ * line, and what was stored last is what is there. FEED_OPEN wipes them, whatever
+ * it came to. ESP-IDF's client log is held quiet from FEED_OPEN to FEED_CLOSE.
+ *
+ * @param url          `https://` target, at most KDRV_NET_PUT_URL_MAX - 1
+ *                     characters.
+ * @param content_type Value of the Content-Type header, shorter than
+ *                     KDRV_NET_PUT_TYPE_MAX.
+ * @param bearer       The token alone, without "Bearer ". Non-empty, shorter
+ *                     than KDRV_NET_AUTH_MAX - 7.
+ * @return KODE_OK: a FEED_CLOSE job is owed, whether FEED_OPEN runs or not.
+ *         KODE_ERROR when an argument is NULL, empty or past its limit, or
+ *         @p url is not `https://`; KODE_NO_RESOURCES when PSRAM cannot give
+ *         the room.
+ */
+kode_status_t kdrv_net_feed_prepare(const char *url, const char *content_type,
+                                    const char *bearer);
+
+/**
+ * @brief Store the part the next FEED_PART job writes: head, body and tail, in
+ *        that order and as they are.
+ *
+ * All three are copied: they may go the moment this returns. Only while
+ * AO_Net's worker is idle. They go into a PUT's buffers, which hold what was
+ * stored last: a part a PUT replaced is KODE_ERROR for FEED_PART, which writes
+ * nothing then and leaves the request as it was. FEED_PART and FEED_CLOSE wipe
+ * the part. Whether a request is open is FEED_PART's to say.
+ *
+ * @param head     Bytes before the body.
+ * @param head_len How many.
+ * @param body     The body.
+ * @param len      How many; at least 1. All three together fit in
+ *                 KDRV_NET_PUT_MAX + KDRV_NET_FEED_EXTRA_MAX.
+ * @param tail     Bytes after the body.
+ * @param tail_len How many.
+ * @return KODE_OK; KODE_ERROR when an argument is NULL, @p len is 0 or the
+ *         part does not fit; KODE_NO_RESOURCES when PSRAM cannot give the
+ *         room.
+ */
+kode_status_t kdrv_net_feed_part(const char *head, size_t head_len,
+                                 const uint8_t *body, size_t len,
+                                 const char *tail, size_t tail_len);
 
 /**
  * @brief The host of @p url, for a log line that must not carry its path.

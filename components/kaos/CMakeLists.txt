@@ -179,6 +179,10 @@ if(CONFIG_KODEOS_RADIO)
             # sent, the verdict on an error and the back-off. Pure, so the
             # host suite compiles it on its own.
             list(APPEND srcs "net/src/net_channel.c")
+            # The mirror over HTTP's decisions, pure as well.
+            if(CONFIG_KODEOS_MIRROR_HTTP)
+                list(APPEND srcs "net/src/net_mirror.c")
+            endif()
             if(CONFIG_KODEOS_CONSOLE)
                 list(APPEND srcs "net/src/net_verbs.c")
             endif()

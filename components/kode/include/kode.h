@@ -40,9 +40,18 @@ extern "C" {
  * @brief Why this task's last kode.h call failed.
  *
  * A failed call sets it, a successful one clears it. Valid until the task's
- * next kode.h call.
+ * next kode.h call, which may take it as an argument:
+ * `kode_print("no file: %s", kode_error())` prints the reason.
  *
- * kode.h is for tasks: a call from an ISR or an Active Object is refused, and this says why.
+ * The first unknown name of each kind (a button, an axis, a vibration, an
+ * event...) is also written to the log as a warning, once per boot.
+ *
+ * kode.h is for tasks. A call from an interrupt returns its failure value at
+ * once and does nothing, and the log says so once per boot; a call from an
+ * Active Object is refused, and this says why. Calls that only read are not
+ * checked: this one, kode_http_status(), kode_rgb(), kode_ble_hid_ready() and
+ * the event names, such as kode_event_wifi_connected(); kode_ble_hid_select()
+ * keeps its choice before it checks.
  *
  * @return Short English text; "" when there is none. Never NULL.
  */
@@ -138,9 +147,17 @@ uint32_t kode_random(uint32_t min, uint32_t max);
 /* ---- Buttons ---- */
 
 /*
- * Names: "up", "down", "left", "right", "top", "bottom", any case, no spaces.
- * An unknown name or NULL fails and kode_error() names it.
+ * Names: "up", "down", "left", "right", "top", "bottom", any case, no spaces;
+ * the KODE_BUTTON_ constants below are the same words. An unknown name or NULL
+ * fails and kode_error() names it.
  */
+
+#define KODE_BUTTON_UP     "up"      /**< The pad's up button.            */
+#define KODE_BUTTON_DOWN   "down"    /**< The pad's down button.          */
+#define KODE_BUTTON_LEFT   "left"    /**< The pad's left button.          */
+#define KODE_BUTTON_RIGHT  "right"   /**< The pad's right button.         */
+#define KODE_BUTTON_TOP    "top"     /**< The side button at the top.     */
+#define KODE_BUTTON_BOTTOM "bottom"  /**< The side button at the bottom.  */
 
 /** @brief Which buttons are down, from one reading. */
 typedef struct {
@@ -154,7 +171,7 @@ typedef struct {
 
 /**
  * @brief Whether a button is down now.
- * @param name The button, such as "top".
+ * @param name The button, such as KODE_BUTTON_TOP or "top".
  * @return true while held; false otherwise, on a bad name or when refused.
  */
 bool kode_button_is_pressed(const char *name);
@@ -165,7 +182,7 @@ bool kode_button_is_pressed(const char *name);
  * Shares one count per button with kode_button_get_presses() and with every
  * task: asking either consumes the news. The first ask counts from boot.
  *
- * @param name The button, such as "top".
+ * @param name The button, such as KODE_BUTTON_TOP or "top".
  * @return true after at least one press; false otherwise, on a bad name or
  *         when refused.
  */
@@ -176,7 +193,7 @@ bool kode_button_was_pressed(const char *name);
  *
  * The same shared count as kode_button_was_pressed().
  *
- * @param name The button, such as "top".
+ * @param name The button, such as KODE_BUTTON_TOP or "top".
  * @return The presses; 0 on a bad name or when refused (kode_error() tells
  *         them from no press).
  */
@@ -199,12 +216,17 @@ kode_buttons_t kode_button_read_all(void);
  * its length in bytes.
  * Also battery_low: the value is the level, in percent, as it fell below
  * KODE_BATTERY_LOW_PCT.
- * ir_received: source "NEC", value the command, text the address "0x0004"; "unknown" for any other frame.
+ * Also pin_power_5v_cut: the board stopped the 5 V kode_pin_power_5v() put on
+ * J3. The source says why: "cell" (the cell under 3.3 V), "fault" (the boost's
+ * fault) or "off" (the board switching off); the value is the cell's voltage
+ * in mV, 0 when unread. Never sent for the app's own kode_pin_power_5v(false).
+ * ir_received: source "NEC" (KODE_IR_NEC), value the command, text the address
+ * "0x0004"; "unknown" (KODE_IR_UNKNOWN) for any other frame.
  * A listener or a waiter for it arms the receiver, once the C5 link is up.
  * nfc_tag: source the card, text the UID; also on the app's own NFC reads, with or without kode_nfc_scan_start().
  * touch_pressed, touch_moved and touch_released: the finger's point in x and
  * y (see the touch calls); every other event's point is 0, 0.
- * pin_<n>_changed, n = 1..14: the value is the pin's new level, 0 or 1. A
+ * pin_<n>_changed, n = 8..21, the IO number printed on the case: the value is the pin's new level, 0 or 1. A
  * listener or a waiter for it makes pin n an input with no pull and attaches
  * its interrupt; each change is read KODE_PIN_SETTLE_MS after its edge, so a
  * bounce is one event at the level it settled on, and an edge that settles
@@ -240,7 +262,48 @@ kode_buttons_t kode_button_read_all(void);
  * KODE_EVENT_TOUCH_ constants and the KODE_EVENT_BLE_ constants, which link
  * it. Typed as a string in an app that links no such owner, the event is
  * refused and kode_error() names the constant.
+ *
+ * The events with no owner to link have a constant each, the same word:
+ * KODE_EVENT_BUTTON_<B>_PRESSED and _RELEASED, KODE_EVENT_BUTTON_TOP_HELD and
+ * _BOTTOM_HELD, KODE_EVENT_PIN_<N>_CHANGED, KODE_EVENT_MQTT_MESSAGE,
+ * KODE_EVENT_BATTERY_LOW, KODE_EVENT_PIN_POWER_5V_CUT and KODE_EVENT_NFC_TAG.
+ * The words as text, any case, work the same.
  */
+
+#define KODE_EVENT_BUTTON_UP_PRESSED      "button_up_pressed"       /**< The pad's up button went down.        */
+#define KODE_EVENT_BUTTON_UP_RELEASED     "button_up_released"      /**< The pad's up button came up.          */
+#define KODE_EVENT_BUTTON_DOWN_PRESSED    "button_down_pressed"     /**< The pad's down button went down.      */
+#define KODE_EVENT_BUTTON_DOWN_RELEASED   "button_down_released"    /**< The pad's down button came up.        */
+#define KODE_EVENT_BUTTON_LEFT_PRESSED    "button_left_pressed"     /**< The pad's left button went down.      */
+#define KODE_EVENT_BUTTON_LEFT_RELEASED   "button_left_released"    /**< The pad's left button came up.        */
+#define KODE_EVENT_BUTTON_RIGHT_PRESSED   "button_right_pressed"    /**< The pad's right button went down.     */
+#define KODE_EVENT_BUTTON_RIGHT_RELEASED  "button_right_released"   /**< The pad's right button came up.       */
+#define KODE_EVENT_BUTTON_TOP_PRESSED     "button_top_pressed"      /**< The top side button went down.        */
+#define KODE_EVENT_BUTTON_TOP_RELEASED    "button_top_released"     /**< The top side button came up.          */
+#define KODE_EVENT_BUTTON_TOP_HELD        "button_top_held"         /**< The top side button is held.          */
+#define KODE_EVENT_BUTTON_BOTTOM_PRESSED  "button_bottom_pressed"   /**< The bottom side button went down.     */
+#define KODE_EVENT_BUTTON_BOTTOM_RELEASED "button_bottom_released"  /**< The bottom side button came up.       */
+#define KODE_EVENT_BUTTON_BOTTOM_HELD     "button_bottom_held"      /**< The bottom side button is held.       */
+
+#define KODE_EVENT_PIN_8_CHANGED          "pin_8_changed"           /**< IO8 of J3 changed level.          */
+#define KODE_EVENT_PIN_9_CHANGED          "pin_9_changed"           /**< IO9 of J3 changed level.          */
+#define KODE_EVENT_PIN_10_CHANGED         "pin_10_changed"          /**< IO10 of J3 changed level.         */
+#define KODE_EVENT_PIN_11_CHANGED         "pin_11_changed"          /**< IO11 of J3 changed level.         */
+#define KODE_EVENT_PIN_12_CHANGED         "pin_12_changed"          /**< IO12 of J3 changed level.         */
+#define KODE_EVENT_PIN_13_CHANGED         "pin_13_changed"          /**< IO13 of J3 changed level.         */
+#define KODE_EVENT_PIN_14_CHANGED         "pin_14_changed"          /**< IO14 of J3 changed level.         */
+#define KODE_EVENT_PIN_15_CHANGED         "pin_15_changed"          /**< IO15 of J3 changed level.         */
+#define KODE_EVENT_PIN_16_CHANGED         "pin_16_changed"          /**< IO16 of J3 changed level.         */
+#define KODE_EVENT_PIN_17_CHANGED         "pin_17_changed"          /**< IO17 of J3 changed level.         */
+#define KODE_EVENT_PIN_18_CHANGED         "pin_18_changed"          /**< IO18 of J3 changed level.         */
+#define KODE_EVENT_PIN_19_CHANGED         "pin_19_changed"          /**< IO19 of J3 changed level.         */
+#define KODE_EVENT_PIN_20_CHANGED         "pin_20_changed"          /**< IO20 of J3 changed level.         */
+#define KODE_EVENT_PIN_21_CHANGED         "pin_21_changed"          /**< IO21 of J3 changed level.         */
+
+#define KODE_EVENT_MQTT_MESSAGE           "mqtt_message"            /**< A broker's message arrived.           */
+#define KODE_EVENT_BATTERY_LOW            "battery_low"             /**< The level fell below KODE_BATTERY_LOW_PCT. */
+#define KODE_EVENT_PIN_POWER_5V_CUT       "pin_power_5v_cut"        /**< The board stopped J3's 5 V.           */
+#define KODE_EVENT_NFC_TAG                "nfc_tag"                 /**< A tag was read.                       */
 
 /* cppcheck-suppress misra-c2012-2.5 ; a name for the apps that listen, never used inside the SDK */
 /** @brief "ir_received", naming the infrared so the app links it. */
@@ -339,7 +402,7 @@ const char *kode_event_wifi_lost(void);
 
 /** @brief An event, as a listener or a waiter receives it. */
 typedef struct {
-    const char *name;   /**< Such as "button_top_pressed". */
+    const char *name;   /**< Such as "button_top_pressed", KODE_EVENT_BUTTON_TOP_PRESSED. */
     const char *source; /**< Who sent it; "" when nobody. */
     int32_t     value;  /**< Its number; 0 when it has none. */
     const char *text;   /**< Its payload; "" when it has none. */
@@ -350,8 +413,17 @@ typedef struct {
 /**
  * @brief A listener.
  *
- * Runs in kodeOS's listener task, one at a time, in event order. Any kode.h
- * call but kode_event_wait() is allowed. The strings live until it returns.
+ * Runs in kodeOS's listener task, one at a time, in event order. The strings
+ * live until it returns.
+ *
+ * kode_event_wait() is refused there, and so are kode_setting_set() and
+ * kode_setting_get(), as that task's stack is in PSRAM; every other kode.h
+ * call is allowed.
+ *
+ * The task runs at the priority of an Arduino sketch's loop(), beside the
+ * app's own task and not between its calls: data they share needs a lock,
+ * an atomic or a queue. kode_error() is per task, so a listener's failure
+ * shows in the listener, not in the app's task.
  *
  * @param e The event.
  */
@@ -361,7 +433,7 @@ typedef void (*kode_listener_t)(const kode_event_t *e);
  * @brief Call @p fn every time the event happens.
  *
  * Listeners run in the order they were added; adding the same pair twice
- * registers it once.
+ * registers it once. What a listener may call: kode_listener_t.
  *
  * @param event The event's name.
  * @param fn    The listener.
@@ -438,11 +510,16 @@ bool kode_led_toggle(void);
 /*
  * Paths: "sd" or "flash", then nothing or "/" and the rest: "sd/log.txt",
  * "flash/data/a.csv". Any case for the volume; no leading "/", no empty, "."
- * or ".." part. A bad path fails and kode_error() names it. A file call waits
- * for another task's file call to finish.
+ * or ".." part, no name FAT does not take (a control character or one of
+ * " * : < > ? | \ in it, or only dots and spaces). A bad path fails at once
+ * and kode_error() names it. Names are UTF-8, in a path and in a listing,
+ * and a path that is not well-formed UTF-8 is a bad path; a computer reads
+ * the same names off the card. A file call waits for another task's file
+ * call to finish.
  */
 
 #define KODE_FILE_PATH_MAX 91U      /**< Bytes of a path, NUL included. */
+#define KODE_FILE_WRITE_PATH_MAX 87U /**< Bytes of a path a whole-file write takes, NUL included: room for ".tmp". */
 #define KODE_FILE_NAME_MAX 96U      /**< Bytes of one name in a listing, NUL included. */
 #define KODE_FILE_LIST_MAX 24U      /**< Entries one listing carries. */
 #define KODE_FILE_READ_MAX 4194304U /**< Largest file a read returns: 4 MiB. */
@@ -457,9 +534,11 @@ typedef struct {
 
 /** @brief One entry of a listing. */
 typedef struct {
-    char     name[KODE_FILE_NAME_MAX];  /**< Its name, without the folder. */
+    char     name[KODE_FILE_NAME_MAX];  /**< Its name, without the folder; cut when name_cut is set. */
     bool     is_folder;                 /**< A folder rather than a file. */
     uint32_t size;                      /**< Bytes of a file; 0 for a folder. */
+    bool     name_cut;                  /**< The name is longer than name holds and is cut at a whole
+                                         *   UTF-8 character: no call opens the entry by it. */
 } kode_file_entry_t;
 
 /** @brief What a listing carries. */
@@ -497,7 +576,8 @@ const uint8_t *kode_file_read_bytes(const char *path, uint32_t *len);
 /**
  * @brief Read up to @p cap bytes of a file, starting at @p offset.
  *
- * Blocks. The file can be of any size: KODE_FILE_READ_MAX does not limit it.
+ * Blocks. The file can be of any size FAT32 holds, up to 4 GiB - 1
+ * (4,294,967,295 bytes): KODE_FILE_READ_MAX does not limit it.
  * The bytes land in @p buf; the task keeps nothing. A read that ends past the
  * end of the file gives the bytes there are. A read at or past the end, of an
  * empty file, or of 0 bytes gives none and is not an error. A file that is
@@ -520,7 +600,15 @@ bool kode_file_read_at(const char *path, uint32_t offset, void *buf, uint32_t ca
  * @brief Create a file with @p text, or replace what it held.
  *
  * Blocks. "" empties the file. The folder must already exist. The text goes
- * in parts: a failure after the first leaves the file cut, not as it was.
+ * to a copy beside the file, its name with ".tmp" added, which takes the
+ * file's place once all of it is written. A failure leaves the file as it
+ * was and removes the copy, but for one case: the copy cannot take the name
+ * and no file is left on it, the old one included. Then the copy stays, any
+ * old file is its name with ".bak" added, and kode_error() says so. The
+ * volume holds the old file and the copy together until then, so it
+ * needs room for both. A path takes at most KODE_FILE_WRITE_PATH_MAX bytes. A
+ * reset during the write can leave the copy, or the old file as ".bak" and
+ * nothing on the name. The next write of the path that succeeds removes both.
  *
  * @param path "sd/..." or "flash/...".
  * @param text The text to write.
@@ -532,7 +620,8 @@ bool kode_file_write(const char *path, const char *text);
 /**
  * @brief Add @p text at the end of a file, creating it if it is not there.
  *
- * Blocks.
+ * Blocks. The text goes onto the file itself, in parts: a failure after the
+ * first leaves what the parts before it added.
  *
  * @param path "sd/..." or "flash/...".
  * @param text The text to add.
@@ -544,10 +633,12 @@ bool kode_file_append(const char *path, const char *text);
  * @brief Create a file with @p len bytes, or replace what it held.
  *
  * Blocks. A 0 inside @p data is written like any byte. The folder must
- * already exist. @p len is any size the volume can hold; the bytes go in
- * parts, so a failure after the first leaves the file cut, not as it was. A
- * @p len of 0 with a @p data that is not NULL empties the file. An Active
- * Object writes with kode_sys_file_write().
+ * already exist. @p len is any size the volume can hold beside the file it
+ * replaces: as kode_file_write(), the bytes go to a copy that takes the
+ * file's place once all of them are written, and a failure leaves what
+ * kode_file_write()'s leaves. A @p len of 0 with a @p data that is not NULL
+ * empties the file.
+ * An Active Object writes with kode_sys_file_write(), which writes in place.
  *
  * @param path "sd/..." or "flash/...".
  * @param data The bytes. NULL is refused, whatever @p len is.
@@ -612,6 +703,8 @@ bool kode_file_exists(const char *path);
  * @brief List one folder: its own entries, one level.
  *
  * Blocks. KODE_FILE_LIST_MAX entries at most; `more` says there were others.
+ * A name longer than KODE_FILE_NAME_MAX holds is listed cut, with `name_cut`
+ * set; such an entry cannot be opened by that name.
  *
  * @param folder "sd", "flash" or "sd/...", "flash/..." naming a folder.
  * @return The listing, valid until this task's next kode_file_list() or
@@ -667,7 +760,7 @@ bool kode_file_create_folder(const char *path);
  * Blocks. A volume itself is refused.
  *
  * @param path     "sd/..." or "flash/...".
- * @param new_name One name: not empty, not "." or "..", no '/'.
+ * @param new_name One name: not empty, not "." or "..", no '/', one FAT takes.
  * @return true when renamed; false otherwise, with kode_error() saying why.
  */
 bool kode_file_rename(const char *path, const char *new_name);
@@ -688,6 +781,8 @@ bool kode_file_move(const char *from, const char *to);
 /* ---- IMU and magnetometer ---- */
 
 /* Axes are the parts' own: QMI8658A for accel and gyro, QMC5883P for the field.
+ * The QMI8658A's x points to the glass's left and its y to the glass's bottom;
+ * the QMC5883P's x points to the glass's bottom and its y to the glass's right.
  * A failed read answers NAN and kode_error() says why. All four block: a read
  * takes its turn behind other tasks' reads, keeps trying for KODE_MOTION_BUSY_MS,
  * and its last try can take 600 ms more. */
@@ -712,9 +807,18 @@ typedef struct {
     float z;  /**< Field on z, microtesla. */
 } kode_mag_t;
 
+#define KODE_IMU_ACCEL_X "accel_x"  /**< Acceleration on x, g.          */
+#define KODE_IMU_ACCEL_Y "accel_y"  /**< Acceleration on y, g.          */
+#define KODE_IMU_ACCEL_Z "accel_z"  /**< Acceleration on z, g.          */
+#define KODE_IMU_GYRO_X  "gyro_x"   /**< Rotation about x, degrees/s.   */
+#define KODE_IMU_GYRO_Y  "gyro_y"   /**< Rotation about y, degrees/s.   */
+#define KODE_IMU_GYRO_Z  "gyro_z"   /**< Rotation about z, degrees/s.   */
+#define KODE_IMU_TEMP    "temp"     /**< The IMU's temperature, deg C.  */
+
 /**
  * @brief One IMU reading by name.
- * @param axis "accel_x", "accel_y", "accel_z", "gyro_x", "gyro_y", "gyro_z" or "temp", any case.
+ * @param axis A KODE_IMU_ constant, or its word as text in any case: "accel_x",
+ *             "accel_y", "accel_z", "gyro_x", "gyro_y", "gyro_z" or "temp".
  * @return The reading; NAN on a bad name, a failure or a refusal.
  */
 float kode_imu_read_axis(const char *axis);
@@ -725,9 +829,13 @@ float kode_imu_read_axis(const char *axis);
  */
 kode_imu_t kode_imu_read(void);
 
+#define KODE_MAG_X "x"  /**< The field on x, microtesla. */
+#define KODE_MAG_Y "y"  /**< The field on y, microtesla. */
+#define KODE_MAG_Z "z"  /**< The field on z, microtesla. */
+
 /**
  * @brief One magnetometer axis by name.
- * @param axis "x", "y" or "z", any case.
+ * @param axis KODE_MAG_X, KODE_MAG_Y or KODE_MAG_Z, or "x", "y" or "z" as text in any case.
  * @return The field, microtesla; NAN on a bad name, a failure or a refusal.
  */
 float kode_mag_read_axis(const char *axis);
@@ -750,7 +858,7 @@ kode_mag_t kode_mag_read(void);
  * first three wait as the reads above do; kode_mag_calibrate() is in the
  * kode_screen component, as it needs the glass. */
 
-#define KODE_MAG_CALIBRATE_MS  30000U  /**< The longest kode_mag_calibrate() asks the user to turn the Dot. */
+#define KODE_MAG_CALIBRATE_MS  60000U  /**< The longest kode_mag_calibrate() asks the user to turn the Dot. */
 
 /**
  * @brief The direction the Dot's top points, from the field and the accelerometer.
@@ -777,16 +885,23 @@ bool kode_mag_clear_calibration(void);
 /**
  * @brief Guide the user to calibrate the compass, and store the result.
  *
- * Takes the glass: a screen asks the user to turn the Dot in every direction
- * and shows how far along they are. Blocks until the sweep is complete or
- * KODE_MAG_CALIBRATE_MS have passed. One calibration runs at a time; if two
+ * Takes the glass: a sheet asks the user to turn the Dot in every direction
+ * and shows how far along they are; the number never falls, and is 100 only once
+ * the compass is ready. Blocks until the readings cover every direction and lie
+ * on one sphere, or KODE_MAG_CALIBRATE_MS have passed; metal or a computer near
+ * the Dot bends the field off that sphere: the sheet then asks to keep turning
+ * away from them, and the sweep may run out of time. The Dot keeps turning until
+ * the sheet says how it went: a second and a half when the compass is ready,
+ * three seconds and what to do differently when it is not. Then the app's screen
+ * is back: its widgets and canvases are the app's throughout, hidden while the
+ * sheet is up. One calibration runs at a time; if two
  * overlap, the last one stored wins. Needs the kode_screen component, and is
  * not available in the kodeOS image.
- * Its screen replaces the app's: call kode_screen_new() again after it, as the old
- * widgets and canvases are gone.
  *
  * @return true when the calibration is stored; false with kode_error()
- *         saying why, such as "not enough directions were covered".
+ *         saying why, such as "not enough directions were covered" or
+ *         "the readings did not form a sphere: turn the Dot in every
+ *         direction, away from metal and computers".
  */
 bool kode_mag_calibrate(void);
 
@@ -811,12 +926,19 @@ bool kode_mag_calibrate(void);
  */
 bool kode_haptic_vibrate(bool on);
 
+#define KODE_HAPTIC_CLICK   "click"    /**< One short pulse.                   */
+#define KODE_HAPTIC_TICK    "tick"     /**< The lightest pulse.                */
+#define KODE_HAPTIC_DOUBLE  "double"   /**< Two pulses.                        */
+#define KODE_HAPTIC_SUCCESS "success"  /**< A short pulse, then a longer one.  */
+#define KODE_HAPTIC_WARNING "warning"  /**< Three pulses.                      */
+#define KODE_HAPTIC_ERROR   "error"    /**< Two short pulses, then a long one. */
+
 /**
  * @brief Play a named vibration: "click", "tick", "double", "success", "warning", "error" or an added one.
  *
  * Returns once the vibration is started, not when it ends.
  *
- * @param profile The name, any case.
+ * @param profile A KODE_HAPTIC_ constant, or the name as text in any case.
  * @return true when started; false for an unknown name, while kode_haptic_vibrate(true)
  *         holds the motor, or if the motor stayed busy.
  */
@@ -967,15 +1089,21 @@ bool kode_audio_stream_close(void);
  * a loop each play in full. Refused at once while a sound plays in the
  * background or a recording runs.
  *
- * @param hz KODE_AUDIO_TONE_HZ_MIN to KODE_AUDIO_TONE_HZ_MAX; the board snaps it to a nearby frequency.
+ * @param hz KODE_AUDIO_TONE_HZ_MIN to KODE_AUDIO_TONE_HZ_MAX; the tone plays at this frequency.
  * @param ms 1 to KODE_AUDIO_TONE_MAX_MS.
  * @return true when it was heard or kode_audio_play_stop() ended it; false with kode_error() saying why.
  */
 bool kode_audio_tone(uint16_t hz, uint32_t ms);
 
+#define KODE_AUDIO_VOLUME   "volume"    /**< The speaker's volume, 0 to 100.            */
+#define KODE_AUDIO_MIC_GAIN "mic_gain"  /**< The microphone's gain, 0 to 42 dB by 6.    */
+#define KODE_AUDIO_MUTE     "mute"      /**< The speaker muted, 0 or 1.                 */
+
 /**
  * @brief Change an audio setting for this boot.
- * @param setting "volume" (0 to 100), "mic_gain" (0 to 42 dB, in steps of 6) or "mute" (0 or 1), any case.
+ * @param setting KODE_AUDIO_VOLUME "volume" (0 to 100), KODE_AUDIO_MIC_GAIN
+ *                "mic_gain" (0 to 42 dB, in steps of 6) or KODE_AUDIO_MUTE "mute"
+ *                (0 or 1); the words as text in any case work the same.
  * @param value   The new value.
  * @return true when sent; false for an unknown name, a value out of range, or no
  *         room for the request (no event block free), with kode_error() saying which.
@@ -1054,9 +1182,10 @@ bool kode_audio_record_stop(void);
  * @brief Write the recording to a WAV file.
  *
  * Blocks. The recording stays in PSRAM until the next kode_audio_record_start(),
- * so it can be saved again.
+ * so it can be saved again. The file is written as kode_file_write_bytes()
+ * writes one, and a failure leaves what kode_file_write()'s leaves.
  *
- * @param path As for kode_audio_record_file().
+ * @param path As for kode_audio_record_file(), at most KODE_FILE_WRITE_PATH_MAX bytes.
  * @return true when the file is written; false with kode_error() saying why.
  */
 bool kode_audio_record_save(const char *path);
@@ -1072,7 +1201,10 @@ bool kode_audio_record_save(const char *path);
  * @brief Join a network and wait until the board has an address.
  *
  * Returns at once when the board already has an address on that network.
- * A network that joined is remembered.
+ * A network that joined is remembered. With no name, it fails at once when the
+ * radio has read that it remembers no network and no join is under way; until
+ * the radio has read its list (its link just coming up), or while a join runs,
+ * it waits as any join does.
  *
  * @param ssid     The network's name, 1 to 32 bytes, case matters; NULL for a
  *                 network the board remembers.
@@ -1089,12 +1221,21 @@ bool kode_wifi_is_connected(void);
 
 /**
  * @brief Leave the network; its password stays remembered.
- * @return true when the board has no address any more; false with kode_error() saying why.
+ *
+ * A join under way, the board's own search for a remembered network and its
+ * retries end too, and the board joins nothing by itself until a
+ * kode_wifi_connect() or Settings asks. Returns at once when the board is off
+ * already and nothing has asked for a network since the last leave.
+ *
+ * @return true when the board has no address and nothing is about to give it
+ *         one; false with kode_error() saying why, after KODE_WIFI_LEAVE_MS at
+ *         most: a leave the radio has not made by then is still made.
  */
 bool kode_wifi_disconnect(void);
 
 #define KODE_WIFI_SCAN_MS  110000U  /**< How long kode_wifi_scan() waits for the sweep: its 90 s ceiling, a step's 12 s and room. */
 #define KODE_WIFI_SSID_MAX 33U      /**< Bytes of a network's name, NUL included. */
+#define KODE_WIFI_SCAN_MAX 24U      /**< The most networks one scan returns: the strongest access points, hidden ones included. */
 
 /** @brief One network kode_wifi_scan() found. */
 typedef struct {
@@ -1105,7 +1246,7 @@ typedef struct {
 } kode_wifi_network_t;
 
 /**
- * @brief Scan the air for networks, both bands, and wait for the sweep (about 38 s).
+ * @brief Scan the air for networks, both bands, and wait for the sweep.
  *
  * Brings the radio's link up first when it is down, and switches Wi-Fi on for
  * nobody; the call can wait for that bring-up plus one sweep. The newest Wi-Fi
@@ -1123,7 +1264,10 @@ typedef struct {
  * task at a time.
  *
  * @param out Where the networks go, the strongest first.
- * @param cap How many @p out holds; the strongest @p cap are kept.
+ * @param cap How many @p out holds. A sweep keeps at most KODE_WIFI_SCAN_MAX,
+ *            the strongest access points, hidden ones included: a network
+ *            on several access points takes several. The strongest @p cap of
+ *            those are written.
  * @return How many were written, 0 when the air is empty; -1 with
  *         kode_error() saying why.
  */
@@ -1144,6 +1288,7 @@ int kode_wifi_scan(kode_wifi_network_t *out, size_t cap);
 #define KODE_BLE_DATA_MIN     2U      /**< The least maker data: its company id.                */
 #define KODE_BLE_SCAN_MS_MIN  500U    /**< The shortest listen, ms.                             */
 #define KODE_BLE_SCAN_MS_MAX  30000U  /**< The longest listen, ms.                              */
+#define KODE_BLE_SCAN_MAX     24U     /**< The most devices one listen returns: the first heard. */
 
 /**
  * @brief Name the board for the phones that look: the name in the scan response.
@@ -1194,7 +1339,10 @@ typedef struct {
  * is over. One task at a time.
  *
  * @param out Where the devices go, the strongest first.
- * @param cap How many @p out holds; the strongest @p cap are kept.
+ * @param cap How many @p out holds. A listen keeps at most KODE_BLE_SCAN_MAX
+ *            devices, the first heard, each at the strongest it was heard; a
+ *            device heard after those is left out. The strongest @p cap of
+ *            those are written.
  * @param ms  How long to listen, KODE_BLE_SCAN_MS_MIN to KODE_BLE_SCAN_MS_MAX.
  * @return How many were written, 0 when nothing was heard; -1 with kode_error()
  *         saying why.
@@ -1871,12 +2019,12 @@ typedef struct {
  * nothing that takes time until a wake: finish file and network work first,
  * and wait for the wake with kode_event_wait() or a button, not by asking the
  * board for things. Whatever @p wake says, these always wake it: every
- * button, a USB cable (seen within a minute), a console line, an MQTT
- * message, and the battery at the level where the board protects it. And a
- * processor left asleep for the user's `off_after` time switches the board
- * off, as a board asleep does. A wake ends only the CPU part: the other parts
- * stay away, and calling kode_rest() again lets the processor sleep again.
- * What the rest saves is not a measured figure.
+ * button, a USB cable (looked for every KODE_LOWPOWER_CABLE_LOOK_MS, 2 s), a
+ * console line, an MQTT message, and the battery at the level where the
+ * board protects it. And a processor left asleep for the user's `off_after`
+ * time switches the board off, as a board asleep does. A wake ends only the
+ * CPU part: the other parts stay away, and calling kode_rest() again lets
+ * the processor sleep again. What the rest saves is not a measured figure.
  *
  * Needs CONFIG_KODE_LOWPOWER: without it the call is refused and says so.
  *
@@ -1955,20 +2103,23 @@ const char *kode_setting_get(const char *key);
 
 /* ---- Expansion pins ---- */
 
-/* The fourteen positions of the expansion header J3, by the number printed on
- * the connector. A pin is configured by the call that uses it, and switched to
+/* The fourteen pins of the expansion header J3, by the IO number printed on
+ * the case next to each hole: IO8 is 8, IO21 is 21. They are the P4's GPIO
+ * numbers, 8 to 21 with none missing, so every number in KODE_PIN_FIRST to
+ * KODE_PIN_LAST is a pin. A pin is configured by the call that uses it, and switched to
  * the mode the next call needs. The calls block, one task at a time. They fail
  * with kode_error() saying why when the pin does not exist, a module holds it
  * or something else in this image owns the header. A pin something listens
  * to (pin_<n>_changed, see the events) is read, never driven. */
 
-#define KODE_PIN_FIRST      1U      /**< First pin, as printed on the connector. */
-#define KODE_PIN_LAST       14U     /**< Last pin. */
+#define KODE_PIN_FIRST      8U      /**< First pin: IO8, as printed on the case. */
+#define KODE_PIN_LAST       21U     /**< Last pin: IO21. */
 #define KODE_PIN_PWM_HZ_MIN 1U      /**< Lowest PWM frequency, Hz. */
 #define KODE_PIN_PWM_HZ_MAX 40000U  /**< Highest PWM frequency, Hz. */
 /* cppcheck-suppress misra-c2012-2.5 ; the app build of kode_standard_ao.c uses it, and the kodeOS image builds only its refusal */
 #define KODE_PIN_SETTLE_MS  30U     /**< From a pin's edge to the read of its level, ms (pin_<n>_changed). */
 #define KODE_PIN_POWER_MS   300000U /**< How long kode_pin_power_3v3() waits for J3's supply to switch, ms: a sweep at its 90 s ceiling, an autojoin round's joins and room. */
+#define KODE_PIN_POWER_5V_MS 1000U  /**< How long kode_pin_power_5v() waits for the power manager's answer, ms: the boost's start and room. */
 
 /**
  * @brief Make @p pin an output and drive it high or low.
@@ -1987,7 +2138,7 @@ bool kode_pin_read(uint8_t pin);
 
 /**
  * @brief The voltage on @p pin, which becomes an analog input.
- * @param pin Pin 8 to 12 or 14: the ones with an analog input.
+ * @param pin IO16 to IO21: the ones with an analog input.
  * @return Millivolts; 0 with kode_error() saying why when the pin cannot be read.
  */
 uint32_t kode_pin_read_analog(uint8_t pin);
@@ -2002,7 +2153,7 @@ uint32_t kode_pin_read_analog(uint8_t pin);
 bool kode_pin_write_pwm(uint8_t pin, uint32_t hz, uint8_t duty_pct);
 
 /**
- * @brief Switch the 3.3 V on J3's pins 2 and 19 on or off, and wait until it is.
+ * @brief Switch the 3.3 V on J3's two 3V3 holes on or off, and wait until it is.
  *
  * Its state when the app starts is not promised: a C5 that kodeOS parked for
  * the jump, held in reset or never linked lets go of the pin, and the board's
@@ -2014,10 +2165,12 @@ bool kode_pin_write_pwm(uint8_t pin, uint32_t hz, uint8_t duty_pct);
  * milliseconds; with no link, an "off" waits a few seconds for the C5's boot
  * and its link. It waits up to KODE_PIN_POWER_MS while the radio finishes the
  * job it is on, never one asked after it: a Wi-Fi sweep holds the C5 for
- * about 40 s and up to 90 s, and the boot's search for a known network holds
+ * up to 90 s, and the boot's search for a known network holds
  * it for that sweep and then up to 20 s for each remembered network that will
- * not have the board. With no
- * link to the C5, "on" resets the C5 for about 10 ms, and the speaker is off
+ * not have the board. Taking over the network kodeOS left the C5 on, as the
+ * app starts, is two jobs, the station's start and the wait for its address
+ * (up to 20 s), and the call waits only for the one in hand.
+ * With no link to the C5, "on" resets the C5 for about 10 ms, and the speaker is off
  * meanwhile and while the C5 boots; "off" brings the link up first, as
  * kode_wifi_scan() does, with nothing switched on in Settings, and the C5
  * then stays up for the rest of the boot, drawing about 85 mA. Two calls take
@@ -2036,21 +2189,40 @@ bool kode_pin_write_pwm(uint8_t pin, uint32_t hz, uint8_t duty_pct);
 bool kode_pin_power_3v3(bool on);
 
 /**
- * @brief Put 5 V from the cell on J3, up to 0.5 A, or take it off. Not stored.
+ * @brief Put 5 V from the cell on J3, up to 0.5 A, and wait until the power
+ *        manager says they are on; or ask for them off. Not stored.
  *
- * Switching it on is refused while USB is plugged in and while the cell is
- * under the voltage the pack needs; the power manager also stops it on a low
- * cell or a fault. Switching it off is always taken.
+ * Switching it on is refused while USB is plugged in, while the cell is
+ * under the 3.6 V the boost needs and while the board is switching off
+ * (until it is awake again), and fails when the charger's boost does not
+ * start: a boost fault (an overload or an over-voltage on the 5 V, or the
+ * cell too low), the cell under -10 C or over 55 C or no pack fitted, USB
+ * plugged in meanwhile, or the charger's OTG pin low. Switching it off is
+ * always asked: it needs no reading, waits for no answer and starts no
+ * Active Object. Once on, the 5 V stay on while the board is asleep, and the
+ * power manager stops them by itself, sending pin_power_5v_cut (see the
+ * events): when the cell falls under 3.3 V, on the boost's fault, and before
+ * the board switches off. Asleep it looks once a minute. A boot always
+ * starts with the 5 V off. The call returns within milliseconds, and waits
+ * up to KODE_BATTERY_WAIT_MS for the first battery reading and for room and,
+ * switching on, up to KODE_PIN_POWER_5V_MS for the answer. The first call
+ * that switches on starts the standard layer's Active Object, as the first
+ * event call does (level 3, KODE_PRIO_USER_GUI), and fails while an Active
+ * Object of the app's own holds that level.
  * @param on true to switch it on.
- * @return true when the power manager took the request; false with
- *         kode_error() saying why. Waits up to KODE_BATTERY_WAIT_MS for the
- *         first battery reading and for room.
+ * @return On: true when the power manager says the 5 V are on; false with
+ *         kode_error() saying why: "the boost cannot start while USB is
+ *         plugged in", the cell under the boost's floor, "the board is
+ *         switching off", "the boost did not start: " and the charger's
+ *         reason, "the power manager is busy", "the power manager did not
+ *         answer within 1000 ms", or the level taken. Off: true when the
+ *         power manager took the request; false with kode_error() saying why.
  */
 bool kode_pin_power_5v(bool on);
 
 /* ---- Buses ---- */
 
-/* A bus on any of J3's pins, by the numbers kode_pin_* uses: every position is
+/* A bus on any of J3's pins, by the numbers kode_pin_* uses: every pin is
  * routed through the chip's matrix. One bus of each kind for the whole app,
  * held from its begin to its end and shared by every task. begin lends the
  * pins and takes the controller under the kind's tag (KODE_BUS_TAG_I2C...); a
@@ -2249,11 +2421,18 @@ bool kode_uart_end(void);
 #define KODE_IR_PROTOCOL_MAX 8U     /**< Bytes of a protocol name, NUL included.       */
 #define KODE_IR_RAW_MAX      512U   /**< Durations in one raw frame: 256 marks and spaces. */
 #define KODE_IR_BUSY_MS      5000U  /**< How long a call waits for the infrared path.  */
+#define KODE_IR_CARRIER_MIN_HZ  20000U   /**< The lowest carrier a raw send takes, Hz: below every remote's.      */
+#define KODE_IR_CARRIER_MAX_HZ  500000U  /**< The highest carrier a raw send takes, Hz: above every remote's.     */
+#define KODE_IR_DURATION_MAX_US 32767U   /**< The longest mark or space a raw send takes, us: the C5's RMT's.     */
+#define KODE_IR_FRAME_MAX_MS    1500U    /**< The longest frame a raw send takes, ms, a final or zero space counted as KODE_IR_DURATION_MAX_US. */
+
+#define KODE_IR_NEC     "NEC"      /**< The NEC protocol: what a heard frame says, and what kode_ir_send() takes, any case. */
+#define KODE_IR_UNKNOWN "unknown"  /**< A heard frame that did not decode.  */
 
 /** @brief One frame that was heard and read as a protocol. */
 typedef struct {
     bool     ok;                              /**< A frame was heard.                          */
-    char     protocol[KODE_IR_PROTOCOL_MAX];  /**< "NEC", or "unknown" for any other frame.     */
+    char     protocol[KODE_IR_PROTOCOL_MAX];  /**< KODE_IR_NEC, or KODE_IR_UNKNOWN for any other frame. */
     uint32_t address;                         /**< The address; 0 for "unknown".               */
     uint32_t command;                         /**< The command; 0 for "unknown".               */
 } kode_ir_code_t;
@@ -2266,12 +2445,12 @@ typedef struct {
 } kode_ir_raw_t;
 
 /**
- * @brief Send a frame of a protocol the board encodes, and wait until it is on its way.
+ * @brief Send a frame of a protocol the board encodes, and wait until it went out.
  *
- * Blocks. Only "nec" (any case) is encoded. For anything else encode the frame
+ * Blocks. Only NEC is encoded. For anything else encode the frame
  * yourself and use kode_ir_send_raw().
  *
- * @param protocol "nec".
+ * @param protocol KODE_IR_NEC, or "nec" as text in any case.
  * @param address  0 to 65535.
  * @param command  0 to 65535.
  * @return true when the frame went out; false with kode_error() saying why.
@@ -2311,15 +2490,19 @@ kode_ir_code_t kode_ir_last(void);
 const kode_ir_raw_t *kode_ir_receive_raw(uint32_t ms);
 
 /**
- * @brief Send a frame as the lengths of its marks and spaces, and wait until it is on its way.
+ * @brief Send a frame as the lengths of its marks and spaces, and wait until it went out.
  *
- * Blocks. The durations alternate mark, space, mark first; an odd count ends
- * on a mark.
+ * Blocks until the radio says the frame went out. The durations alternate
+ * mark, space, mark first; an odd count ends on a mark.
  *
- * @param us         Microseconds, mark first.
+ * @param us         Microseconds, mark first; 0 to KODE_IR_DURATION_MAX_US each, and
+ *                   KODE_IR_FRAME_MAX_MS at most in all: a zero space, and the one after
+ *                   an odd count's last mark, count as KODE_IR_DURATION_MAX_US.
  * @param n          1 to KODE_IR_RAW_MAX.
- * @param carrier_hz The carrier, above 0; 38000 for most remotes.
- * @return true when the frame went out; false with kode_error() saying why.
+ * @param carrier_hz KODE_IR_CARRIER_MIN_HZ to KODE_IR_CARRIER_MAX_HZ; 38000 for most remotes.
+ * @return true when the frame went out; false with kode_error() saying why,
+ *         also when a carrier, a duration or the frame's length is out of range
+ *         (nothing is sent).
  */
 bool kode_ir_send_raw(const uint16_t *us, uint32_t n, uint32_t carrier_hz);
 
@@ -2335,7 +2518,9 @@ bool kode_ir_send_raw(const uint16_t *us, uint32_t n, uint32_t carrier_hz);
  * Blocks only for its turn. Until kode_ir_capture_stop(), reads fail at once
  * and sends still work.
  *
- * @param path "sd/..." or "flash/..." the capture is written to by the stop; the folder must exist.
+ * @param path "sd/..." or "flash/..." the capture is written to by the stop, as
+ *             kode_file_write() writes; the folder must exist. A path over
+ *             KODE_FILE_WRITE_PATH_MAX bytes is refused here.
  * @return true when the capture runs; false with kode_error() saying why.
  */
 bool kode_ir_capture_start(const char *path);
@@ -2355,6 +2540,7 @@ bool kode_ir_capture_stop(void);
  * @brief Send every signal of a capture file in order, KODE_IR_FILE_GAP_MS apart.
  *
  * Blocks. The whole file is read first: if any line is wrong nothing is sent.
+ * A raw signal longer than KODE_IR_FRAME_MAX_MS is not sent, and the send ends there.
  *
  * @param path "sd/..." or "flash/...".
  * @return true when all went out; false with kode_error() saying why.
@@ -2374,6 +2560,11 @@ bool kode_ir_send_file(const char *path);
 #define KODE_NFC_PROFILES_MAX      8U    /**< Emulation profiles an app can add.               */
 #define KODE_NFC_PROFILE_NAME_MAX  16U   /**< Bytes of a profile name, NUL included.           */
 #define KODE_NFC_BUSY_MS           5000U /**< How long a call waits for the reader.            */
+
+/* The NFC types a call takes; the words as text, any case, work the same. */
+#define KODE_NFC_TEXT "text"  /**< A text a phone reads.                 */
+#define KODE_NFC_URI  "uri"   /**< A link a phone opens.                 */
+#define KODE_NFC_UID  "uid"   /**< A card clone for an access reader.    */
 
 /** @brief One tag that was found. */
 typedef struct {
@@ -2419,7 +2610,7 @@ kode_tag_t kode_nfc_read_id(uint32_t ms);
  * Blocks for up to @p ms. Fails at once while the Dot emulates a card. The text
  * belongs to the calling task and is valid until its next kode_nfc_read(); it is never NULL.
  *
- * @param type "text" or "uri" (any case): what the tag must carry.
+ * @param type KODE_NFC_TEXT or KODE_NFC_URI ("text" or "uri", any case): what the tag must carry.
  * @param ms   Milliseconds to wait, or KODE_FOREVER.
  * @return The text or link, at most KODE_NFC_TAG_DATA_MAX bytes; "" with
  *         kode_error() saying why on failure, also when the tag carries the
@@ -2434,7 +2625,7 @@ const char *kode_nfc_read(const char *type, uint32_t ms);
  * Blocks for up to @p ms. Fails at once while the Dot emulates a card. Nothing is
  * written if it does not fit; a write that times out may have written part of the tag.
  *
- * @param type "text" or "uri" (any case).
+ * @param type KODE_NFC_TEXT or KODE_NFC_URI ("text" or "uri", any case).
  * @param data At most KODE_NFC_TAG_DATA_MAX (95) bytes; a longer one is refused, never cut.
  * @param ms   Milliseconds to wait, or KODE_FOREVER.
  * @return true when written; false with kode_error() saying why.
@@ -2464,8 +2655,9 @@ bool kode_nfc_emulate_stop(void);
  * A profile with the same name, in any case, is replaced. There are no profiles to begin with.
  *
  * @param name KODE_NFC_PROFILE_NAME_MAX - 1 bytes at most; any case.
- * @param type "text" or "uri": a tag a phone reads; "uid": a card clone for an access reader.
- * @param data The text or link, 1 to KODE_NFC_TEXT_MAX - 1 bytes; or for "uid" the ID as 4, 7 or 10 hex bytes, "04:A2:3B:91".
+ * @param type KODE_NFC_TEXT or KODE_NFC_URI: a tag a phone reads; KODE_NFC_UID: a card
+ *             clone for an access reader. The words as text, any case, work the same.
+ * @param data The text or link, 1 to KODE_NFC_TEXT_MAX - 1 bytes; or for "uid" the ID as 4 or 7 hex bytes, "04:A2:3B:91".
  * @return true when added; false with kode_error() saying why.
  */
 bool kode_nfc_add_profile(const char *name, const char *type, const char *data);
@@ -2567,6 +2759,9 @@ bool kode_display_sleep(bool sleep);
  * second, so the moves are coalesced: at most one touch_moved of a stroke
  * waits for the listeners, and a newer point takes its place: a drag never
  * fills the queue, and the other events still arrive.
+ *
+ * Linking the touch panel links the display too, which brings the panel up at
+ * boot: the touch controller shares the panel's supply and reset line.
  *
  * Nothing is asked of the touch panel until the first touch listener, wait or
  * kode_touch_read(); the points start then. With a screen on the glass a finger

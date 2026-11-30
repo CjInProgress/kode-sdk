@@ -9,7 +9,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#include "sdkconfig.h" /* CONFIG_KODE_LOWPOWER */
+#include "sdkconfig.h" /* CONFIG_KODE_LOWPOWER, CONFIG_KODEOS_DUMP_HTTP */
 #include "kqp.h"
 #include "khal_sync.h"
 #include "kode_log.h"
@@ -1449,6 +1449,18 @@ void kaos_display_register(void);
  */
 void display_state_request(void);
 
+/**
+ * @brief Subscribe @p who to DISPLAY_STATE_SIG, AO_Display's report of the panel.
+ *
+ * A bare subscription names nobody: this call is what links AO_Display into
+ * an app whose AO needs the panel up, so that kode_init() starts it and its
+ * bring-up publishes the state. It posts nothing, so an initial transition
+ * that runs before AO_Display's start may call it.
+ *
+ * @param who The listening Active Object.
+ */
+void display_state_subscribe(QActive const *who);
+
 #if CONFIG_KODE_LOWPOWER
 /**
  * @brief Ask AO_Display to light the glass for the minute's glyphs, then let it
@@ -1566,16 +1578,16 @@ void display_capture_release(void);
  * that begins a shot must end it.
  */
 
-/** @brief The largest JPEG a shot holds, and the size of its buffer. A frame
- *         that encodes larger is refused with KODE_ERROR. */
+/** @brief The largest JPEG a shot or a frame holds, and the size of its buffer.
+ *         A glass that encodes larger is refused with KODE_ERROR. */
 #define KSHOT_JPEG_CAP  (64U * 1024U)
 
 /**
  * @brief Ask AO_Display for the glass as one JPEG.
  *
  * Answered with DISPLAY_SHOT_RSP_SIG to @p who: the length and KODE_OK;
- * KODE_DENIED codec busy or a shot already lent; KODE_NO_RESOURCES no codec (no
- * KODEOS_MIRROR, or start-up failed), no framebuffer or no PSRAM; KODE_ERROR
+ * KODE_DENIED codec busy or a shot or frame already lent; KODE_NO_RESOURCES no
+ * codec (no KODEOS_MIRROR, or start-up failed), no framebuffer or no PSRAM; KODE_ERROR
  * larger than KSHOT_JPEG_CAP. Only KODE_OK lends. The buffer is kept after the
  * first shot; a shot touches no mirror credit or dirty range.
  *
@@ -1585,16 +1597,38 @@ void display_capture_release(void);
 void display_shot_request(QActive *who, uint8_t quality);
 
 /**
- * @brief The shot: a complete JPEG.
+ * @brief Ask AO_Display for a frame: the glass as one JPEG, only when it changed.
  *
- * Valid only between a DISPLAY_SHOT_RSP_SIG that said KODE_OK and the
- * matching display_shot_release(). Read it, do not keep it.
+ * Answered with DISPLAY_FRAME_RSP_SIG to @p who. The glass changed when rows
+ * reached it since the last request, or when a change is still owed: one whose
+ * frame was neither lent nor refused as too big. Not changed and not @p always:
+ * @c changed false, KODE_OK, nothing lent. Otherwise @c changed is true and the
+ * answer is a shot's, with its statuses and its loan: display_shot_buf(), then
+ * display_shot_release(); KODE_DENIED too when the pixel accelerator refuses.
+ * While the mirror streams, paused or not, the changed rows are its own: the
+ * answer is KODE_DENIED at once with @c changed false, @p always or not, and
+ * nothing is read, made or owed. The first request after it must be @p always:
+ * the rows that changed under it are not seen. Needs CONFIG_KODEOS_MIRROR.
+ *
+ * @param who     The AO the answer goes to.
+ * @param scale   1 for full size, 2 to also halve both axes. Any other value
+ *                is corrected to 1.
+ * @param quality JPEG quality, 1..100.
+ * @param always  Make the frame even of a glass that did not change.
+ */
+void display_frame_request(QActive *who, uint8_t scale, uint8_t quality, bool always);
+
+/**
+ * @brief The shot, or the frame: a complete JPEG.
+ *
+ * Valid only between the DISPLAY_SHOT_RSP_SIG or DISPLAY_FRAME_RSP_SIG that lent
+ * it and the matching display_shot_release(). Read it, do not keep it.
  *
  * @return The JPEG, or NULL when nothing is lent.
  */
 const uint8_t *display_shot_buf(void);
 
-/** @brief Give the shot back: the buffer is kept for the next one, but it is
+/** @brief Give the shot or the frame back: the buffer is kept for the next one, but it is
  *         no longer lent, and display_shot_buf() answers NULL again. */
 void display_shot_release(void);
 
@@ -1670,8 +1704,15 @@ kode_status_t display_compose_run(display_compose_ask_t *ask, display_compose_t 
  * credit window the host operates with display_mirror_ack(). AO_Display owns the
  * codec and the PPA scaler because it owns the panel. Compiled under
  * CONFIG_KODEOS_MIRROR (which needs CONFIG_KODEOS_SCREENSHOT): off, these four
- * symbols, their two claims and ~530 KB of buffers do not exist.
+ * symbols and display_frame_request(), their two claims and ~530 KB of buffers do not exist.
  */
+
+/** @brief The highest JPEG quality a mirror hands the codec.
+ *
+ * The verb accepts q=1..100, but a full panel measured 19.7 KB at q70; much
+ * higher qualities would overflow the console mirror's 32 KB and drop every frame.
+ */
+#define KMIRROR_QUALITY_MAX   70U
 
 /**
  * @brief Start streaming the panel.
@@ -1953,17 +1994,19 @@ uint32_t buttons_presses(uint8_t id);
 /**
  * @brief Publish one button change as though AO_Buttons had confirmed it.
  *
- * The console's `btn`: indistinguishable downstream, and buttons_down() follows it.
- * Stamped with the call's time; safe from any task. It starts no hold clock and
- * feeds no double-press detector: a script publishes hold or double itself
- * (`btn ... state=hold|double`).
+ * The console's `btn`: downstream it reads as a thumb's, but for ButtonEvt's
+ * `remote`, and buttons_down() follows it. Stamped with the call's time; safe
+ * from any task. It starts no hold clock and feeds no double-press detector: a
+ * script publishes hold or double itself (`btn ... state=hold|double`).
  *
  * @param id      A kdrv_button_t.
  * @param pressed The new state.
+ * @param remote  What the event's `remote` says: true when a console line
+ *                from the Kode channel or a scheduled entry asked for it.
  * @return false for an id out of range or a dry event pool (nothing
  *         published, nothing recorded); true once published.
  */
-bool buttons_inject(uint8_t id, bool pressed);
+bool buttons_inject(uint8_t id, bool pressed, bool remote);
 
 /**
  * @brief Turn the pad with the glass, by @p quarter_turns.
@@ -2130,9 +2173,10 @@ bool power_boost_test_request(QActive *who, bool on);
 /* ---- AO_Radio: owner of the ESP32-C5 radio coprocessor ------------------
  * The C5's EN line, the esp-hosted SDIO link, its GPIOs (by RPC) and its flash,
  * all through one sequential RPC channel: one job in flight, blocking work on the
- * AO's workers. With the link off the C5 runs its own firmware (microSD and amp
- * power included). Around the link it moves AO_Storage's card between mount paths:
- * esp-hosted takes the SDMMC controller. Compiled under CONFIG_KODEOS_RADIO;
+ * AO's workers. With the link off the C5 runs its own firmware (amp power
+ * included). The link and AO_Storage's card share the SDMMC controller on two
+ * slots, and the card stays mounted as the link comes and goes. Compiled under
+ * CONFIG_KODEOS_RADIO;
  * publishes RADIO_STATE_SIG on every change and on request.
  */
 extern QActive * const AO_Radio;    /**< The C5 owner AO. */
@@ -2148,13 +2192,22 @@ void kaos_radio_register(void);
 /** @brief Where the C5 link is (RadioStateEvt.link). */
 typedef enum {
     KRADIO_OFF = 0,   /**< No link. The C5 runs its own firmware unbothered. */
-    KRADIO_STARTING,  /**< Bring-up in flight: the C5 is being reset, the
-                       *   card is unmounted until the link settles.         */
+    KRADIO_STARTING,  /**< Bring-up in flight: the C5 is being reset.       */
     KRADIO_UP,        /**< CP_INIT seen; the RPC channel answers.            */
     KRADIO_STOPPING,  /**< Teardown in flight.                               */
     KRADIO_FAILED,    /**< Bring-up failed or the transport dropped. A new
                        *   RADIO_UP_REQ_SIG retries from scratch.            */
 } kradio_link_t;
+
+/** @brief How the C5's kode_c5 release meets KDRV_C5_RELEASE_MIN
+ *         (RadioStateEvt.c5_fit, radio_c5_fit()). */
+typedef enum {
+    KRADIO_C5_FIT_UNKNOWN = 0, /**< No link up, a slave that is not kode_c5,
+                                *   or a version that is not a release.    */
+    KRADIO_C5_FIT_YES,         /**< The minimum or a newer release.         */
+    KRADIO_C5_FIT_OLD,         /**< Older than the minimum: the C5 needs a
+                                *   newer kode_c5 for this firmware.        */
+} kradio_c5_fit_t;
 
 /**
  * @brief Ask AO_Radio to bring the C5 link up. Outcome: RADIO_STATE_SIG.
@@ -2198,8 +2251,8 @@ bool radio_state_request(void);
 void radio_park_request(kdrv_radio_note_t target);
 
 /**
- * @brief The interface reads its first screen off the card: leave it mounted
- *        through this boot's first connect, and hold the link's first words.
+ * @brief The interface reads its first screen off the card: hold the link's
+ *        first words.
  *
  * Called before AO_Radio starts. radio_boot_release() ends the hold, and
  * KDRV_RADIO_GATE_MS does if nobody calls it.
@@ -2347,12 +2400,16 @@ bool wifi_frames_request(QActive *who, bool on, uint8_t channel);
  */
 bool ble_heard_request(QActive *who, bool on);
 
+#define KODE_WIFI_PASS_MIN  8U  /**< Bytes of a Wi-Fi password that is not empty, at least (WPA2 passphrase). */
+
 /**
  * @brief Ask AO_Radio to join @p ssid.
  *
  * Answered with WIFI_STATE_SIG: got-ip, or the refusal. Passwords live in the C5's
  * vault: a saved network asked with an empty @p pass is joined without a password
  * crossing the link; otherwise @p pass is sent once and kept if @p remember.
+ * The join carries no generation (KQP_SCAN_GEN_NONE); wifi_join_request_gen()
+ * gives it one.
  *
  * @param ssid     The network to join.
  * @param pass     Its password; empty for a saved network or an open one.
@@ -2362,6 +2419,30 @@ bool ble_heard_request(QActive *who, bool on);
  *         and then nothing answers.
  */
 bool wifi_join_request(const char *ssid, const char *pass, bool remember);
+
+/**
+ * @brief Ask AO_Radio to join @p ssid, as wifi_join_request(), with a
+ *        generation that tells its answer from every other state.
+ *
+ * Exactly one WIFI_STATE_SIG carries the generation in WifiStateEvt.join_gen:
+ * the one that ends this join. That is its outcome, the refusal, or, with
+ * WifiStateEvt.join_dropped, the news that it never ran (a newer join or the
+ * automatic round took its place, or Wi-Fi switched off, a leave or the
+ * link's end dropped it while it waited). Every state published for another
+ * reason carries KQP_SCAN_GEN_NONE. The generation comes from the count
+ * wifi_scan_request() takes its own from.
+ *
+ * @param ssid     The network to join.
+ * @param pass     Its password; empty for a saved network or an open one.
+ * @param remember Save the network in the vault once it has worked.
+ * @param gen      Out: this request's generation; NULL for none, and then the
+ *                 join carries KQP_SCAN_GEN_NONE, as wifi_join_request()'s.
+ * @return true when the request was posted; false when the event pool was
+ *         dry or AO_Radio's queue is within KQP_RADIO_POST_MARGIN of full,
+ *         and then nothing answers.
+ */
+bool wifi_join_request_gen(const char *ssid, const char *pass, bool remember,
+                           uint8_t *gen);
 
 /**
  * @brief The event wifi_join_request() posts, built for a caller that posts it itself.
@@ -2375,12 +2456,35 @@ QEvt const *wifi_join_evt(const char *ssid, const char *pass, bool remember);
 /**
  * @brief Leave the network. The credentials stay remembered.
  *
- * wifi_forget_request() forgets them.
+ * wifi_forget_request() forgets them. A leave that comes while a join runs or
+ * waits, during the round over the remembered networks or while the link is
+ * down is kept and made as soon as AO_Radio can; from then on nothing joins a
+ * network by itself until somebody asks for one.
  *
  * @return true when the request was posted; false when AO_Radio's queue is
  *         within KQP_RADIO_POST_MARGIN of full, and then nothing answers.
  */
 bool wifi_leave_request(void);
+
+/**
+ * @brief Whether a leave is made and nobody has asked for a network since,
+ *        as AO_Radio last wrote it. Never waits; false before the first leave.
+ * @return true when the board stays off Wi-Fi networks until somebody asks.
+ */
+bool wifi_leave_done(void);
+
+/**
+ * @brief Whether the C5's vault is known to keep no network, as AO_Radio last
+ *        wrote it. Never waits.
+ *
+ * True once the vault's listing on the link that is up says it keeps none:
+ * an autojoin round then has nothing to try and starts nothing. False when it
+ * keeps one, and while nothing is known: before the link's first listing,
+ * with the link down, and from a join's REMEMBER to the listing after it.
+ *
+ * @return true when no remembered network can be joined.
+ */
+bool wifi_none_remembered(void);
 
 /**
  * @brief The event wifi_leave_request() posts, for a caller that posts it itself.
@@ -2479,6 +2583,13 @@ bool wifi_list_request(void);
 
 /**
  * @brief Ask AO_Radio to forget @p ssid. Does not disconnect.
+ *
+ * Answered with one published WIFI_FORGET_SIG once the forget has ended: the
+ * C5's vault forgot the network or refused it, no answer came, or the link
+ * went. A vault busy with another request, or no link, is answered at once
+ * and forgets nothing. A forget the vault answered is followed by the saved
+ * networks read again.
+ *
  * @param ssid The network.
  * @return true when the request was posted; false when the pool is dry or
  *         AO_Radio's queue is within KQP_RADIO_POST_MARGIN of full - nothing
@@ -2935,6 +3046,21 @@ void ble_pair_subscribe(QActive const *who);
 kode_status_t radio_c5_release(char *out, size_t len);
 
 /**
+ * @brief Whether the C5's kode_c5 release is one this firmware works with.
+ *
+ * Reads the same snapshot as radio_c5_release(), and nothing blocks. The
+ * release is compared with KDRV_C5_RELEASE_MIN; a kode_c5 from before its own
+ * releases counts as KDRV_C5_RELEASE_UNSTAMPED. RadioStateEvt carries the same
+ * answer while the link is up, and `info`'s `>|fw` record prints it. Beside
+ * AO_Radio's start, so the call links AO_Radio (tools/check_starts.sh).
+ *
+ * @return KRADIO_C5_FIT_YES or KRADIO_C5_FIT_OLD while the link is up to a
+ *         kode_c5; KRADIO_C5_FIT_UNKNOWN with no link up, for a slave that
+ *         is not kode_c5, and for a version that is not a release.
+ */
+kradio_c5_fit_t radio_c5_fit(void);
+
+/**
  * @brief Send AO_Radio one input report of the HID service, for its host.
  *
  * Claims the driver's ring and posts the report; never blocks. The HID
@@ -3108,10 +3234,12 @@ void net_test_request(void);
 /**
  * @brief Ask AO_Net to leave the Kode channel before a restart.
  *
- * AO_Boot's request. With the channel live AO_Net says "offline" and stops the
- * client cleanly (no last will); then one BOOT_NET_LEFT_SIG to AO_Boot. No new
- * session starts for the rest of the boot. A second request while one is owed is
- * dropped. Compiled under CONFIG_KODEOS_NET; guard the call the same way.
+ * AO_Boot's request. A mirror over HTTP ends. With the channel live AO_Net
+ * publishes the replies that wait, says "offline" and stops the client cleanly
+ * (no last will); then, the mirror's request closed too, one BOOT_NET_LEFT_SIG
+ * to AO_Boot. No new session or mirror starts for the rest of the boot. A second
+ * request while one is owed is dropped. Compiled under CONFIG_KODEOS_NET; guard
+ * the call the same way.
  */
 void net_leave_request(void);
 
@@ -3271,11 +3399,11 @@ void mqtt_state_request(void);
 typedef enum {
     CHAN_OFF = 0,       /**< Not part of this firmware, or `chan` is off.   */
     CHAN_NO_NET,        /**< No address: Wi-Fi is off or not joined.        */
-    CHAN_NO_IDENTITY,   /**< The C5 holds no certificate. Terminal.         */
+    CHAN_NO_IDENTITY,   /**< The C5 holds no certificate. No try until a new address or `chan=on`. */
     CHAN_JOINING,       /**< Challenge, signature, connect, broker.         */
     CHAN_UP,            /**< Connected: commands may arrive.                */
-    CHAN_WAITING,       /**< A try failed; the next one is on a timer.      */
-    CHAN_REFUSED        /**< The api refused the certificate. Terminal.     */
+    CHAN_WAITING,       /**< A try failed; the next one is on a timer, or at `chan=on`. */
+    CHAN_REFUSED        /**< The api refused the certificate. No try until a new address or `chan=on`. */
 } chan_state_t;
 
 /** @brief What the broker did with the channel's session (ChannelStateEvt.session). */
@@ -3327,10 +3455,6 @@ void net_line_busy(void);
  * AO_Net PUTs the glass as JPEG to `shots` + token with the channel's JWT
  * (CONFIG_KODEOS_SHOT_HTTP). KSHOT_TOKEN_MAX and KSHOT_ID_MAX are in kqp_config.h.
  */
-#define KSHOT_FPS_MAX       10U   /**< Most frames a second a stream asks for. */
-#define KSHOT_FPS_DEFAULT    2U   /**< A stream's rate when the order names none. */
-#define KSHOT_SECS_MAX     300U   /**< Longest stream, in seconds.             */
-#define KSHOT_SECS_DEFAULT  60U   /**< A stream's length when the order names none. */
 #define KSHOT_QUALITY       80U   /**< JPEG quality of every upload.           */
 
 /** @brief How an upload ended (NetShotRspEvt.result). */
@@ -3342,19 +3466,15 @@ typedef enum {
     KSHOT_R_BUSY,        /**< The codec or the network worker was taken, or
                           *   an upload is already under way.                */
     KSHOT_R_SIZE,        /**< The glass encodes past KSHOT_JPEG_CAP.        */
-    KSHOT_R_CHANNEL,     /**< Channel down, no `shots` link, or link and
+    KSHOT_R_CHANNEL      /**< Channel down, no `shots` link, or link and
                           *   token too long for one URL.                    */
-    KSHOT_R_STREAM,      /**< A stream was accepted and runs on its own.     */
-    KSHOT_R_STOPPED,     /**< A stop order ended the running stream.         */
-    KSHOT_R_NO_STREAM    /**< A stop order found no stream running.          */
 } kshot_result_t;
 
 /** @brief Which upload runs now (ChannelStateEvt.shot). */
 /* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t event field, which keeps ChannelStateEvt small */
 typedef enum {
     KSHOT_IDLE = 0,      /**< None.                                          */
-    KSHOT_ONE,           /**< A capture, until it is answered.               */
-    KSHOT_STREAM         /**< A stream, until it ends.                       */
+    KSHOT_ONE            /**< A capture, until it is answered.               */
 /* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t event field, which keeps ChannelStateEvt small */
 } kshot_mode_t;
 
@@ -3377,21 +3497,160 @@ bool kshot_token_valid(const char *token);
  *
  * @param who   The AO the answer goes to.
  * @param token The upload token (kshot_token_valid()).
- * @param fps   Frames a second; 0 with @p secs 0 asks for one capture.
- * @param secs  How long a stream runs, in seconds.
  */
-void net_shot_request(QActive *who, const char *token, uint8_t fps,
-                      uint16_t secs);
+void net_shot_request(QActive *who, const char *token);
+
+#if CONFIG_KODEOS_DUMP_HTTP
+/* ---- Fault reports, over the Kode channel's session ----------------------
+ * The connect answer may name an HTTPS prefix, `dumps`. AO_Net PUTs the core
+ * dump of a kodeOS fault to `dumps` + kdump_name() with the channel's JWT and
+ * erases it once the service has stored it (CONFIG_KODEOS_DUMP_HTTP).
+ */
+#define KDUMP_CRC_HEX   8U   /**< Hex digits of the image's CRC32 in a dump's name. */
+
+/** @brief Characters of a dump's name, without its terminator: the SHA, a
+ *         dash, the CRC. */
+#define KDUMP_NAME_MAX  (KDRV_COREDUMP_SHA_HEX + 1U + KDUMP_CRC_HEX)
+
+/** @brief How a fault report ended (NetDumpRspEvt.result). */
+typedef enum {
+    KDUMP_R_OK = 0,      /**< The service took it (201); the dump is erased. */
+    KDUMP_R_REFUSED,     /**< Any other answer; `http` says which. The dump
+                          *   stays.                                         */
+    KDUMP_R_NO_ANSWER,   /**< TLS, socket or timeout. The dump stays.        */
+    KDUMP_R_BUSY,        /**< The worker or another upload holds the network,
+                          *   or there is no memory for the dump.            */
+    KDUMP_R_CHANNEL,     /**< The channel is down or names no `dumps` link.  */
+    KDUMP_R_NONE         /**< No dump of a kodeOS image is in flash, or it
+                          *   cannot be read.                                */
+} kdump_result_t;
 
 /**
- * @brief Ask AO_Net to end the running stream of uploads (`stopped`).
+ * @brief The name a core dump is uploaded under: `<sha>-<crc>`.
  *
- * Answered with one NET_SHOT_RSP_SIG to @p who: KSHOT_R_STOPPED or
- * KSHOT_R_NO_STREAM. A full pool drops the request with an error line.
+ * @param out Receives the name and a terminator.
+ * @param cap Bytes @p out holds; KDUMP_NAME_MAX + 1 fits any dump.
+ * @param sha The image's SHA prefix: 1 to KDRV_COREDUMP_SHA_HEX characters of
+ *            `[0-9a-f]`.
+ * @param crc The dump's CRC32, written as eight lowercase hex digits.
+ * @return true when @p out holds the name; false for a NULL or empty @p sha,
+ *         a byte outside `[0-9a-f]`, or too little room.
+ */
+bool kdump_name(char *out, size_t cap, const char *sha, uint32_t crc);
+
+/**
+ * @brief Ask AO_Net to send the core dump of a kodeOS fault to the Kode
+ *        channel's `dumps` link.
+ *
+ * A 201 erases the dump, also one that comes after AO_Net's guard answered;
+ * anything else leaves it in flash. Never asserts, neither the request nor
+ * its answer.
  *
  * @param who The AO the answer goes to.
+ * @return true when the request is in AO_Net's queue: one NET_DUMP_RSP_SIG
+ *         (NetDumpRspEvt) normally comes to @p who. An answer that finds no
+ *         event block or no slot in @p who's queue is lost with a WARN, so
+ *         the asker keeps a guard of its own on the wait. false when nothing
+ *         was asked and no answer will come: @p who is NULL, the event pool
+ *         has no block, or AO_Net's queue is within KQP_NET_CMD_MARGIN of
+ *         full.
  */
-void net_shot_stop_request(QActive *who);
+bool net_dump_request(QActive *who);
+#endif /* CONFIG_KODEOS_DUMP_HTTP */
+
+/* ---- The mirror, over the Kode channel's session -------------------------
+ * The connect answer may name an HTTPS prefix, `mirror`; an order names a
+ * token. AO_Net streams the glass as JPEG parts to `mirror` + token
+ * (CONFIG_KODEOS_MIRROR_HTTP).
+ */
+#define KMIRROR_HTTP_SECS_MAX      3600U /**< The longest a stream is ordered for, in seconds. */
+#define KMIRROR_HTTP_SECS_DEFAULT  300U  /**< How long one runs when the order says nothing.   */
+#define KMIRROR_HTTP_FPS_MAX       15U   /**< The most frames a second asked of AO_Display.    */
+#define KMIRROR_HTTP_IDLE_MS       2000U /**< With no part sent for this long, the next frame
+                                          *   is sent whether the glass changed or not.        */
+#define KMIRROR_HTTP_SCALE_DEFAULT 1U    /**< The scale when the order says nothing.           */
+
+/** @brief Why a mirror over HTTP ended. */
+typedef enum {
+    KMIRROR_W_NONE = 0,   /**< It did not end.                              */
+    KMIRROR_W_STOPPED,    /**< `mirror_stop`.                               */
+    KMIRROR_W_TIME,       /**< The time it was ordered for ran out.         */
+    KMIRROR_W_EXPIRED,    /**< The service ended the stream.                */
+    KMIRROR_W_REFUSED,    /**< The service refused the order.               */
+    KMIRROR_W_NETWORK,    /**< The connection or a write failed.            */
+    KMIRROR_W_CHANNEL,    /**< The channel left.                            */
+    KMIRROR_W_REPLACED,   /**< Another mirror was started.                  */
+    KMIRROR_W_DISPLAY,    /**< AO_Display gave no frame.                    */
+    KMIRROR_W_RESTING     /**< The board went to rest.                      */
+} kmirror_why_t;
+
+/**
+ * @brief The word the console and the log say for a reason.
+ *
+ * @param why A kmirror_why_t.
+ * @return The word; `-` for KMIRROR_W_NONE and for a value that is none.
+ */
+const char *kmirror_why_word(uint8_t why);
+
+/** @brief Whether AO_Net took an order (NetMirrorRspEvt.result). */
+/* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t event field, which keeps its event small */
+typedef enum {
+    KMIRROR_R_OK = 0,     /**< Taken: the stream opens.                     */
+    KMIRROR_R_CHANNEL,    /**< The channel is down or names no `mirror` link. */
+    KMIRROR_R_BUSY        /**< What the stream needs is taken.              */
+/* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t event field, which keeps its event small */
+} kmirror_result_t;
+
+/** @brief What the mirror over HTTP is doing (NetMirrorInfoEvt.state). */
+/* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t event field, which keeps its event small */
+typedef enum {
+    KMIRROR_S_IDLE = 0,   /**< Nothing.                                     */
+    KMIRROR_S_OPENING,    /**< Its connection is being opened.              */
+    KMIRROR_S_RUNNING     /**< Frames leave.                                */
+/* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t event field, which keeps its event small */
+} kmirror_state_t;
+
+/**
+ * @brief Ask AO_Net to stream the glass to the Kode channel's `mirror` link.
+ *
+ * Answered with one NET_MIRROR_RSP_SIG (NetMirrorRspEvt) to @p who. The token is
+ * copied and never logged. Never asserts.
+ *
+ * @param who     The AO the answer goes to.
+ * @param token   The stream's token (kshot_token_valid()).
+ * @param scale   1 for the whole glass, 2 to halve both axes.
+ * @param quality 1 to KMIRROR_QUALITY_MAX.
+ * @param secs    How long it runs: 1 to KMIRROR_HTTP_SECS_MAX.
+ * @return true when the request is in AO_Net's queue. false when no answer
+ *         will come: the event pool has no block, or AO_Net's queue is within
+ *         KQP_NET_CMD_MARGIN of full.
+ */
+bool net_mirror_request(QActive *who, const char *token, uint8_t scale,
+                        uint8_t quality, uint16_t secs);
+
+/**
+ * @brief Ask AO_Net to end the stream. Answers nobody, never asserts.
+ *
+ * With no stream it changes nothing, the last stream's reason included.
+ *
+ * @param why A kmirror_why_t: why the stream ended, as NetMirrorInfoEvt tells it.
+ * @return true when the request is in AO_Net's queue. false, and a stream goes
+ *         on, when the event pool has no block or AO_Net's queue is within
+ *         KQP_NET_CMD_MARGIN of full.
+ */
+bool net_mirror_stop(uint8_t why);
+
+/**
+ * @brief Ask AO_Net what the stream is doing, or how the last one ended.
+ *
+ * Answered with one NET_MIRROR_INFO_SIG (NetMirrorInfoEvt) to @p who. Never asserts.
+ *
+ * @param who The AO the answer goes to.
+ * @return true when the request is in AO_Net's queue. false when no answer
+ *         will come: the event pool has no block, or AO_Net's queue is within
+ *         KQP_NET_CMD_MARGIN of full.
+ */
+bool net_mirror_info_request(QActive *who);
 
 /* ---- AO_Storage: owner of the microSD and the internal FAT --------------
  * The only code in kodeOS that opens a file. Listing is published on the bus
@@ -3458,22 +3717,6 @@ typedef enum {
 
 /** @brief Ask AO_Storage to do @p op to @p medium. */
 void storage_request(kdrv_medium_t medium, storage_op_t op);
-
-/**
- * @brief The same, and tell @p who when the command has run.
- *
- * A card mount runs on AO_Storage's worker, so the post returning says nothing.
- * STORAGE_CMD_RSP_SIG, posted to @p who once per accepted request, does: when the
- * call returns or its deadline passes.
- *
- * @param medium The medium.
- * @param op     What to do to it.
- * @param who    Who is waiting; not NULL.
- * @return true when the request is with AO_Storage and the answer will come;
- *         false when no event was left to carry it, and none will.
- */
-bool storage_request_answered(kdrv_medium_t medium, storage_op_t op,
-                              QActive *who);
 
 /**
  * @brief What to do to a pair of paths (STORAGE_PAIR_REQ_SIG).
@@ -4698,6 +4941,40 @@ typedef enum {
 kboot_app_end_t boot_app_end(void);
 
 /**
+ * @brief How the kodeOS that ran before this boot ended, whichever slot it ran
+ *        from.
+ *
+ * From the chip's reset reason, and only when no app ran in between: a fault
+ * after an app is the app's (kboot_app_end_t).
+ */
+typedef enum {
+    KBOOT_OS_END_NONE = 0,   /**< No fault of kodeOS's own before this boot.    */
+    KBOOT_OS_END_PANIC,      /**< A panic or a CPU lockup.                      */
+    KBOOT_OS_END_WATCHDOG    /**< Any watchdog.                                 */
+} kboot_os_end_t;
+
+/**
+ * @brief How kodeOS ended before this boot, as AO_Boot worked it out on the
+ *        way up.
+ *
+ * @return KBOOT_OS_END_NONE when no fault of kodeOS's own came before this
+ *         boot; always KBOOT_OS_END_NONE in the app role.
+ */
+kboot_os_end_t boot_os_end(void);
+
+/**
+ * @brief Whether the fault before this boot left a core dump of a kodeOS image.
+ *
+ * Read once, on the way up, and only when boot_os_end() is a fault whose reset
+ * boot_dump_explains(): the coredump partition then holds a dump whose ELF
+ * SHA-256 is that of a kodeOS image in flash (kdrv_coredump_t.kodeos).
+ *
+ * @return true when that dump is waiting; false on every other boot, and
+ *         always in the app role.
+ */
+bool boot_os_dump(void);
+
+/**
  * @brief What boot_app_offset() answers when no app ran before this boot.
  *
  * No image sits here: every one starts on a KAPPS_ALIGN page of the apps
@@ -4733,9 +5010,35 @@ uint32_t boot_app_offset(void);
 kboot_app_end_t boot_app_end_of(kboot_reason_t r, int reason);
 
 /**
+ * @brief Classify how kodeOS ended before this boot from the chip's reset reason.
+ *
+ * Pure, so a table test holds the whole mapping. An unknown reason reads as
+ * NONE: a false fault would blame a healthy kodeOS.
+ *
+ * @param reason    What the chip says reset it: a KDRV_RESET_ value (kdrv_slot.h),
+ *                  or any other number.
+ * @param after_app An app ran before this boot, so the reason is the app's.
+ * @return KBOOT_OS_END_NONE when @p after_app; otherwise PANIC (panic, CPU
+ *         lockup), WATCHDOG (any watchdog) or NONE for every other reason.
+ */
+kboot_os_end_t boot_os_end_of(int reason, bool after_app);
+
+/**
+ * @brief Whether a core dump can explain a reset of this reason.
+ *
+ * Pure. The panic handler writes the dump on a panic and on the interrupt and
+ * task watchdogs; any other reset leaves the partition as it was.
+ *
+ * @param reason What the chip says reset it: a KDRV_RESET_ value, or any other number.
+ * @return true for KDRV_RESET_PANIC, KDRV_RESET_INT_WDT and KDRV_RESET_TASK_WDT;
+ *         false otherwise.
+ */
+bool boot_dump_explains(int reason);
+
+/**
  * @brief The crashes in a row of the running kodeOS slot, this boot counted.
  *
- * Pure, with boot_app_end_of()'s classes: a panic or watchdog adds one, up to
+ * Pure, with boot_os_end_of()'s classes: a panic or watchdog adds one, up to
  * KODE_BOOT_CRASHES_MAX; a brownout or glitch changes nothing; anything else resets
  * the count to none.
  *
@@ -4774,6 +5077,15 @@ void boot_system_up(void);
  */
 const char *boot_app_end_name(kboot_app_end_t e);
 
+/**
+ * @brief The word for how kodeOS ended, as the log prints it.
+ *
+ * @param e The class.
+ * @return "none", "panic" or "watchdog"; "?" for a value that is none of them.
+ *         Never NULL.
+ */
+const char *boot_os_end_name(kboot_os_end_t e);
+
 /** @brief Ask AO_Boot to switch kodeOS to its other OTA slot. The board resets. */
 void boot_os_switch_request(void);
 
@@ -4797,8 +5109,8 @@ void boot_info_request(void);
  * @brief The request that has AO_Boot reset the board (BOOT_EXIT_REQ_SIG); it
  *        does not touch otadata.
  *
- * How an app goes home (kode_sys_exit_to_os()): the app never confirmed its
- * PENDING_VERIFY slot, so the next boot is kodeOS.
+ * How an app goes home (kode_sys_exit_to_os()): AO_Boot retires a sticky boot
+ * request first (a mailbox install's), so the next boot is kodeOS.
  * @return A static event; never NULL.
  */
 QEvt const *boot_exit_evt(void);
@@ -4834,7 +5146,7 @@ typedef enum {
  * @brief The word for a step of the factory reset, as the console prints it.
  *
  * @param step A kboot_reset_step_t.
- * @return "find", "install", "apps", "files", "link", "wipe", "nvs",
+ * @return "find", "link", "install", "wipe", "apps", "files", "nvs",
  *         "request" or "done"; "?" for a value that is none of them. Never
  *         NULL.
  */
@@ -4879,8 +5191,9 @@ void boot_radio_parked(void);
  * @brief Tell AO_Boot that AO_Net has left the Kode channel for the jump.
  *
  * AO_Net's answer to net_leave_request(), exactly once per request: the
- * client is stopped cleanly (the broker discards the last will) or there was
- * none. The jump may go on.
+ * replies that could go are out, the client is stopped cleanly (the broker
+ * discards the last will) and the mirror's request closed, or there was none.
+ * The jump may go on.
  */
 void boot_net_left(void);
 
@@ -5462,7 +5775,8 @@ void sched_system_up(void);
 /**
  * @brief Set an entry of the console: a name, a time, a line to run.
  *
- * Stored. @p when "off" removes the entry, or switches `mqtt` off (whose @p cmd
+ * Stored in kodeOS; in an app the entry lives in RAM until the next reset.
+ * @p when "off" removes the entry, or switches `mqtt` off (whose @p cmd
  * must be NULL or empty). Answered with the entry, then the end; the end alone
  * when it is gone. Safe from any task.
  *

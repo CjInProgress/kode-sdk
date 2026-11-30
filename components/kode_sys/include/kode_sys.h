@@ -356,9 +356,34 @@ kode_status_t kode_sys_wifi_connect(const char *ssid, const char *pass);
 
 /**
  * @brief Ask AO_Radio to leave the network; the credentials stay remembered.
+ *
+ * Asked while a join runs or waits, during the round over the remembered
+ * networks or while the link is down, the leave is kept and made as soon as
+ * AO_Radio can; kode_sys_wifi_left() says when it is.
+ *
  * @return As the commands' rule above; KODE_DENIED without CONFIG_KODEOS_WIFI.
  */
 kode_status_t kode_sys_wifi_disconnect(void);
+
+/**
+ * @brief Whether a leave is made and nobody has asked for a network since:
+ *        AO_Radio joins none by itself until somebody does. Never waits.
+ * @note Naming it links AO_Radio, as the commands do.
+ * @return true when it is; false before the first leave, and without
+ *         CONFIG_KODEOS_WIFI.
+ */
+bool kode_sys_wifi_left(void);
+
+/**
+ * @brief Whether the C5 is known to remember no network: a join with a NULL
+ *        name has nothing to try. Never waits.
+ * @note Naming it links AO_Radio, as the commands do.
+ * @return true once the radio has read an empty list of remembered networks on
+ *         the link that is up; false when it remembers one, while that list is
+ *         not read yet or a network is being saved, and without
+ *         CONFIG_KODEOS_WIFI.
+ */
+bool kode_sys_wifi_none_remembered(void);
 
 /* ---- Bluetooth: to AO_Radio; DENIED without CONFIG_KODEOS_BLE ----
  * The board's advert carries the console's service and is never changed; an
@@ -540,8 +565,8 @@ kode_status_t kode_sys_power_off(void);
 /** @brief What ends the CPU part of a rest, besides the buttons. */
 typedef struct {
     bool     touch;     /**< A touch; refused with the touch or the panel at rest.          */
-    uint8_t  pin;       /**< A position of the expansion header, KODE_SYS_EXP_POS_MIN to
-                         *   KODE_SYS_EXP_POS_MAX; 0 for none. It must be free or an input
+    uint8_t  pin;       /**< A J3 pin by its IO number, KODE_SYS_EXP_IO_FIRST to
+                         *   KODE_SYS_EXP_IO_LAST; 0 for none. It must be free or an input
                          *   with no interrupt attached: an output, a PWM, an analog input, a
                          *   loan or an input somebody listens to refuses the request,
                          *   `pin: in use`. It becomes an input pulled toward the other level;
@@ -614,8 +639,10 @@ kode_status_t kode_sys_rest_end(void);
  * @brief 5 V on the expansion header from the battery, or not.
  * @note 0.5 A, not persisted.
  *
- * Refused while USB is present and while the cell is under the pack's floor;
- * AO_Power stops it on a low cell or a boost fault.
+ * Refused while USB is present, while the cell is under the pack's floor
+ * and from a round for OFF until the board is awake; AO_Power stops it on a
+ * low cell, a boost fault and the round for OFF, and says so with
+ * POWER_BOOST_CUT_SIG.
  * @param on true to switch it on.
  * @return As the commands' rule above.
  */
@@ -659,18 +686,22 @@ typedef ExpPowerDoneEvt kode_sys_exp_power_done_t;
  * drives the pin to the wish as it is at that moment, not as it was when the
  * link was asked for, so an "on" asked while the link comes up is not undone
  * by it. A wish that comes after the connect has read it is carried out by a
- * job once the card is back: the job cannot run during the card's remount.
+ * job once the link is up: the job cannot run while the connect does.
  * AO_Radio takes the rail as unknown until the C5 has driven or let go of
  * the pin, and again after a failed bring-up, a lost link or a C5 update, so
  * a request is carried out, never
  * said done because the rail looked as asked; whoever needs a state asks for
  * it. The rail follows once the C5 can
- * carry the request out: a Wi-Fi sweep delays it by about 40 s and up to
- * 90 s, and an autojoin round by that sweep and up to 20 s for each
- * remembered network that will not have the board (kode.h's
- * KODE_PIN_POWER_MS is the bound). With no C5 link, "on" resets the C5 for
- * about 10 ms to release the pin: the speaker amplifier is off meanwhile and
- * during its boot. "Off" brings the link up, as an asked Wi-Fi scan does: no
+ * carry the request out: a Wi-Fi sweep delays it by up to its ceiling,
+ * KDRV_WIFI_SCAN_TIMEOUT_MS, and an autojoin round by that sweep and up to
+ * 20 s for each remembered network that will not have the board (kode.h's
+ * KODE_PIN_POWER_MS is the bound). Taking over the network a parked C5
+ * kept, at the link-up, is two jobs, the station's start and the wait for
+ * its address (up to 20 s): a switch owed at the link-up goes before both,
+ * and one asked during either goes when that one ends. With no C5 link,
+ * "on" resets the C5 for about 10 ms to release the pin: the speaker
+ * amplifier is off meanwhile and during its boot. "Off" brings the link up,
+ * as an asked Wi-Fi scan does: no
  * service is switched on and nothing is stored, and the C5 then stays up for
  * the rest of the boot (about 85 mA). Claims nothing; J3's 5 V (pins 1 and
  * 20) is not switched.
@@ -696,11 +727,11 @@ kode_status_t kode_sys_exp_power(bool on);
 /* ---- Going home: to AO_Boot ---- */
 
 /**
- * @brief Ask AO_Boot to reset the board.
+ * @brief Ask AO_Boot to reset the board into kodeOS.
  * @note AO_Boot leaves the network, parks the C5 and resets within
- *       KODE_LEAVE_BUDGET_MS; the caller runs on until then. It writes no
- *       boot request, so the reset lands in kodeOS after a launcher start and
- *       in this app again after a mailbox install (README, The boot model).
+ *       KODE_LEAVE_BUDGET_MS; the caller runs on until then. The reset lands
+ *       in kodeOS: an app that came through the mailbox, which every other
+ *       software reset starts again, has its boot request retired first.
  *       kode.h's kode_exit() is this call, asked again until taken, and that
  *       wait.
  * @return As the commands' rule above.
@@ -836,6 +867,19 @@ kode_status_t kode_sys_nvs_set(const char *key, const char *value);
 /** @brief The most symbols one capture holds. */
 #define KODE_SYS_IR_RX_MAX_SYMBOLS   256U
 
+/** @brief The lowest carrier a raw frame is sent on, Hz: the driver's limit. */
+#define KODE_SYS_IR_CARRIER_MIN_HZ   20000U
+
+/** @brief The highest carrier a raw frame is sent on, Hz: the driver's limit. */
+#define KODE_SYS_IR_CARRIER_MAX_HZ   500000U
+
+/** @brief The longest mark or space of a raw frame, us: the C5's RMT symbol, as the driver says. */
+#define KODE_SYS_IR_DURATION_MAX_US  32767U
+
+/** @brief The longest raw frame, ms, a zero space counted as KODE_SYS_IR_DURATION_MAX_US:
+ *         one the C5 says the end of, as the driver says. */
+#define KODE_SYS_IR_FRAME_MAX_MS     1500U
+
 /** @brief One mark (carrier on) and the space after it: @c mark_us, @c space_us. */
 typedef IrSymbol kode_sys_ir_symbol_t;
 
@@ -861,10 +905,16 @@ typedef IrLastRspEvt kode_sys_ir_last_answer_t;
  *       call has returned after a stall. A frame that waited too long to start
  *       is answered KODE_TIMEOUT, unsent.
  * @param me         The asking AO; IR_SEND_RAW_RSP_SIG answers it.
- * @param sym        Symbols, mark first.
+ * @param sym        Symbols, mark first; no mark or space over KODE_SYS_IR_DURATION_MAX_US,
+ *                   and KODE_SYS_IR_FRAME_MAX_MS at most in all, a zero space counted as
+ *                   KODE_SYS_IR_DURATION_MAX_US.
  * @param n          1 to KODE_SYS_IR_RAW_MAX_SYMBOLS.
- * @param carrier_hz The carrier, not 0; 38000 is what the board's own receiver hears.
- * @return As the requests' rules above.
+ * @param carrier_hz KODE_SYS_IR_CARRIER_MIN_HZ to KODE_SYS_IR_CARRIER_MAX_HZ; 38000 is what
+ *                   the board's own receiver hears.
+ * @return As the requests' rules above; KODE_DENIED for a count, a carrier, a duration or
+ *         the frame's length out of range. The answer's @c rc is KODE_OK once the C5 says
+ *         the frame went out, KODE_ERROR when it says the frame failed, KODE_TIMEOUT when it
+ *         said nothing.
  */
 kode_status_t kode_sys_ir_send_raw(QActive *me, const kode_sys_ir_symbol_t *sym, size_t n,
                                    uint32_t carrier_hz);
@@ -1120,9 +1170,9 @@ kode_status_t kode_sys_mag_cal_clear(QActive *me);
 typedef NfcTag kode_sys_nfc_tag_t;
 
 /**
- * @brief The card to present: @c uid, @c uid_len, @c atqa and @c sak to clone
- *        (zero to synthesise), and @c ndef with @c uri, or @c raw_len bytes of
- *        a ready-made @c raw message.
+ * @brief The card to present: @c uid, @c uid_len (4 or 7), @c atqa and @c sak
+ *        to clone (zero to synthesise), and @c ndef with @c uri, or @c raw_len
+ *        bytes of a ready-made @c raw message.
  */
 typedef NfcCard kode_sys_nfc_card_t;
 
@@ -1183,7 +1233,7 @@ kode_status_t kode_sys_nfc_ndef_write_text(QActive *me, const char *text, uint32
  * @param me   The asking AO; NFC_EMU_RSP_SIG answers it once the window is armed
  *             or refused: KODE_ERROR with no reader fitted (not KODE_IO_ERROR)
  *             or a driver that will not emulate, KODE_DENIED while the reader
- *             is held. Every other NFC request is KODE_DENIED meanwhile, and
+ *             is held or for a @c uid_len that is not 0, 4 or 7. Every other NFC request is KODE_DENIED meanwhile, and
  *             only @p me may stop the card.
  * @param card What to present; copied.
  * @return As the requests' rules above.
@@ -1302,7 +1352,9 @@ typedef FileRspEvt kode_sys_file_answer_t;
 /* cppcheck-suppress misra-c2012-2.3 ; an answer's name for the apps that read it, never used inside the SDK */
 /**
  * @brief One entry of a listing (STORAGE_ENTRY_SIG): @c name, @c size, @c is_dir,
- *        and @c pos, its place in the listing.
+ *        @c pos, its place in the listing, and @c name_cut, set when the name
+ *        is longer than @c name holds and is cut at a whole UTF-8 character
+ *        (no path opens the entry by it).
  */
 typedef StorageEntryEvt kode_sys_file_entry_t;
 
@@ -1595,8 +1647,8 @@ kode_status_t kode_sys_udp_send(QActive *me, const char *host, uint16_t port, co
 
 /* ---- Wi-Fi, AO_Radio: one kind, a scan ----
  * The sweep the console's `wifi_scan` runs, over every channel of both bands
- * (about 38 s). With no link AO_Radio brings it up first, as a join does,
- * and switches no service on. The networks are a listing: AO_Radio posts one
+ * (KDRV_WIFI_SCAN_TIMEOUT_MS at most). With no link AO_Radio brings it up
+ * first, as a join does, and switches no service on. The networks are a listing: AO_Radio posts one
  * WIFI_SCAN_ENTRY_SIG per network to @p me while its queue keeps
  * KODE_SYS_LIST_FREE_SLOTS free - the queue rule above, with AO_Radio
  * (KODE_PRIO_RADIO) in AO_Storage's place - then the answer. The newest
@@ -1618,7 +1670,8 @@ kode_status_t kode_sys_udp_send(QActive *me, const char *host, uint16_t port, co
  * CONFIG_KODEOS_WIFI the request is refused at once with KODE_DENIED.
  */
 
-/** @brief The most networks one sweep keeps: the strongest, the rest dropped. */
+/** @brief The most networks one sweep keeps: the strongest access points,
+ *         hidden ones included, the rest dropped. */
 #define KODE_SYS_WIFI_SCAN_MAX  24U
 
 /** @brief One network a sweep found, as the standard layer hands it on. */
@@ -1729,7 +1782,7 @@ kode_status_t kode_sys_wifi_frames(QActive *me, bool on, uint8_t channel);
  * CONFIG_KODEOS_BLE the request is refused at once with KODE_DENIED.
  */
 
-#define KODE_SYS_BLE_SCAN_MAX     24U     /**< The most devices one listen keeps.       */
+#define KODE_SYS_BLE_SCAN_MAX     24U     /**< The most devices one listen keeps: the first heard. */
 #define KODE_SYS_BLE_SCAN_MS_MIN  500U    /**< The shortest listen, ms.                 */
 #define KODE_SYS_BLE_SCAN_MS_MAX  30000U  /**< The longest listen, ms.                  */
 #define KODE_SYS_BLE_ADDR_MAX     18U     /**< Bytes of an address as text, NUL included. */
@@ -1954,7 +2007,10 @@ bool kode_sys_screen_is_asleep(void);
  * @brief Subscribe @p me to TOUCH_EVT_SIG, AO_Touch's report of the finger, and link AO_Touch.
  *
  * Each press, each move while pressed and each release arrives as a
- * TouchEvt: the point, whether the finger is down, and the time it was read.
+ * TouchEvt: the point, whether the finger is down, the time it was read,
+ * whether a release is a still contact that stopped counting as a finger
+ * (`stale`), and whether a console line from the Kode channel or a cron entry
+ * injected it (`remote`).
  * A bare subscription to TOUCH_EVT_SIG links nothing, so no AO_Touch starts
  * and nothing arrives: this call is that subscription with its owner linked.
  * kscreen subscribes its own owner; an AO that reads touch by hand calls this.
@@ -2414,13 +2470,14 @@ kode_status_t kode_sys_battery_read(kode_sys_battery_t *out);
  */
 typedef PowerCriticalEvt kode_sys_battery_critical_t;
 
-/* ---- The expansion header J3: positions 1..14 in the connector's order ----
- * The first call below claims J3 for the app. None switches the module's
- * supply: that is kode_sys_exp_power(), a command.
+/* ---- The expansion header J3: pins IO8 to IO21 ----------------------------
+ * A pin is named by the IO number the case prints next to its hole, which is
+ * the P4 GPIO behind it: IO8 is 8. The first call below claims J3 for the app.
+ * None switches the module's supply: that is kode_sys_exp_power(), a command.
  */
 
-#define KODE_SYS_EXP_POS_MIN        1U      /**< First position, as printed on the connector.  */
-#define KODE_SYS_EXP_POS_MAX        14U     /**< Last position, as printed on the connector.   */
+#define KODE_SYS_EXP_IO_FIRST       8U      /**< IO8, the first pin.                           */
+#define KODE_SYS_EXP_IO_LAST        21U     /**< IO21, the last pin.                           */
 #define KODE_SYS_EXP_PWM_HZ_MIN     1U      /**< Lowest PWM frequency, Hz.                     */
 #define KODE_SYS_EXP_PWM_HZ_MAX     40000U  /**< Highest PWM frequency, Hz.                    */
 #define KODE_SYS_EXP_PWM_DUTY_MAX   1000U   /**< Full duty, in tenths of a percent.            */
@@ -2442,7 +2499,7 @@ typedef enum {
 /** @brief An interrupt callback. Runs in interrupt context. */
 typedef void (*kode_sys_gpio_cb_t)(void *arg);
 
-/** @brief What a position is doing. */
+/** @brief What a pin is doing. */
 typedef enum {
     KODE_SYS_EXP_FREE = 0,  /**< High-Z, nobody's.                       */
     KODE_SYS_EXP_IN,        /**< Digital input, with or without a pull.  */
@@ -2452,9 +2509,9 @@ typedef enum {
     KODE_SYS_EXP_LENT,      /**< Handed to a peripheral driver, by tag.  */
 } kode_sys_exp_mode_t;
 
-/** @brief What a position is. */
+/** @brief What a pin is. */
 typedef struct {
-    uint8_t             gpio;  /**< The GPIO behind the position.        */
+    uint8_t             gpio;  /**< The GPIO behind the pin: its IO number. */
     bool                adc;   /**< It has an ADC channel.               */
     bool                lp;    /**< It is an LP pin.                     */
     kode_sys_exp_mode_t mode;  /**< What it is doing.                    */
@@ -2469,113 +2526,113 @@ typedef enum {
 } kode_sys_exp_bus_t;
 
 /**
- * @brief Make @p pos a digital input, pulled as @p bias says.
- * @param pos  The position.
+ * @brief Make @p io a digital input, pulled as @p bias says.
+ * @param io   The pin, by IO number.
  * @param bias The pull-up or pull-down, or none.
  * @return KODE_OK. KODE_EXISTS when something else in this image owns J3 (`ps`
  *         says who; the console's `exp` takes it for the boot). KODE_DENIED when
- *         @p pos is out of range or lent. KODE_ERROR when the pin refused.
+ *         @p io is out of range or lent. KODE_ERROR when the pin refused.
  */
-kode_status_t kode_sys_exp_input(uint8_t pos, kode_sys_gpio_pull_t bias);
+kode_status_t kode_sys_exp_input(uint8_t io, kode_sys_gpio_pull_t bias);
 
 /**
- * @brief Make @p pos an output driven to @p level.
- * @param pos   The position.
+ * @brief Make @p io an output driven to @p level.
+ * @param io    The pin, by IO number.
  * @param level The level to drive.
  * @return As kode_sys_exp_input().
  */
-kode_status_t kode_sys_exp_output(uint8_t pos, bool level);
+kode_status_t kode_sys_exp_output(uint8_t io, bool level);
 
 /**
- * @brief Drive @p pos, which must already be an output.
- * @param pos   The position.
+ * @brief Drive @p io, which must already be an output.
+ * @param io    The pin, by IO number.
  * @param level The level to drive.
- * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p pos is
+ * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p io is
  *         out of range or not an output. Otherwise what the pin answered.
  */
-kode_status_t kode_sys_exp_write(uint8_t pos, bool level);
+kode_status_t kode_sys_exp_write(uint8_t io, bool level);
 
 /**
- * @brief The level of an input or output position.
- * @param pos The position.
- * @return The level; false for any other position, and when J3 is not the app's.
+ * @brief The level of an input or output pin.
+ * @param io The pin, by IO number.
+ * @return The level; false for any other pin, and when J3 is not the app's.
  */
-bool kode_sys_exp_level(uint8_t pos);
+bool kode_sys_exp_level(uint8_t io);
 
 /**
- * @brief Read an analog position, configuring it on the first call.
- * @param pos        The position.
+ * @brief Read an analog pin, configuring it on the first call.
+ * @param io        The pin, by IO number.
  * @param raw        Out: the 12-bit count.
  * @param mv         Out: millivolts.
  * @param calibrated Out: whether @p mv came through the chip's calibration.
- * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p pos has
+ * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p io has
  *         no ADC channel or is lent, or a pointer is NULL. Otherwise what the
  *         conversion answered.
  */
-kode_status_t kode_sys_exp_adc(uint8_t pos, uint16_t *raw, int32_t *mv, bool *calibrated);
+kode_status_t kode_sys_exp_adc(uint8_t io, uint16_t *raw, int32_t *mv, bool *calibrated);
 
 /**
- * @brief Make @p pos a PWM output, or retune one that already is.
- * @param pos      The position.
+ * @brief Make @p io a PWM output, or retune one that already is.
+ * @param io       The pin, by IO number.
  * @param hz       The frequency.
  * @param duty_x10 The duty in tenths of a percent.
  * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED for an
- *         argument out of range or a lent position. KODE_NO_RESOURCES when no
+ *         argument out of range or a lent pin. KODE_NO_RESOURCES when no
  *         channel or timer is free. KODE_ERROR when the PWM refused.
  */
-kode_status_t kode_sys_exp_pwm(uint8_t pos, uint32_t hz, uint16_t duty_x10);
+kode_status_t kode_sys_exp_pwm(uint8_t io, uint32_t hz, uint16_t duty_x10);
 
 /**
- * @brief Attach an interrupt to a position that is already an input.
- * @param pos  The position.
+ * @brief Attach an interrupt to a pin that is already an input.
+ * @param io   The pin, by IO number.
  * @param kind What the interrupt reacts to.
  * @param cb   Runs in interrupt context: it may post a static event with kqp_post_from_isr() or give a semaphore, nothing else.
  * @param arg  Handed back to @p cb.
- * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p pos is
+ * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p io is
  *         not an input or @p cb is NULL.
  */
-kode_status_t kode_sys_exp_irq(uint8_t pos, kode_sys_gpio_irq_t kind, kode_sys_gpio_cb_t cb,
+kode_status_t kode_sys_exp_irq(uint8_t io, kode_sys_gpio_irq_t kind, kode_sys_gpio_cb_t cb,
                                void *arg);
 
 /**
- * @brief Re-enable @p pos's interrupt once it has been served.
+ * @brief Re-enable @p io's interrupt once it has been served.
  * @note Does nothing when J3 is not the app's.
- * @param pos The position.
+ * @param io The pin, by IO number.
  */
-void kode_sys_exp_irq_enable(uint8_t pos);
+void kode_sys_exp_irq_enable(uint8_t io);
 
 /**
- * @brief Put @p pos back to free and high-Z.
- * @param pos The position.
- * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p pos is
+ * @brief Put @p io back to free and high-Z.
+ * @param io The pin, by IO number.
+ * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p io is
  *         out of range or lent.
  */
-kode_status_t kode_sys_exp_release(uint8_t pos);
+kode_status_t kode_sys_exp_release(uint8_t io);
 
 /**
- * @brief What @p pos is: its GPIO, capabilities, mode and, when lent, who holds it.
- * @param pos The position, 1..14.
+ * @brief What @p io is: its GPIO, capabilities, mode and, when lent, who holds it.
+ * @param io The pin, KODE_SYS_EXP_IO_FIRST to KODE_SYS_EXP_IO_LAST.
  * @param out Filled; untouched when this does not return KODE_OK.
- * @return KODE_OK; KODE_DENIED when @p pos is not on the header or @p out is NULL;
+ * @return KODE_OK; KODE_DENIED when @p io is not on the header or @p out is NULL;
  *         KODE_EXISTS while something else in the image owns the header.
  */
-kode_status_t kode_sys_exp_info(uint8_t pos, kode_sys_exp_info_t *out);
+kode_status_t kode_sys_exp_info(uint8_t io, kode_sys_exp_info_t *out);
 
 /**
- * @brief Take positions for a peripheral you drive with ESP-IDF yourself.
- * @note The other kode_sys_exp_* calls on lent positions are refused.
+ * @brief Take pins for a peripheral you drive with ESP-IDF yourself.
+ * @note The other kode_sys_exp_* calls on lent pins are refused.
  * @note A UART on lent pins loses bytes during flash writes unless the image sets CONFIG_UART_ISR_IN_IRAM.
- * @param pos  The positions.
+ * @param io  The pins.
  * @param n    How many.
  * @param tag  The module's name; a string that outlives the loan.
- * @param gpio Out: the GPIO numbers, one per position, in the same order.
+ * @param gpio Out: the GPIO numbers, one per pin, in the same order.
  * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED for a bad
- *         argument or a position that is not free; nothing is lent then.
+ *         argument or a pin that is not free; nothing is lent then.
  */
-kode_status_t kode_sys_exp_lend(const uint8_t *pos, size_t n, const char *tag, uint8_t *gpio);
+kode_status_t kode_sys_exp_lend(const uint8_t *io, size_t n, const char *tag, uint8_t *gpio);
 
 /**
- * @brief Give back every position lent under @p tag, and every controller taken under it (kode_sys_exp_ctrl()).
+ * @brief Give back every pin lent under @p tag, and every controller taken under it (kode_sys_exp_ctrl()).
  * @param tag The loan's name.
  * @return KODE_OK, also when @p tag holds nothing. KODE_EXISTS as
  *         kode_sys_exp_input(). KODE_DENIED for a NULL @p tag.
@@ -2585,8 +2642,10 @@ kode_status_t kode_sys_exp_return(const char *tag);
 /**
  * @brief Take an I2C, SPI or UART controller for a module on J3, recorded under @p tag.
  *
- * An app may take I2C1, SPI3 and UART0..4 (UART0 only while the console is not
- * a UART); the lowest free one is answered, in IDF's numbering (SPI3 is 2).
+ * An app may take the I2C and the SPI host kbsp_exp.h offers (I2C1 and SPI3,
+ * or I2C0 and SPI2 with CONFIG_KBSP_APP_LOW_BUSES) and UART0..4 (UART0 only
+ * while the console is not a UART); the lowest free one is answered, in IDF's
+ * numbering (SPI3 is 2).
  * Books only: install IDF's driver yourself. Call it from one task.
  * @param bus KODE_SYS_EXP_I2C, KODE_SYS_EXP_SPI or KODE_SYS_EXP_UART.
  * @param tag The tag given to kode_sys_exp_lend(); a string that outlives the loan.

@@ -167,7 +167,7 @@ static const uint8_t SIDE_MAPS[KBSP_CAM_SIDES][KBSP_CAM_VERSIONS] = {
 };
 
 static bool                     s_lent;                    /**< J3 and its I2C controller are ours.  */
-static uint8_t                  s_gpio[KBSP_EXP_COUNT];    /**< The GPIO behind each position.        */
+static uint8_t                  s_gpio[KBSP_EXP_COUNT];    /**< The GPIO behind each pin, by IO less the first. */
 static uint8_t                  s_i2c_id;                  /**< The controller the loan gave.         */
 static i2c_master_bus_handle_t  s_bus;                     /**< J3's bus; NULL until a probe found the camera. */
 static uint8_t                  s_map;                     /**< The map found; valid while s_bus is.  */
@@ -190,10 +190,10 @@ static volatile int32_t         s_filling;                 /**< The buffer the D
 static volatile int32_t         s_last = NO_BUF;           /**< The newest finished frame.            */
 static volatile int32_t         s_cam_held = NO_BUF;       /**< The frame the caller holds.           */
 
-/** @brief The GPIO behind J3 position @p pos, from the loan. */
-static gpio_num_t gpio_of(uint8_t pos)
+/** @brief The GPIO behind J3 pin @p io, from the loan. */
+static gpio_num_t gpio_of(uint8_t io)
 {
-    return (gpio_num_t)s_gpio[pos - KHAL_EXP_POS_MIN];
+    return (gpio_num_t)s_gpio[io - KHAL_EXP_IO_FIRST];
 }
 
 /** @brief @p n rounded up to BUF_ALIGN. */
@@ -337,17 +337,17 @@ static void bus_down(void)
     }
 }
 
-/** @brief Lend J3's fourteen positions and take its I2C controller, both under the tag. */
+/** @brief Lend J3's fourteen pins and take its I2C controller, both under the tag. */
 static kode_status_t j3_take(void)
 {
-    uint8_t       pos[KBSP_EXP_COUNT];
+    uint8_t       io[KBSP_EXP_COUNT];
     kode_status_t st = KODE_OK;
 
     for ( uint8_t i = 0U; KBSP_EXP_COUNT > i; i++ )
     {
-        pos[i] = (uint8_t)(KHAL_EXP_POS_MIN + i);
+        io[i] = (uint8_t)(KHAL_EXP_IO_FIRST + i);
     }
-    if ( KODE_OK != khal_exp_lend(pos, KBSP_EXP_COUNT, KDRV_OV5640_TAG, s_gpio) )
+    if ( KODE_OK != khal_exp_lend(io, KBSP_EXP_COUNT, KDRV_OV5640_TAG, s_gpio) )
     {
         st = KODE_DENIED;
     }
