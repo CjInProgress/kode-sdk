@@ -609,7 +609,10 @@ kode_status_t kdrv_st25r3916_discover_start(void)
     s_disc.compMode      = RFAL_COMPLIANCE_MODE_NFC;
     s_disc.techs2Find    = RFAL_NFC_POLL_TECH_A;
     s_disc.devLimit      = 1U;
-    s_disc.totalDuration = 1000U;
+    /* Short, so that a tag the first poll misses is found inside the window
+     * kode_sys_nfc_await() gives a request: KODE_NFC_POLL_MS plus
+     * KODE_NFC_WAIT_MARGIN_MS. */
+    s_disc.totalDuration = KDRV_ST25R3916_DISC_CYCLE_MS;
 
     ReturnCode rc = rfalNfcDiscover(&s_disc);
     if ( RFAL_ERR_NONE != rc )

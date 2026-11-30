@@ -41,6 +41,10 @@ extern "C" {
 /** @brief The largest APDU kdrv_st25r3916_apdu() will carry either way. */
 #define KDRV_ST25R3916_APDU_MAX   512U
 
+/** @brief RFAL's discovery cycle, ms: one poll, then the field off until the
+ *         cycle ends. A poll that misses the tag is tried again a cycle later. */
+#define KDRV_ST25R3916_DISC_CYCLE_MS  100U
+
 /**
  * @brief Bring the reader up: SPI, the interrupt line, and RFAL.
  *
@@ -86,7 +90,8 @@ kode_status_t kdrv_st25r3916_identity(uint8_t *out);
 /**
  * @brief Energise the field and start looking for an NFC-A tag.
  *
- * Arms RFAL's discovery state machine. It does not advance on its own:
+ * Arms RFAL's discovery state machine, which polls once every
+ * KDRV_ST25R3916_DISC_CYCLE_MS. It does not advance on its own:
  * kdrv_st25r3916_worker() is what turns it, and nothing is found until it
  * has been called enough times.
  *
@@ -123,6 +128,8 @@ kode_status_t kdrv_st25r3916_active_tag(uint8_t *uid, uint8_t *uid_len,
  *
  * An open listen window is closed first, as kdrv_st25r3916_listen_end()
  * closes it, and its stats are discarded: off leaves nothing open behind it.
+ * After a poll that found a tag, RFAL keeps the field off until the discovery
+ * cycle ends, so this returns up to KDRV_ST25R3916_DISC_CYCLE_MS later.
  */
 void kdrv_st25r3916_field_off(void);
 
