@@ -1592,6 +1592,9 @@ enum KodeSignals {
                                  *   plain QEvt: the driver's state is the news. */
     WIFI_RETRY_SIG,             /**< AO_Radio private: the wait before the next
                                  *   try at getting back on a network is over. */
+    BLE_AWAY_SIG,               /**< AO_Radio private: the wait after hanging up
+                                 *   on a HID host is over; the advert comes
+                                 *   back.                                    */
     RADIO_SCAN_MORE_SIG,        /**< AO_Radio private: a scan has finished a
                                  *   channel and the driver's table has grown.
                                  *   Posted by kdrv_wifi's progress hook from

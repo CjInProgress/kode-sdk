@@ -1040,6 +1040,9 @@ unsigned fake_ble_conn_calls(bool rest);
 /** @brief What kdrv_ble_link_secure() answers. */
 void fake_ble_secure(bool secure);
 
+/** @brief What kdrv_ble_link_turned_away() answers. */
+void fake_ble_turned_away(bool away);
+
 /** @brief The advert's time ran out: IDLE, told as the real one tells it. */
 void fake_ble_adv_end(void);
 
