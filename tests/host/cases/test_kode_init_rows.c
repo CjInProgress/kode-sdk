@@ -586,16 +586,32 @@ TEST_CASE("an absent AO_Touch's park, with AO_Display linked, only claims", "[ko
     owners_return(KBSP_RES_TOUCH, AO_Touch, "AO_Touch", held);
 }
 
+/** @brief Whether SD_PWR was last driven high, which cuts the card's supply. */
+static bool s_supply_off;
+
+/** @brief A drive of SD_PWR, as an output or by its level alone. */
+static kode_status_t supply_level(uint8_t pin, bool level, int calls)
+{
+    (void)calls;
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KBSP_PIN_SD_PWR, pin);
+    s_supply_off = level;
+    return KODE_OK;
+}
+
 TEST_CASE("an absent AO_Storage's park switches the card's supply off", "[kode_init]")
 {
     bool const sdmmc = owners_lend(KBSP_RES_SDMMC, AO_Storage);
     bool const fatfs = owners_lend(KBSP_RES_FATFS, AO_Storage);
 
     Mockkhal_gpio_Init();
-    khal_gpio_output_ExpectAndReturn(KBSP_PIN_SD_PWR, true, KODE_OK);
+    khal_gpio_release_Ignore();
+    khal_gpio_output_StubWithCallback(&supply_level);
+    khal_gpio_write_StubWithCallback(&supply_level);   /* the pin is an output once a boot */
+    s_supply_off = false;
 
     kaos_park_storage();
 
+    TEST_ASSERT_TRUE(s_supply_off);
     Mockkhal_gpio_Verify();
     Mockkhal_gpio_Destroy();
     owners_return(KBSP_RES_SDMMC, AO_Storage, "AO_Storage", sdmmc);

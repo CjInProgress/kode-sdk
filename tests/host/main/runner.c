@@ -12,6 +12,15 @@
 #include "fakes.h"
 #include "fake_khal_worker.h"
 
+/** @brief A level written to a pin, taken: the card's supply, like its drive below. */
+static kode_status_t level_taken(uint8_t pin, bool level, int calls)
+{
+    (void)pin;
+    (void)level;
+    (void)calls;
+    return KODE_OK;
+}
+
 /**
  * @brief Put every fake back to a fresh state.
  *
@@ -39,9 +48,12 @@ void fakes_reset(void)
      * memory and CMock_Guts_MemChain() walks a cycle for ever. A case that
      * drives GPIOs of its own calls Mockkhal_gpio_Init() in its own body,
      * which is after this and replaces it: the seven files that do are
-     * unaffected. */
-    khal_gpio_output_IgnoreAndReturn(KODE_OK);
+     * unaffected. The two drives are stubs, which take nothing from that
+     * pool. */
+    khal_gpio_output_StubWithCallback(&level_taken);
+    khal_gpio_write_StubWithCallback(&level_taken);
     khal_gpio_driven_low_IgnoreAndReturn(false);
+    khal_gpio_release_Ignore();
     /* Before the log's, and that ordering is load-bearing: kdrv_sd is real in
      * this binary, so putting the card back means mounting it, and a mount
      * logs a line. Reset the log afterwards and every case starts with a

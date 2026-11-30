@@ -123,7 +123,7 @@ typedef enum {
 /** @brief The wait for the card's rail to rise behind Q1, after the supply is
  *         switched on. */
 #define KDRV_SD_POWER_SETTLE_MS   50U
-/** @brief How long the card's supply stays off when the driver cycles it. */
+/** @brief The least the card's supply stays off once it is cut. */
 #define KDRV_SD_POWER_OFF_MS      100U
 /** @brief One cycle of the card's supply: off for its time, then on and
  *         settled. */
@@ -143,7 +143,8 @@ typedef enum {
  *         supply, each followed by a try on one. */
 #define KDRV_SD_NARROW_MAX_MS     (KDRV_SD_ONE_LINE_TRIES \
                                    * (KDRV_SD_CYCLE_MS + KDRV_SD_TRY_MAX_MS))
-/** @brief A mount: the rail, a cycle of the supply and a try on one line for
+/** @brief A mount: what is left of the supply's off time and the rail, a
+ *         cycle of the supply and a try on one line for
  *         a card remembered as one that takes no write on four, which another
  *         card in the slot then repeats on four, the write check behind that
  *         and, when the card takes no write on four lines, the way down to
@@ -151,7 +152,7 @@ typedef enum {
  *         there either, the way down again. A card that does not come up on
  *         four lines at all takes two tries before its check on one, which is
  *         less. */
-#define KDRV_SD_MOUNT_MAX_MS      (KDRV_SD_POWER_SETTLE_MS + KDRV_SD_CYCLE_MS \
+#define KDRV_SD_MOUNT_MAX_MS      (KDRV_SD_CYCLE_MS + KDRV_SD_CYCLE_MS \
                                    + (2U * KDRV_SD_TRY_MAX_MS) \
                                    + (2U * (KDRV_SD_CHECK_MAX_MS \
                                             + KDRV_SD_NARROW_MAX_MS)))
@@ -226,13 +227,18 @@ const char *kdrv_sd_mount(void);
  */
 kdrv_sd_why_t kdrv_sd_why(void);
 
-/** @brief Unmount the card. Safe with nothing mounted. */
+/**
+ * @brief Unmount the card and switch its supply off, as kdrv_sd_park() does.
+ *        Safe with nothing mounted: the supply stays as it is.
+ */
 void kdrv_sd_unmount(void);
 
 /**
- * @brief Switch the card's supply off (SD_PWR high, Q1 off), for a board
- *        whose storage owner the app did not link. The next bring-up powers
- *        it again and waits it out.
+ * @brief Let the slot's six lines float and switch the card's supply off
+ *        (SD_PWR high, Q1 off). With no card mounted: after an unmount, or on
+ *        a board whose storage owner the app did not link. The next bring-up
+ *        powers it again, once it has been off for KDRV_SD_POWER_OFF_MS, and
+ *        waits it out.
  * @return KODE_OK, or KODE_ERROR when the pin would not drive.
  */
 kode_status_t kdrv_sd_park(void);

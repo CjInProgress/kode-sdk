@@ -52,10 +52,8 @@ void kdrv_storage_unmount(kdrv_medium_t m);
  *
  * For an app's rest. A card that was mounted is forgotten as tried, so the
  * next kdrv_storage_probe() powers and mounts it again; a slot that had no
- * card stays as it was, and is not probed again. Blocks for
- * KDRV_SD_POWER_OFF_MS after the supply goes, the least a supply cycle keeps
- * the card off, so no mount can follow sooner: a worker's call, not an
- * Active Object's.
+ * card stays as it was, and is not probed again. An unmount writes to the
+ * card: a worker's call, not an Active Object's.
  *
  * @return KODE_OK, or KODE_ERROR when the supply would not switch.
  */
