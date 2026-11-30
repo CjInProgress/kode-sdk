@@ -184,6 +184,7 @@ set(SOURCES_UNDER_TEST
     "${SDK_DIR}/components/kaos/lowpower/src/lowpower_verbs.c"
     "${SDK_DIR}/components/kaos/scheduler/src/scheduler_verbs.c"
     "${SDK_DIR}/components/kaos/net/src/net_channel.c"
+    "${SDK_DIR}/components/kaos/net/src/net_mirror.c"
     "${SDK_DIR}/components/kaos/core/src/kregistry.c"
     "${SDK_DIR}/components/kaos/core/src/kode_config.c"
     "${SDK_DIR}/components/kaos/core/src/kaos_claim.c"

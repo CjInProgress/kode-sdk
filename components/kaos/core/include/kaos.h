@@ -1578,16 +1578,16 @@ void display_capture_release(void);
  * that begins a shot must end it.
  */
 
-/** @brief The largest JPEG a shot holds, and the size of its buffer. A frame
- *         that encodes larger is refused with KODE_ERROR. */
+/** @brief The largest JPEG a shot or a frame holds, and the size of its buffer.
+ *         A glass that encodes larger is refused with KODE_ERROR. */
 #define KSHOT_JPEG_CAP  (64U * 1024U)
 
 /**
  * @brief Ask AO_Display for the glass as one JPEG.
  *
  * Answered with DISPLAY_SHOT_RSP_SIG to @p who: the length and KODE_OK;
- * KODE_DENIED codec busy or a shot already lent; KODE_NO_RESOURCES no codec (no
- * KODEOS_MIRROR, or start-up failed), no framebuffer or no PSRAM; KODE_ERROR
+ * KODE_DENIED codec busy or a shot or frame already lent; KODE_NO_RESOURCES no
+ * codec (no KODEOS_MIRROR, or start-up failed), no framebuffer or no PSRAM; KODE_ERROR
  * larger than KSHOT_JPEG_CAP. Only KODE_OK lends. The buffer is kept after the
  * first shot; a shot touches no mirror credit or dirty range.
  *
@@ -1597,16 +1597,38 @@ void display_capture_release(void);
 void display_shot_request(QActive *who, uint8_t quality);
 
 /**
- * @brief The shot: a complete JPEG.
+ * @brief Ask AO_Display for a frame: the glass as one JPEG, only when it changed.
  *
- * Valid only between a DISPLAY_SHOT_RSP_SIG that said KODE_OK and the
- * matching display_shot_release(). Read it, do not keep it.
+ * Answered with DISPLAY_FRAME_RSP_SIG to @p who. The glass changed when rows
+ * reached it since the last request, or when a change is still owed: one whose
+ * frame was neither lent nor refused as too big. Not changed and not @p always:
+ * @c changed false, KODE_OK, nothing lent. Otherwise @c changed is true and the
+ * answer is a shot's, with its statuses and its loan: display_shot_buf(), then
+ * display_shot_release(); KODE_DENIED too when the pixel accelerator refuses.
+ * While the mirror streams, paused or not, the changed rows are its own: the
+ * answer is KODE_DENIED at once with @c changed false, @p always or not, and
+ * nothing is read, made or owed. The first request after it must be @p always:
+ * the rows that changed under it are not seen. Needs CONFIG_KODEOS_MIRROR.
+ *
+ * @param who     The AO the answer goes to.
+ * @param scale   1 for full size, 2 to also halve both axes. Any other value
+ *                is corrected to 1.
+ * @param quality JPEG quality, 1..100.
+ * @param always  Make the frame even of a glass that did not change.
+ */
+void display_frame_request(QActive *who, uint8_t scale, uint8_t quality, bool always);
+
+/**
+ * @brief The shot, or the frame: a complete JPEG.
+ *
+ * Valid only between the DISPLAY_SHOT_RSP_SIG or DISPLAY_FRAME_RSP_SIG that lent
+ * it and the matching display_shot_release(). Read it, do not keep it.
  *
  * @return The JPEG, or NULL when nothing is lent.
  */
 const uint8_t *display_shot_buf(void);
 
-/** @brief Give the shot back: the buffer is kept for the next one, but it is
+/** @brief Give the shot or the frame back: the buffer is kept for the next one, but it is
  *         no longer lent, and display_shot_buf() answers NULL again. */
 void display_shot_release(void);
 
@@ -1682,8 +1704,15 @@ kode_status_t display_compose_run(display_compose_ask_t *ask, display_compose_t 
  * credit window the host operates with display_mirror_ack(). AO_Display owns the
  * codec and the PPA scaler because it owns the panel. Compiled under
  * CONFIG_KODEOS_MIRROR (which needs CONFIG_KODEOS_SCREENSHOT): off, these four
- * symbols, their two claims and ~530 KB of buffers do not exist.
+ * symbols and display_frame_request(), their two claims and ~530 KB of buffers do not exist.
  */
+
+/** @brief The highest JPEG quality a mirror hands the codec.
+ *
+ * The verb accepts q=1..100, but a full panel measured 19.7 KB at q70; much
+ * higher qualities would overflow the console mirror's 32 KB and drop every frame.
+ */
+#define KMIRROR_QUALITY_MAX   70U
 
 /**
  * @brief Start streaming the panel.
@@ -3205,10 +3234,12 @@ void net_test_request(void);
 /**
  * @brief Ask AO_Net to leave the Kode channel before a restart.
  *
- * AO_Boot's request. With the channel live AO_Net says "offline" and stops the
- * client cleanly (no last will); then one BOOT_NET_LEFT_SIG to AO_Boot. No new
- * session starts for the rest of the boot. A second request while one is owed is
- * dropped. Compiled under CONFIG_KODEOS_NET; guard the call the same way.
+ * AO_Boot's request. A mirror over HTTP ends. With the channel live AO_Net
+ * publishes the replies that wait, says "offline" and stops the client cleanly
+ * (no last will); then, the mirror's request closed too, one BOOT_NET_LEFT_SIG
+ * to AO_Boot. No new session or mirror starts for the rest of the boot. A second
+ * request while one is owed is dropped. Compiled under CONFIG_KODEOS_NET; guard
+ * the call the same way.
  */
 void net_leave_request(void);
 
@@ -3424,10 +3455,6 @@ void net_line_busy(void);
  * AO_Net PUTs the glass as JPEG to `shots` + token with the channel's JWT
  * (CONFIG_KODEOS_SHOT_HTTP). KSHOT_TOKEN_MAX and KSHOT_ID_MAX are in kqp_config.h.
  */
-#define KSHOT_FPS_MAX       10U   /**< Most frames a second a stream asks for. */
-#define KSHOT_FPS_DEFAULT    2U   /**< A stream's rate when the order names none. */
-#define KSHOT_SECS_MAX     300U   /**< Longest stream, in seconds.             */
-#define KSHOT_SECS_DEFAULT  60U   /**< A stream's length when the order names none. */
 #define KSHOT_QUALITY       80U   /**< JPEG quality of every upload.           */
 
 /** @brief How an upload ended (NetShotRspEvt.result). */
@@ -3439,19 +3466,15 @@ typedef enum {
     KSHOT_R_BUSY,        /**< The codec or the network worker was taken, or
                           *   an upload is already under way.                */
     KSHOT_R_SIZE,        /**< The glass encodes past KSHOT_JPEG_CAP.        */
-    KSHOT_R_CHANNEL,     /**< Channel down, no `shots` link, or link and
+    KSHOT_R_CHANNEL      /**< Channel down, no `shots` link, or link and
                           *   token too long for one URL.                    */
-    KSHOT_R_STREAM,      /**< A stream was accepted and runs on its own.     */
-    KSHOT_R_STOPPED,     /**< A stop order ended the running stream.         */
-    KSHOT_R_NO_STREAM    /**< A stop order found no stream running.          */
 } kshot_result_t;
 
 /** @brief Which upload runs now (ChannelStateEvt.shot). */
 /* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t event field, which keeps ChannelStateEvt small */
 typedef enum {
     KSHOT_IDLE = 0,      /**< None.                                          */
-    KSHOT_ONE,           /**< A capture, until it is answered.               */
-    KSHOT_STREAM         /**< A stream, until it ends.                       */
+    KSHOT_ONE            /**< A capture, until it is answered.               */
 /* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t event field, which keeps ChannelStateEvt small */
 } kshot_mode_t;
 
@@ -3474,21 +3497,8 @@ bool kshot_token_valid(const char *token);
  *
  * @param who   The AO the answer goes to.
  * @param token The upload token (kshot_token_valid()).
- * @param fps   Frames a second; 0 with @p secs 0 asks for one capture.
- * @param secs  How long a stream runs, in seconds.
  */
-void net_shot_request(QActive *who, const char *token, uint8_t fps,
-                      uint16_t secs);
-
-/**
- * @brief Ask AO_Net to end the running stream of uploads (`stopped`).
- *
- * Answered with one NET_SHOT_RSP_SIG to @p who: KSHOT_R_STOPPED or
- * KSHOT_R_NO_STREAM. A full pool drops the request with an error line.
- *
- * @param who The AO the answer goes to.
- */
-void net_shot_stop_request(QActive *who);
+void net_shot_request(QActive *who, const char *token);
 
 #if CONFIG_KODEOS_DUMP_HTTP
 /* ---- Fault reports, over the Kode channel's session ----------------------
@@ -3547,6 +3557,100 @@ bool kdump_name(char *out, size_t cap, const char *sha, uint32_t crc);
  */
 bool net_dump_request(QActive *who);
 #endif /* CONFIG_KODEOS_DUMP_HTTP */
+
+/* ---- The mirror, over the Kode channel's session -------------------------
+ * The connect answer may name an HTTPS prefix, `mirror`; an order names a
+ * token. AO_Net streams the glass as JPEG parts to `mirror` + token
+ * (CONFIG_KODEOS_MIRROR_HTTP).
+ */
+#define KMIRROR_HTTP_SECS_MAX      3600U /**< The longest a stream is ordered for, in seconds. */
+#define KMIRROR_HTTP_SECS_DEFAULT  300U  /**< How long one runs when the order says nothing.   */
+#define KMIRROR_HTTP_FPS_MAX       15U   /**< The most frames a second asked of AO_Display.    */
+#define KMIRROR_HTTP_IDLE_MS       2000U /**< With no part sent for this long, the next frame
+                                          *   is sent whether the glass changed or not.        */
+#define KMIRROR_HTTP_SCALE_DEFAULT 1U    /**< The scale when the order says nothing.           */
+
+/** @brief Why a mirror over HTTP ended. */
+typedef enum {
+    KMIRROR_W_NONE = 0,   /**< It did not end.                              */
+    KMIRROR_W_STOPPED,    /**< `mirror_stop`.                               */
+    KMIRROR_W_TIME,       /**< The time it was ordered for ran out.         */
+    KMIRROR_W_EXPIRED,    /**< The service ended the stream.                */
+    KMIRROR_W_REFUSED,    /**< The service refused the order.               */
+    KMIRROR_W_NETWORK,    /**< The connection or a write failed.            */
+    KMIRROR_W_CHANNEL,    /**< The channel left.                            */
+    KMIRROR_W_REPLACED,   /**< Another mirror was started.                  */
+    KMIRROR_W_DISPLAY,    /**< AO_Display gave no frame.                    */
+    KMIRROR_W_RESTING     /**< The board went to rest.                      */
+} kmirror_why_t;
+
+/**
+ * @brief The word the console and the log say for a reason.
+ *
+ * @param why A kmirror_why_t.
+ * @return The word; `-` for KMIRROR_W_NONE and for a value that is none.
+ */
+const char *kmirror_why_word(uint8_t why);
+
+/** @brief Whether AO_Net took an order (NetMirrorRspEvt.result). */
+/* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t event field, which keeps its event small */
+typedef enum {
+    KMIRROR_R_OK = 0,     /**< Taken: the stream opens.                     */
+    KMIRROR_R_CHANNEL,    /**< The channel is down or names no `mirror` link. */
+    KMIRROR_R_BUSY        /**< What the stream needs is taken.              */
+/* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t event field, which keeps its event small */
+} kmirror_result_t;
+
+/** @brief What the mirror over HTTP is doing (NetMirrorInfoEvt.state). */
+/* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t event field, which keeps its event small */
+typedef enum {
+    KMIRROR_S_IDLE = 0,   /**< Nothing.                                     */
+    KMIRROR_S_OPENING,    /**< Its connection is being opened.              */
+    KMIRROR_S_RUNNING     /**< Frames leave.                                */
+/* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t event field, which keeps its event small */
+} kmirror_state_t;
+
+/**
+ * @brief Ask AO_Net to stream the glass to the Kode channel's `mirror` link.
+ *
+ * Answered with one NET_MIRROR_RSP_SIG (NetMirrorRspEvt) to @p who. The token is
+ * copied and never logged. Never asserts.
+ *
+ * @param who     The AO the answer goes to.
+ * @param token   The stream's token (kshot_token_valid()).
+ * @param scale   1 for the whole glass, 2 to halve both axes.
+ * @param quality 1 to KMIRROR_QUALITY_MAX.
+ * @param secs    How long it runs: 1 to KMIRROR_HTTP_SECS_MAX.
+ * @return true when the request is in AO_Net's queue. false when no answer
+ *         will come: the event pool has no block, or AO_Net's queue is within
+ *         KQP_NET_CMD_MARGIN of full.
+ */
+bool net_mirror_request(QActive *who, const char *token, uint8_t scale,
+                        uint8_t quality, uint16_t secs);
+
+/**
+ * @brief Ask AO_Net to end the stream. Answers nobody, never asserts.
+ *
+ * With no stream it changes nothing, the last stream's reason included.
+ *
+ * @param why A kmirror_why_t: why the stream ended, as NetMirrorInfoEvt tells it.
+ * @return true when the request is in AO_Net's queue. false, and a stream goes
+ *         on, when the event pool has no block or AO_Net's queue is within
+ *         KQP_NET_CMD_MARGIN of full.
+ */
+bool net_mirror_stop(uint8_t why);
+
+/**
+ * @brief Ask AO_Net what the stream is doing, or how the last one ended.
+ *
+ * Answered with one NET_MIRROR_INFO_SIG (NetMirrorInfoEvt) to @p who. Never asserts.
+ *
+ * @param who The AO the answer goes to.
+ * @return true when the request is in AO_Net's queue. false when no answer
+ *         will come: the event pool has no block, or AO_Net's queue is within
+ *         KQP_NET_CMD_MARGIN of full.
+ */
+bool net_mirror_info_request(QActive *who);
 
 /* ---- AO_Storage: owner of the microSD and the internal FAT --------------
  * The only code in kodeOS that opens a file. Listing is published on the bus
@@ -5087,8 +5191,9 @@ void boot_radio_parked(void);
  * @brief Tell AO_Boot that AO_Net has left the Kode channel for the jump.
  *
  * AO_Net's answer to net_leave_request(), exactly once per request: the
- * client is stopped cleanly (the broker discards the last will) or there was
- * none. The jump may go on.
+ * replies that could go are out, the client is stopped cleanly (the broker
+ * discards the last will) and the mirror's request closed, or there was none.
+ * The jump may go on.
  */
 void boot_net_left(void);
 
