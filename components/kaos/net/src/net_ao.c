@@ -365,6 +365,10 @@ _Static_assert((KSHOT_PREFIX_MAX + KSHOT_TOKEN_MAX) < KDRV_NET_PUT_URL_MAX,
                "a mirror link and a token must fit one URL");
 _Static_assert(sizeof(KMIRROR_CONTENT_TYPE) <= KDRV_NET_PUT_TYPE_MAX,
                "kdrv_net must hold the mirror's content type");
+_Static_assert((KMIRROR_PART_HEAD_MAX + sizeof(KMIRROR_PART_TAIL)) <= KDRV_NET_FEED_EXTRA_MAX,
+               "kdrv_net must have room for a part's head and tail");
+_Static_assert(KDRV_NET_FEED_TIMEOUT_MS < KODE_NET_GUARD_MS,
+               "a job of the feed's must end before its guard does");
 
 /** @brief Where the mirror is. */
 /* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t field, which keeps AO_Net's struct small */

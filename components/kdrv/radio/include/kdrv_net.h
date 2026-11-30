@@ -82,6 +82,18 @@ extern "C" {
 /** A PUT's or a feed's content type, terminator included. */
 /* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c alone, no twin */
 #define KDRV_NET_PUT_TYPE_MAX  64U
+/** What a part's head and tail may add to its body: the room the PUT's buffer,
+ *  which is the part's too, has past KDRV_NET_PUT_MAX. */
+/* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c and by AO_Net's assert against a part's head and tail */
+#define KDRV_NET_FEED_EXTRA_MAX  96U
+/** The most one of the feed's three jobs waits on the network altogether: each
+ *  wait is given what is left, on the client and on its socket, and AO_Net's
+ *  guard on the job is past it. What ESP-IDF's client does not let it bound: in
+ *  FEED_OPEN the name's lookup, and the connection's TCP and TLS steps, which
+ *  wait this long each; in FEED_PART an answer's headers that come a few bytes
+ *  at a time, and a socket with room but no memory to send with. */
+/* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c and by AO_Net's assert against KODE_NET_GUARD_MS */
+#define KDRV_NET_FEED_TIMEOUT_MS  15000U
 
 /* ---- The one-shots (blocking, reentrant, never from an AO) -------------- */
 
@@ -371,15 +383,22 @@ typedef enum {
     KDRV_NET_JOB_MQTT_STOP,    /**< Stop and destroy it.                    */
     KDRV_NET_JOB_FEED_OPEN,    /**< Open the request kdrv_net_feed_prepare()
                                 *   named, its body to come in parts. The
-                                *   server's answer is not waited for.       */
+                                *   server's answer is not waited for.
+                                *   KODE_DENIED: one is open, and stays so;
+                                *   KODE_ERROR: nothing is, or could be.     */
     KDRV_NET_JOB_FEED_PART,    /**< Write what kdrv_net_feed_part() stored
                                 *   into the open request. KODE_OK with a
                                 *   status of 0 (kdrv_net_http_result()): it
                                 *   is written; KODE_OK with any other: the
                                 *   server answered, which ends the request;
-                                *   KODE_ERROR: the connection failed.       */
-    KDRV_NET_JOB_FEED_CLOSE    /**< End the request and let go of it: KODE_OK,
-                                *   also when none is open.                  */
+                                *   KODE_ERROR: the connection failed, the
+                                *   request was over or not open, or no part
+                                *   was there.                               */
+    KDRV_NET_JOB_FEED_CLOSE    /**< End the request and let go of it, and of
+                                *   what was stored for it: KODE_OK, also
+                                *   when none is open. Waits a second to
+                                *   write the request's end and another to
+                                *   close the socket at most.                */
 } kdrv_net_job_t;
 
 /** @brief One job, carrying copies of everything it needs (kodeOS rule 7). */
@@ -471,7 +490,7 @@ uint32_t kdrv_net_http_body(uint32_t off, uint8_t *dst, uint32_t cap);
 
 /**
  * @brief Wipe the kept body of the last HTTP job, once its reader has it,
- *        and a PUT prepared whose job never ran.
+ *        and a PUT prepared whose job never ran. What the feed stored stays.
  *
  * A body can carry a token, and a PUT's body a core dump; neither waits in the
  * driver for the next job. A running job writes the body itself and reads the
@@ -512,7 +531,8 @@ kode_status_t kdrv_net_http_post_body(const char *json, size_t len);
  * The job wipes the body, the URL and the bearer once it is done, whatever it
  * came to, and kdrv_net_http_forget() wipes them when no job ran: every PUT
  * needs its own call, and no copy of a body (a core dump among them) waits in
- * PSRAM. The content type stays until the next call replaces it. The PUT
+ * PSRAM. The buffers are the feed's too, and hold what was stored last: the
+ * job of what it replaced answers KODE_ERROR and sends nothing. The PUT
  * sends the body as is, with `Content-Type: <content_type>` and
  * `Authorization: Bearer <bearer>`, follows no redirect, and never logs
  * @p url's path (the host alone, see kdrv_net_url_host()). The answer lands
@@ -542,8 +562,10 @@ kode_status_t kdrv_net_http_put_prepare(const char *url, const uint8_t *body,
  * @brief Store what the next FEED_OPEN job opens: one POST whose body is
  *        written part by part.
  *
- * All three are copied, like a PUT's, and the rules are its rules: only while
- * AO_Net's worker is idle, no redirect followed, @p url's path in no log line.
+ * All three are copied into a PUT's buffers, and the rules are its rules: only
+ * while AO_Net's worker is idle, no redirect followed, @p url's path in no log
+ * line, and what was stored last is what is there. FEED_OPEN wipes them, whatever
+ * it came to. ESP-IDF's client log is held quiet from FEED_OPEN to FEED_CLOSE.
  *
  * @param url          `https://` target, at most KDRV_NET_PUT_URL_MAX - 1
  *                     characters.
@@ -564,12 +586,16 @@ kode_status_t kdrv_net_feed_prepare(const char *url, const char *content_type,
  *        that order and as they are.
  *
  * All three are copied: they may go the moment this returns. Only while
- * AO_Net's worker is idle.
+ * AO_Net's worker is idle. They go into a PUT's buffers, which hold what was
+ * stored last: a part a PUT replaced is KODE_ERROR for FEED_PART, which writes
+ * nothing then and leaves the request as it was. FEED_PART and FEED_CLOSE wipe
+ * the part. Whether a request is open is FEED_PART's to say.
  *
  * @param head     Bytes before the body.
  * @param head_len How many.
  * @param body     The body.
- * @param len      How many; at least 1.
+ * @param len      How many; at least 1. All three together fit in
+ *                 KDRV_NET_PUT_MAX + KDRV_NET_FEED_EXTRA_MAX.
  * @param tail     Bytes after the body.
  * @param tail_len How many.
  * @return KODE_OK; KODE_ERROR when an argument is NULL, @p len is 0 or the
