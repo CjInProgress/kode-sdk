@@ -1,12 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /**
  * @file kode_led.c
- * @brief The standard layer's colours and LED: kode_rgb() and the four LED calls.
+ * @brief The standard layer's colours and LED: kode_rgb() and the LED calls.
  */
 #include "kode.h"
 
 #include "kode_entry.h"
 #include "kode_sys.h"
+
+_Static_assert(KODE_LED_CURRENT_MAX_MA == KODE_SYS_LED_MA_MAX, "the most the LED takes is the system's");
+_Static_assert(KODE_LED_CURRENT_DEFAULT_MA == KODE_SYS_LED_MA_DEFAULT,
+               "what the LED starts with is the system's");
 
 /** @brief How long an LED call keeps trying when the system is busy, in ms. */
 #define KODE_LED_BOUND_MS 100U
@@ -24,15 +28,17 @@
 typedef enum {
     LED_OP_COLOR = 0,  /**< Light it in a colour.   */
     LED_OP_OFF,        /**< Switch it off.          */
-    LED_OP_TOGGLE      /**< Flip it.                */
+    LED_OP_TOGGLE,     /**< Flip it.                */
+    LED_OP_CURRENT     /**< Set its highest current. */
 } led_op_t;
 
-/** @brief What one try needs: the colour, or the LED off, or a flip. */
+/** @brief What one try needs: the colour, or the LED off, or a flip, or the highest current. */
 typedef struct {
     led_op_t op;  /**< What to ask; the colour is read only for LED_OP_COLOR. */
     uint8_t  r;   /**< Red.                                                   */
     uint8_t  g;   /**< Green.                                                 */
     uint8_t  b;   /**< Blue.                                                  */
+    uint32_t ma;  /**< The highest current, mA; read only for LED_OP_CURRENT. */
 } led_request_t;
 
 kode_color_t kode_rgb(uint8_t r, uint8_t g, uint8_t b)
@@ -56,6 +62,9 @@ static bool led_attempt(void *ctx)
         break;
     case LED_OP_TOGGLE:
         status = kode_sys_led_toggle();
+        break;
+    case LED_OP_CURRENT:
+        status = kode_sys_led_set_max_current(req->ma);
         break;
     default:
         status = kode_sys_led_set_rgb(req->r, req->g, req->b);
@@ -86,7 +95,8 @@ bool kode_led_set_color(kode_color_t c)
             LED_OP_COLOR,
             (uint8_t)((c >> (2U * KODE_COLOR_BYTE_BITS)) & KODE_COLOR_BYTE_MASK),
             (uint8_t)((c >> KODE_COLOR_BYTE_BITS) & KODE_COLOR_BYTE_MASK),
-            (uint8_t)(c & KODE_COLOR_BYTE_MASK)
+            (uint8_t)(c & KODE_COLOR_BYTE_MASK),
+            0U
         };
 
         taken = led_send(&req);
@@ -100,7 +110,7 @@ bool kode_led_set_rgb(uint8_t r, uint8_t g, uint8_t b)
 
     if ( kode_enter("kode_led_set_rgb") )
     {
-        led_request_t req = { LED_OP_COLOR, r, g, b };
+        led_request_t req = { LED_OP_COLOR, r, g, b, 0U };
 
         taken = led_send(&req);
     }
@@ -113,7 +123,7 @@ bool kode_led_off(void)
 
     if ( kode_enter("kode_led_off") )
     {
-        led_request_t req = { LED_OP_OFF, 0U, 0U, 0U };
+        led_request_t req = { LED_OP_OFF, 0U, 0U, 0U, 0U };
 
         taken = led_send(&req);
     }
@@ -127,9 +137,29 @@ bool kode_led_toggle(void)
 
     if ( kode_enter("kode_led_toggle") )
     {
-        led_request_t req = { LED_OP_TOGGLE, 0U, 0U, 0U };
+        led_request_t req = { LED_OP_TOGGLE, 0U, 0U, 0U, 0U };
 
         taken = led_send(&req);
+    }
+    return taken;
+}
+
+bool kode_led_set_max_current(uint32_t ma)
+{
+    bool taken = false;
+
+    if ( kode_enter("kode_led_set_max_current") )
+    {
+        if ( (0U < ma) && (KODE_LED_CURRENT_MAX_MA >= ma) )
+        {
+            led_request_t req = { LED_OP_CURRENT, 0U, 0U, 0U, ma };
+
+            taken = led_send(&req);
+        }
+        else
+        {
+            kode_err_set("the LED's current is 1 to %u mA", (unsigned)KODE_LED_CURRENT_MAX_MA);
+        }
     }
     return taken;
 }

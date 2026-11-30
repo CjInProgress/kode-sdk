@@ -79,6 +79,21 @@ kode_status_t kode_sys_led_toggle(void);
  */
 kode_status_t kode_sys_led_set_rgb(uint8_t r, uint8_t g, uint8_t b);
 
+#define KODE_SYS_LED_MA_DEFAULT 5U   /**< Current of a colour of the LED until it is changed, mA. */
+#define KODE_SYS_LED_MA_MAX     24U  /**< The most a colour of the LED takes, mA.                   */
+
+/**
+ * @brief Set the current of a colour of the LED at level 255, until the next
+ *        call or the app's end.
+ *
+ * Every colour shown has it, those of the system included; a lit LED takes it
+ * at once.
+ *
+ * @param ma 1 to KODE_SYS_LED_MA_MAX, mA; KODE_SYS_LED_MA_DEFAULT until the first call.
+ * @return As the commands' rule above; KODE_DENIED outside the range.
+ */
+kode_status_t kode_sys_led_set_max_current(uint32_t ma);
+
 /* ---- The screen: to AO_Display ---- */
 
 #define KODE_SYS_SCREEN_BRIGHT_MIN 5U    /**< The lowest lit brightness, per cent; 0 is dark. */

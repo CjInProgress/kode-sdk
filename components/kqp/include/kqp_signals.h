@@ -1974,6 +1974,8 @@ enum KodeSignals {
                                  *   payload.                               */
     LED_TEST_WAIT_SIG,          /**< AO_LedMgr private one-shot QTimeEvt:
                                  *   nobody answered the colour in time.    */
+    LED_CURRENT_SIG,            /**< AO_LedMgr: the current of a full level
+                                 *   (LedCurrentEvt).                       */
     AUTOTEST_RUN_REQ_SIG,       /**< AO_Autotest: run a group of rows, or one
                                  *   by name (AutotestRunReqEvt).             */
     AUTOTEST_PSRAM_STEP_SIG,    /**< AO_Autotest private one-shot QTimeEvt:
@@ -2300,6 +2302,12 @@ typedef struct {
     QEvt super;
     uint16_t period_ms;
 } LedBlinkEvt;
+
+/** @brief The current of a colour at full level (LED_CURRENT_SIG). */
+typedef struct {
+    QEvt super;
+    uint8_t ma;  /**< mA, 1 to KDRV_LED_MA_MAX. */
+} LedCurrentEvt;
 
 /** @brief Colour for the RGB LED (LED_RGB_SIG). */
 typedef struct {

@@ -472,6 +472,9 @@ bool kode_event_wait(const char *event, uint32_t ms, kode_event_t *out);
 
 /* ---- Colours and the LED ---- */
 
+#define KODE_LED_CURRENT_DEFAULT_MA 5U   /**< Current of a colour of the LED at its highest level, mA. */
+#define KODE_LED_CURRENT_MAX_MA     24U  /**< The most kode_led_set_max_current() takes, mA.           */
+
 /**
  * @brief A colour from red, green and blue.
  * @param r Red, 0 to 255.
@@ -496,6 +499,19 @@ bool kode_led_set_color(kode_color_t c);
  * @return As kode_led_set_color().
  */
 bool kode_led_set_rgb(uint8_t r, uint8_t g, uint8_t b);
+
+/**
+ * @brief Set how bright the LED can be: the current of a colour at its highest level, 255.
+ *
+ * A lower level gets its share of it. It is KODE_LED_CURRENT_DEFAULT_MA until
+ * the app asks for another, and lasts until the app ends; a lit LED takes it at
+ * once. The three colours add up: at KODE_LED_CURRENT_MAX_MA white takes 72 mA
+ * from the battery, against 15 mA at the default. Waits like kode_led_set_color().
+ *
+ * @param ma 1 to KODE_LED_CURRENT_MAX_MA, mA.
+ * @return As kode_led_set_color(); false also when @p ma is out of range.
+ */
+bool kode_led_set_max_current(uint32_t ma);
 
 /**
  * @brief Switch the LED off; waits like kode_led_set_color().

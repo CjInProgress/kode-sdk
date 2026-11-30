@@ -157,6 +157,8 @@ _Static_assert(sizeof(NfcNdefRspEvt) <= KQP_BLOCK_LARGE,
                "NfcNdefRspEvt must fit the large pool");
 _Static_assert(sizeof(LedBlinkEvt) <= KQP_BLOCK_SMALL,
                "LedBlinkEvt must fit the small pool");
+_Static_assert(sizeof(LedCurrentEvt) <= KQP_BLOCK_SMALL,
+               "LedCurrentEvt must fit the small pool");
 _Static_assert(sizeof(LedRgbEvt) <= KQP_BLOCK_SMALL,
                "LedRgbEvt must fit the small pool");
 _Static_assert(sizeof(AppProgressEvt) <= KQP_BLOCK_MEDIUM,

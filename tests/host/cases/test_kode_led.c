@@ -289,3 +289,52 @@ TEST_CASE("an LED request that never finds a free event fails after its bound",
     TEST_ASSERT_EQUAL_STRING("", kode_error());
     led_drain();
 }
+
+TEST_CASE("the current of a full level is posted as it is asked", "[kode_led]")
+{
+    const LedCurrentEvt *e;
+
+    led_fresh();
+
+    TEST_ASSERT_TRUE(kode_led_set_max_current(KODE_LED_CURRENT_MAX_MA));
+    TEST_ASSERT_EQUAL_UINT(1U, led_count());
+    e = (const LedCurrentEvt *)(const void *)led_take();
+    TEST_ASSERT_NOT_NULL(e);
+    TEST_ASSERT_EQUAL_INT(LED_CURRENT_SIG, e->super.sig);
+    TEST_ASSERT_EQUAL_UINT8(24U, e->ma);
+    TEST_ASSERT_EQUAL_STRING("", kode_error());
+
+    TEST_ASSERT_TRUE(kode_led_set_max_current(1U));
+    e = (const LedCurrentEvt *)(const void *)led_take();
+    TEST_ASSERT_NOT_NULL(e);
+    TEST_ASSERT_EQUAL_UINT8(1U, e->ma);
+    TEST_ASSERT_EQUAL_UINT32(5U, KODE_LED_CURRENT_DEFAULT_MA);
+    led_drain();
+}
+
+TEST_CASE("a current of nothing, or past the chip's, is refused and nothing is asked", "[kode_led]")
+{
+    static const uint32_t BAD[] = { 0U, 25U, 256U, 257U, UINT32_MAX };
+
+    led_fresh();
+    for ( uint32_t i = 0U; (uint32_t)(sizeof(BAD) / sizeof(BAD[0])) > i; i++ )
+    {
+        TEST_ASSERT_FALSE(kode_led_set_max_current(BAD[i]));
+        TEST_ASSERT_EQUAL_STRING("the LED's current is 1 to 24 mA", kode_error());
+    }
+    TEST_ASSERT_EQUAL_UINT(0U, led_count());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, kode_sys_time_ms(), "a refused current is not waited for");
+    led_drain();
+}
+
+TEST_CASE("a current that never finds a free event fails after its bound", "[kode_led]")
+{
+    led_fresh();
+    pool_exhaust();
+
+    TEST_ASSERT_FALSE(kode_led_set_max_current(10U));
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(TEST_LED_BOUND_MS, kode_sys_time_ms());
+    TEST_ASSERT_EQUAL_STRING("the LED did not take the request", kode_error());
+    pool_free_all();
+    led_drain();
+}
