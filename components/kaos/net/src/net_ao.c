@@ -610,9 +610,10 @@ typedef struct {
     bool      stop_pending;  /**< The client must be stopped when the worker
                               *   is free.                                   */
     bool      cfast;         /**< The channel holds the fast mode: a cmd/in
-                              *   line came within CHAN_FAST_HOLD_MS. What
-                              *   `channel_info` reports; the jobs' hold is
-                              *   @c jfast.                                  */
+                              *   line came, or the mirror was ordered or
+                              *   asked for a frame, within
+                              *   CHAN_FAST_HOLD_MS. What `channel_info`
+                              *   reports; the jobs' hold is @c jfast.       */
     bool      chan_on;       /**< `chan`: join whenever there is Wi-Fi.      */
     uint32_t  keep_s;        /**< `chan_keep`, in seconds: the session age the
                               *   next connect asks for.                     */
@@ -1882,10 +1883,10 @@ static kode_status_t net_stream_run(void *arg, uint32_t *value)
 }
 
 /* ---- The fast mode ---------------------------------------------------------
- * AO_Radio lifts Wi-Fi's power save while something waits for an answer that
- * the board did not just ask for: a command line of the channel
- * (chan_fast_set()) and a job with either worker. AO_Radio is asked once for
- * each edge of the two holds together.
+ * AO_Radio lifts Wi-Fi's power save under two holds. The channel's is begun by
+ * a command line and by the mirror's order and asks (chan_fast_touch()); the
+ * jobs', by a job with either worker. AO_Radio is asked once for each edge of
+ * the two together.
  */
 
 /**
@@ -2679,8 +2680,8 @@ static void chan_fast_set(Net * const me, bool on)
     }
 }
 
-/** @brief A command line arrived, or the mirror asks for a frame: the fast
- *         mode is on, and held CHAN_FAST_HOLD_MS more. */
+/** @brief A command line arrived, or the mirror is ordered or asks for a frame:
+ *         the fast mode is on, and held CHAN_FAST_HOLD_MS more. */
 static void chan_fast_touch(Net * const me)
 {
     chan_fast_set(me, true);

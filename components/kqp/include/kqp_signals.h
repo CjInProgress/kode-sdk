@@ -6262,8 +6262,8 @@ typedef struct {
     QEvt     super;
     uint32_t len;      /**< Bytes of JPEG in display_shot_buf().             */
     uint8_t  status;   /**< kode_status_t: KODE_OK; KODE_DENIED when the
-                        *   codec is busy or a shot is already lent;
-                        *   KODE_NO_RESOURCES with no codec, no framebuffer
+                        *   codec is busy or a shot or a frame is already
+                        *   lent; KODE_NO_RESOURCES with no codec, no framebuffer
                         *   or no PSRAM; KODE_ERROR when the frame is larger
                         *   than KSHOT_JPEG_CAP.                             */
 } DisplayShotRspEvt;

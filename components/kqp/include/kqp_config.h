@@ -688,8 +688,8 @@ _Static_assert(KODE_PRIO_STANDARD_READER > KODE_PRIO_USER_GUI, "the background r
  * The client keeps trying underneath - what expires here is the *answer*, so
  * a console command closes instead of hanging on an unreachable host. */
 #define KODE_MQTT_CONNECT_MS 15000U
-/** @brief How long one of kdrv_net's six jobs (ping, GET, POST, datagram,
- *         MQTT start and stop) may be with AO_Net's worker before its guard
+/** @brief How long a job of AO_Net's first worker, any of kdrv_net's
+ *         (kdrv_net_job_t) or an app's ask, may be with it before its guard
  *         fires: past the longest honest one, a ten-echo ping or a TLS GET
  *         against a slow server. The point past which the worker is wedged
  *         rather than working. */
