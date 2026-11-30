@@ -369,6 +369,8 @@ _Static_assert((KMIRROR_PART_HEAD_MAX + sizeof(KMIRROR_PART_TAIL)) <= KDRV_NET_F
                "kdrv_net must have room for a part's head and tail");
 _Static_assert(KDRV_NET_FEED_TIMEOUT_MS < KODE_NET_GUARD_MS,
                "a job of the feed's must end before its guard does");
+_Static_assert(KMIRROR_BLANK_GAP_MS > KMIRROR_HTTP_IDLE_MS,
+               "two refusals of a still glass must count together");
 
 /** @brief Where the mirror is. */
 /* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t field, which keeps AO_Net's struct small */
@@ -5662,10 +5664,10 @@ static void mirror_frame(Net * const me, uint32_t len)
  * @brief A frame was refused: it is skipped, and the stream ends once every one
  *        has been for KMIRROR_BLANK_MS, or with no codec to make any.
  *
- * Only an answer looks at the time, and a refusal more than
- * KMIRROR_BLANK_GAP_MS after the last one starts the count again. A wait
- * between two, for a picture, a part or another job, never ends the stream
- * here.
+ * Only an answer looks at the time, so a wait between two refusals, for a
+ * picture, a part or another job, ends nothing by itself. One of up to
+ * KMIRROR_BLANK_GAP_MS is part of the count, and one longer than it starts
+ * the count again.
  */
 static void mirror_refused(Net * const me, uint8_t status)
 {

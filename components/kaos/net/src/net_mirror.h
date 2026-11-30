@@ -41,7 +41,9 @@ extern "C" {
 
 /** @brief The longest between two refusals that count together, in
  *         milliseconds: past the KMIRROR_HTTP_IDLE_MS between two asks of a
- *         still glass, so only a wait that asked for no frame is longer. */
+ *         still glass, so refusals answered at once count together. A longer
+ *         wait, with no frame asked for or for a late answer, starts the
+ *         count again. */
 #define KMIRROR_BLANK_GAP_MS  3000U
 
 /** @brief Milliseconds between two frames asked for. */
