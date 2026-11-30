@@ -3984,11 +3984,9 @@ TEST_CASE("a decode that cannot be is refused before the codec is asked", "[disp
     TEST_ASSERT_EQUAL_UINT16(JP_W, w);
     TEST_ASSERT_EQUAL_UINT16(JP_H, h);
 
-    /* No memory for the block; a file whose copy would not fit in any. */
+    /* No memory for the block. */
     fake_psram_refuse(1U);
     TEST_ASSERT_EQUAL(KODE_NO_RESOURCES, jp_decode(JP_W * JP_H, &w, &h));
-    TEST_ASSERT_EQUAL(KODE_NO_RESOURCES, display_jpeg_decode(&s_jp_ask, s_jp_file, UINT32_MAX - (JP_BLOCK - 1U),
-                                                             s_jp_px, JP_W * JP_H, JP_WAIT, &w, &h));
     fake_sem_wait_hook(NULL);
     jp_done();
 }

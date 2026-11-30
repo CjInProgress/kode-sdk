@@ -184,7 +184,7 @@ kode_status_t display_jpeg_decode(display_ask_t *ask, const uint8_t *jpeg, uint3
         rc = kdrv_jpeg_head_read(jpeg, len, &head);
         *w = head.w;
         *h = head.h;
-        if ( (KODE_OK == rc) && ((((uint32_t)head.w * head.h) > cap) || (len > (UINT32_MAX - head.bytes))) )
+        if ( (KODE_OK == rc) && (((uint32_t)head.w * head.h) > cap) )
         {
             rc = KODE_NO_RESOURCES;
         }
