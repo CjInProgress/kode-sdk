@@ -524,8 +524,8 @@ TEST_CASE("audio_rec resolves the path here and hands it over resolved",
     TEST_ASSERT_TRUE(posted_rec(&q));
     TEST_ASSERT_EQUAL_STRING("/storage/mic.wav", q.path);
     TEST_ASSERT_EQUAL_UINT32(3000U, q.ms);
-    TEST_ASSERT_NULL_MESSAGE(q.done,
-        "the console does not sleep on anything; it closes on the answer");
+    TEST_ASSERT_NULL_MESSAGE(q.who,
+        "the console closes on the published answer, not on one of its own");
     TEST_ASSERT_FALSE_MESSAGE(replied(">ok"), "closed before AO_Audio answered");
 
     rec_done("/storage/mic.wav", KODE_OK, 288044U, 3000U);

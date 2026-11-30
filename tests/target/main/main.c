@@ -82,6 +82,9 @@ static void link_standard_layer(void)
     (void)kode_audio_record_status();
     (void)kode_audio_record_stop();
     (void)kode_audio_record_save("flash/x.wav");
+    (void)kode_audio_mic_open();
+    (void)kode_audio_mic_read(NULL, 0U, 0U, NULL);
+    (void)kode_audio_mic_close();
 
     (void)kode_file_read("flash/x");
     (void)kode_file_read_bytes("flash/x", NULL);
@@ -213,6 +216,9 @@ static void link_motion_audio_requests(void)
     (void)kode_sys_audio_stream_open(&s_link_ao);
     (void)kode_sys_audio_stream_write(&s_link_ao, frames, 1U, KODE_SYS_AUDIO_CHANNELS_MONO, &taken);
     (void)kode_sys_audio_stream_close(&s_link_ao);
+    (void)kode_sys_audio_mic_open(&s_link_ao);
+    (void)kode_sys_audio_mic_read(&s_link_ao, frames, 1U, &taken);
+    (void)kode_sys_audio_mic_close(&s_link_ao);
 }
 
 /**

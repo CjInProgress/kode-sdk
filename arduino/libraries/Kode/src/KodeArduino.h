@@ -698,6 +698,24 @@ public:
     {
         return kode_audio_record_save(path);
     }
+
+    /** @brief kode_audio_mic_open(). */
+    bool micOpen(void) const
+    {
+        return kode_audio_mic_open();
+    }
+
+    /** @brief kode_audio_mic_read(). */
+    bool micRead(int16_t *frames, uint32_t count, uint32_t ms, uint32_t *got = nullptr) const
+    {
+        return kode_audio_mic_read(frames, count, ms, got);
+    }
+
+    /** @brief kode_audio_mic_close(). */
+    bool micClose(void) const
+    {
+        return kode_audio_mic_close();
+    }
 };
 
 /** @brief Kode.wifi: the kode_wifi_*() calls. */

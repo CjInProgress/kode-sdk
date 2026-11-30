@@ -143,35 +143,6 @@ kode_status_t kode_block_ir_last(kdrv_ir_frame_t *out);
  */
 kode_status_t kode_block_audio_info(kdrv_es8311_info_t *out);
 
-/**
- * @brief Record for @p ms and wait until it has finished.
- * @note Blocks. One audio call at a time.
- * @param out Where the frames go.
- * @param cap How many @p out holds.
- * @param n   How many arrived; may be NULL.
- * @param ms  How long to record, up to KODE_SYS_AUDIO_BUF_SECONDS of it.
- * @return KODE_OK when the whole recording arrived. KODE_DENIED for a bad
- *         argument, a length over the ceiling, or a second caller.
- *         KODE_NO_RESOURCES when the buffer could not be allocated. KODE_TIMEOUT
- *         when AO_Audio never answered.
- */
-kode_status_t kode_block_audio_record_samples(int16_t *out, size_t cap, size_t *n,
-                                              uint32_t ms);
-
-/**
- * @brief Record for @p ms straight into a 48 kHz 16-bit mono WAV file and wait until it is written.
- * @note Blocks. One audio call at a time. The frames never pass through the
- *       caller, so KODE_SYS_FILE_READ_MAX does not apply.
- * @param path  Absolute, virtual; the parent directory must exist.
- * @param ms    How long to record, up to KODE_SYS_AUDIO_BUF_SECONDS of it.
- * @param bytes Out: the file's length, header included; may be NULL.
- * @return KODE_OK. KODE_DENIED for a bad argument, a second caller or a codec in
- *         use. KODE_NO_RESOURCES when the buffer could not be allocated.
- *         KODE_TIMEOUT when nothing answered. Otherwise AO_Storage's status.
- */
-kode_status_t kode_block_audio_record_file(const char *path, uint32_t ms,
-                                           uint32_t *bytes);
-
 /* ---- The stream: sound written as it is made; it holds the codec from open to close ---- */
 
 /**
@@ -220,6 +191,58 @@ kode_status_t kode_block_audio_stream_close(void);
  * @return true from the open's KODE_OK until its close or AO_Audio's.
  */
 bool kode_block_audio_stream_is_open(void);
+
+/**
+ * @brief Open the microphone's reader; the codec is this call's until kode_block_audio_mic_close().
+ * @note Blocks until the microphone records. Refused, never queued. While its
+ *       recording runs no other blocking audio call gets in: kode_block_audio_info()
+ *       alone goes through.
+ * @note The recording ends by itself once KODE_SYS_AUDIO_MIC_FRAMES wait to be
+ *       read. The next call that wants the audio path has it then, and what
+ *       was not read stays readable until another reader opens.
+ * @param id Out: the recording's number, never 0; 0 unless KODE_OK.
+ * @return KODE_OK once it records. KODE_DENIED for a NULL @p id or a codec in
+ *         use. KODE_NO_RESOURCES when there is no PSRAM for its ring.
+ *         KODE_TIMEOUT when AO_Audio never answered.
+ */
+kode_status_t kode_block_audio_mic_open(uint32_t *id);
+
+/**
+ * @brief Take frames from a reader.
+ * @note Blocks until @p n have arrived, for at most @p ms in all. One task at a time.
+ * @param id     The number its open answered.
+ * @param frames Where they go: room for @p n mono samples.
+ * @param n      How many frames.
+ * @param ms     The longest to wait; 0 takes what there is and returns.
+ * @param got    Out: how many arrived; may be NULL.
+ * @return KODE_OK when all @p n arrived. Otherwise @p got says how many did:
+ *         KODE_TIMEOUT when @p ms ran out first; KODE_NO_RESOURCES when the
+ *         reader fell KODE_SYS_AUDIO_MIC_FRAMES behind and the recording ended
+ *         there; KODE_IO_ERROR when the codec failed; KODE_ERROR when another
+ *         reader, an Active Object's too, has been opened since; KODE_DENIED
+ *         when it was ended, and for an @p id of 0 or a NULL @p frames.
+ */
+kode_status_t kode_block_audio_mic_read(uint32_t id, int16_t *frames, size_t n,
+                                        uint32_t ms, size_t *got);
+
+/**
+ * @brief Close a reader and wait until the codec is free.
+ * @note Blocks. What was not read stays readable, as after any end.
+ * @param id The number its open answered.
+ * @return KODE_OK once the codec is free, and when its recording had ended
+ *         already. KODE_DENIED for 0. KODE_NO_RESOURCES when there was no event
+ *         to ask with: it is still open, to be closed again. KODE_TIMEOUT when
+ *         AO_Audio never answered.
+ */
+kode_status_t kode_block_audio_mic_close(uint32_t id);
+
+/**
+ * @brief Whether a reader's recording runs.
+ * @note Never blocks.
+ * @param id The number its open answered.
+ * @return true from the open's KODE_OK until its close, or until it ends by itself.
+ */
+bool kode_block_audio_mic_is_open(uint32_t id);
 
 /* ---- Motion: AO_Haptic drives the LRA, AO_Imu reads the QMI8658A and QMC5883P ---- */
 
@@ -597,6 +620,16 @@ kode_status_t kode_block_file_read_part(const char *path, uint32_t offset, void 
  */
 kode_status_t kode_block_file_write_buffer(const char *path, const void *data, uint32_t len,
                                            bool append);
+
+/**
+ * @brief Put @p data over the start of @p path, which is there; the rest of it stays.
+ * @note Blocks.
+ * @param path Absolute, virtual.
+ * @param data The bytes.
+ * @param len  How many, 1 to KODE_SYS_FILE_READ_MAX.
+ * @return As kode_block_file_write_buffer(); KODE_ERROR too when there is no such file or @p len is 0.
+ */
+kode_status_t kode_block_file_write_start(const char *path, const void *data, uint32_t len);
 
 /* ---- The network: needs Wi-Fi joined; without CONFIG_KODEOS_NET every call links and answers KODE_DENIED ---- */
 

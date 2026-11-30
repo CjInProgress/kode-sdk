@@ -87,6 +87,9 @@ void fake_reset(void)
     g_viol_pad     = 0U;
     g_viol_ctrl    = 0U;
     g_reads        = 0U;
+    g_read_hook    = NULL;
+    g_read_result  = ESP_CODEC_DEV_OK;
+    g_sem_signals  = 0U;
     (void)memset(&s_pins, 0, sizeof(s_pins));
 }
 
@@ -307,16 +310,27 @@ int esp_codec_dev_write(esp_codec_dev_handle_t dev, void *data, int len)
     return ESP_CODEC_DEV_OK;
 }
 
+void (*g_read_hook)(void);
+int  g_read_result;
+
 int esp_codec_dev_read(esp_codec_dev_handle_t dev, void *data, int len)
 {
     int16_t *const samples = (int16_t *)data;
 
     (void)dev;
+    if ( ESP_CODEC_DEV_OK != g_read_result )
+    {
+        return g_read_result;
+    }
     for ( size_t i = 0U; ((size_t)len / sizeof(int16_t)) > i; ++i )
     {
         samples[i] = (int16_t)g_reads;
     }
     ++g_reads;
+    if ( NULL != g_read_hook )
+    {
+        g_read_hook();
+    }
     return ESP_CODEC_DEV_OK;
 }
 
@@ -461,9 +475,12 @@ bool khal_sem_wait_timeout(khal_sem_t s, uint32_t ms)
     return false;
 }
 
+uint32_t g_sem_signals;
+
 void khal_sem_signal(khal_sem_t s)
 {
     (void)s;
+    ++g_sem_signals;
 }
 
 void *khal_alloc_psram(size_t align, size_t size)

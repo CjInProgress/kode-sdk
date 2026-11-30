@@ -126,6 +126,7 @@ DEFAULTS = {
     "kode_event_wait":           {"out": "nullptr"},
     "kode_audio_stream_write":   {"taken": "nullptr"},
     "kode_audio_record_samples": {"frames": "nullptr"},
+    "kode_audio_mic_read":       {"got": "nullptr"},
     "kode_wifi_connect":         {"ssid": "nullptr", "password": "nullptr"},
     "kode_http_get":             {"headers": "nullptr"},
     "kode_http_post":            {"headers": "nullptr"},

@@ -260,6 +260,15 @@ void fake_psram_refuse(unsigned n);
  */
 void fake_psram_refuse_after(unsigned ok, unsigned n);
 
+/**
+ * @brief Make the next khal_task_start() calls answer KODE_NO_RESOURCES.
+ *
+ * Disarmed by fake_system_reset().
+ *
+ * @param n How many calls to refuse, counting from the next one.
+ */
+void fake_task_refuse(unsigned n);
+
 /** @brief How many times khal_alloc_psram() has returned non-NULL. */
 unsigned fake_psram_alloc_count(void);
 

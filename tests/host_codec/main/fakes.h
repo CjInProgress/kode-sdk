@@ -58,6 +58,12 @@ extern uint32_t g_time_ms;     /**< What khal_time_ms() answers.                
 extern uint32_t g_reads;
 /** @brief Called by khal_sem_wait_timeout(), when set: what happens while a writer waits. */
 extern void (*g_sem_wait_hook)(void);
+/** @brief Times khal_sem_signal() was called since fake_reset(). */
+extern uint32_t g_sem_signals;
+/** @brief Called by esp_codec_dev_read() after each block, when set: what happens while a job reads. */
+extern void (*g_read_hook)(void);
+/** @brief What esp_codec_dev_read() answers. A refusal hands out no block. */
+extern int g_read_result;
 
 /** @brief Calls that let go of the clock pad, or set it as an input, while a channel was enabled. */
 extern uint32_t g_viol_pad;
