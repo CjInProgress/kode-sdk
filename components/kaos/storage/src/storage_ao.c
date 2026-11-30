@@ -930,6 +930,7 @@ void storage_text_request(QActive *who, const char *path, const char *text,
         return;
     }
     e->append = append;
+    e->over   = false;
     e->line   = line;
     (void)snprintf(e->path, sizeof(e->path), "%s", path);
 
@@ -958,9 +959,18 @@ void storage_text_request(QActive *who, const char *path, const char *text,
     QACTIVE_POST(AO_Storage, &e->super, NULL);
 }
 
-void storage_text_request_wait(StorageWaiter *wait, uint32_t gen,
-                               const char *path, const void *data,
-                               uint32_t len, bool append)
+/**
+ * @brief Post a waiter's write, carrying its bytes by pointer.
+ * @param wait   Where the answer goes.
+ * @param gen    The request's tag.
+ * @param path   The path; copied.
+ * @param data   The bytes; lent.
+ * @param len    How many.
+ * @param append Keep what is there and add after it.
+ * @param over   Write over the start of a file that is there.
+ */
+static void text_request_wait(StorageWaiter *wait, uint32_t gen, const char *path,
+                              const void *data, uint32_t len, bool append, bool over)
 {
     if ( (uint32_t)UINT16_MAX < len )
     {
@@ -981,6 +991,7 @@ void storage_text_request_wait(StorageWaiter *wait, uint32_t gen,
         return;
     }
     e->append = append;
+    e->over   = over;
     e->line   = 0U;
     (void)snprintf(e->path, sizeof(e->path), "%s", path);
 
@@ -994,6 +1005,19 @@ void storage_text_request_wait(StorageWaiter *wait, uint32_t gen,
     e->gen     = gen;
     e->rsp     = NULL;
     QACTIVE_POST(AO_Storage, &e->super, NULL);
+}
+
+void storage_text_request_wait(StorageWaiter *wait, uint32_t gen,
+                               const char *path, const void *data,
+                               uint32_t len, bool append)
+{
+    text_request_wait(wait, gen, path, data, len, append, false);
+}
+
+void storage_start_request_wait(StorageWaiter *wait, uint32_t gen, const char *path,
+                                const void *data, uint32_t len)
+{
+    text_request_wait(wait, gen, path, data, len, false, true);
 }
 
 /**
@@ -1160,6 +1184,7 @@ kode_status_t storage_write_ask(QActive *who, const char *path, const void *data
         return kaos_ask_cancel(&s_storage_doors[STORAGE_ASK_WRITE], who, &a->super);
     }
     e->append  = append;
+    e->over    = false;
     e->line    = 0U;
     (void)snprintf(e->path, sizeof(e->path), "%s", path);
     e->text[0] = '\0';
@@ -5035,30 +5060,45 @@ static void answer_pair_copy(Storage * const me, QActive *who, uint8_t op,
  *
  * One round trip: KODE_FS_TEXT_MAX bounds a `write` to about a hundred bytes.
  * A failed write calls kdrv_storage_discard(): a truncating create leaves no
- * file, an append keeps what it managed to add. busy() comes first: closing
- * here closes both handles and would end another transfer's read.
+ * file, an append keeps what it managed to add, and a write over the start
+ * keeps the file. busy() comes first: closing here closes both handles and
+ * would end another transfer's read.
  */
-static void answer_text_write(Storage * const me, QActive *who, uint8_t op,
-                              const char *path, const char *text,
-                              uint16_t len, bool append)
+static void answer_text_write(Storage * const me, const StorageTextEvt *q)
 {
+    /* `data` when the requester had more bytes than the event carries,
+     * `text` otherwise (see StorageTextEvt.data); `len` counts both. */
+    const char   *bytes = q->text;
+    kode_status_t rc;
+
+    if ( NULL != q->data )
+    {
+        bytes = (const char *)q->data;
+    }
     if ( busy(me) )
     {
         KLOG_W(TAG, "a transfer is already in flight; write '%s' refused",
-              path);
-        post_path_rsp(who, op, KODE_DENIED, false, false, 0U);
+              q->path);
+        post_path_rsp(q->who, (uint8_t)STORAGE_PATH_WRITE, KODE_DENIED, false, false, 0U);
         return;
     }
 
-    warn_change("write", path);
-    kode_status_t rc = kdrv_storage_create_path(path, append);
+    warn_change("write", q->path);
+    if ( q->over )
+    {
+        rc = kdrv_storage_over_path(q->path);
+    }
+    else
+    {
+        rc = kdrv_storage_create_path(q->path, q->append);
+    }
 
     if ( KODE_OK == rc )
     {
-        rc = kdrv_storage_write(text, (size_t)len);
+        rc = kdrv_storage_write(bytes, (size_t)q->len);
         if ( KODE_OK != rc )
         {
-            KLOG_W(TAG, "write '%s' failed", path);
+            KLOG_W(TAG, "write '%s' failed", q->path);
             kdrv_storage_discard();
         }
         else
@@ -5070,15 +5110,15 @@ static void answer_text_write(Storage * const me, QActive *who, uint8_t op,
             {
                 /* Said, not undone: an append may sit on a file that held good
                  * data, so the file is not removed. */
-                KLOG_W(TAG, "write '%s' did not land", path);
+                KLOG_W(TAG, "write '%s' did not land", q->path);
             }
         }
     }
     else
     {
-        KLOG_W(TAG, "write '%s' could not open", path);
+        KLOG_W(TAG, "write '%s' could not open", q->path);
     }
-    post_path_rsp(who, op, rc, false, false, 0U);
+    post_path_rsp(q->who, (uint8_t)STORAGE_PATH_WRITE, rc, false, false, 0U);
 }
 
 /**
@@ -5345,15 +5385,7 @@ static void handle_text_req(Storage * const me, const StorageTextEvt *q)
 
     if ( 0U == q->line )
     {
-        /* `data` when the requester had more bytes than the event carries,
-         * `text` otherwise (see StorageTextEvt.data); `len` counts both. */
-        const char *bytes = q->text;
-        if ( NULL != q->data )
-        {
-            bytes = (const char *)q->data;
-        }
-        answer_text_write(me, q->who, (uint8_t)STORAGE_PATH_WRITE, q->path,
-                          bytes, q->len, q->append);
+        answer_text_write(me, q);
     }
     else
     {

@@ -508,6 +508,16 @@ static kode_status_t write_op(void *ctx)
     return kode_block_file_write_buffer(t->path, t->data, t->len, t->append);
 }
 
+/** @brief One write over a file's first bytes. */
+/* cppcheck-suppress constParameterCallback ; the signature is the one kode_file_sys() takes */
+static kode_status_t write_start_op(void *ctx)
+{
+    /* cppcheck-suppress misra-c2012-11.5 ; the context is the write_try_t the caller passed */
+    const write_try_t *const t = (const write_try_t *)ctx;
+
+    return kode_block_file_write_start(t->path, t->data, t->len);
+}
+
 /** @brief One replacement of a file by its copy. */
 /* cppcheck-suppress constParameterCallback ; the signature is the one kode_file_sys() takes */
 static kode_status_t replace_op(void *ctx)
@@ -1087,38 +1097,39 @@ static void put_failed(const char *user, const char *vol, kode_status_t rc, uint
  * @param data   The bytes.
  * @param total  How many.
  * @param append Add at the end rather than replace.
- * @return true when all of it is written; false with the error set.
+ * @param done   Out: the bytes of the parts that went in.
+ * @return KODE_OK when all of it is written; what storage answered, with the error set, otherwise.
  */
-static bool put_parts(const char *user, const char *vol, const uint8_t *data, uint32_t total, bool append)
+static kode_status_t put_parts(const char *user, const char *vol, const uint8_t *data, uint32_t total,
+                               bool append, uint32_t *done)
 {
-    uint32_t done    = 0U;
-    bool     started = false;
-    bool     ok      = true;
+    bool          started = false;
+    kode_status_t rc      = KODE_OK;
 
-    while ( ok && (!started || (done < total)) )
+    *done = 0U;
+    while ( (KODE_OK == rc) && (!started || (*done < total)) )
     {
-        uint32_t part = total - done;
+        uint32_t part = total - *done;
 
         if ( KODE_SYS_FILE_READ_MAX < part )
         {
             part = KODE_SYS_FILE_READ_MAX;
         }
 
-        write_try_t         t  = { vol, &data[done], part, append || started };
-        const kode_status_t rc = kode_file_sys(&write_op, &t);
+        write_try_t t = { vol, &data[*done], part, append || started };
 
+        rc = kode_file_sys(&write_op, &t);
         if ( KODE_OK == rc )
         {
-            done   += part;
+            *done  += part;
             started = true;
         }
         else
         {
-            put_failed(user, vol, rc, done, total);
-            ok = false;
+            put_failed(user, vol, rc, *done, total);
         }
     }
-    return ok;
+    return rc;
 }
 
 static void discard(const char *vol);
@@ -1153,6 +1164,7 @@ static bool put_replace(const char *user, const char *vol, const uint8_t *data, 
 {
     char                   tmp[KODE_PATH_MAX];
     kode_sys_file_status_t st;
+    uint32_t               done = 0U;
     bool                   keep = false;
     bool                   ok;
     const int32_t          n = snprintf(tmp, sizeof(tmp), "%s" KODE_FILE_TMP_SUFFIX, vol);
@@ -1163,7 +1175,7 @@ static bool put_replace(const char *user, const char *vol, const uint8_t *data, 
         path_too_long(user);
         return false;
     }
-    ok = put_parts(user, tmp, data, total, false) && vol_stat(user, vol, &st);
+    ok = (put_parts(user, tmp, data, total, false, &done) == KODE_OK) && vol_stat(user, vol, &st);
     if ( ok && st.is_dir )
     {
         kode_err_set("%s: %s", user, kode_file_why(KODE_IS_DIR));
@@ -1199,8 +1211,9 @@ static bool put_replace(const char *user, const char *vol, const uint8_t *data, 
 
 bool kode_file_put_bytes(const char *user, const uint8_t *data, uint32_t len, bool append)
 {
-    char vol[KODE_PATH_MAX];
-    bool ok;
+    char     vol[KODE_PATH_MAX];
+    uint32_t done = 0U;
+    bool     ok;
 
     if ( append )
     {
@@ -1222,7 +1235,7 @@ bool kode_file_put_bytes(const char *user, const uint8_t *data, uint32_t len, bo
         {
             if ( append )
             {
-                ok = put_parts(user, vol, data, len, true);
+                ok = (put_parts(user, vol, data, len, true, &done) == KODE_OK);
             }
             else
             {
@@ -1236,6 +1249,42 @@ bool kode_file_put_bytes(const char *user, const uint8_t *data, uint32_t len, bo
         }
     }
     return ok;
+}
+
+kode_status_t kode_file_put_vol(const char *user, const char *vol, const uint8_t *data, uint32_t len,
+                                bool append, uint32_t *done)
+{
+    kode_status_t rc = KODE_NO_RESOURCES;
+
+    *done = 0U;
+    if ( files_lock_take() )
+    {
+        rc = put_parts(user, vol, data, len, append, done);
+        files_leave();
+    }
+    else
+    {
+        kode_err_set("%s: no memory for the files lock", user);
+    }
+    return rc;
+}
+
+kode_status_t kode_file_put_start(const char *vol, const uint8_t *data, uint32_t len)
+{
+    write_try_t   t  = { vol, data, len, false };
+    kode_status_t rc = KODE_NO_RESOURCES;
+
+    if ( files_lock_take() )
+    {
+        rc = kode_file_sys(&write_start_op, &t);
+        files_leave();
+    }
+    return rc;
+}
+
+bool kode_file_on_flash(const char *vol)
+{
+    return strncmp(vol, KODE_FILE_FLASH_ROOT, sizeof(KODE_FILE_FLASH_ROOT) - 1U) == 0;
 }
 
 /**

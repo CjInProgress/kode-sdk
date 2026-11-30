@@ -438,19 +438,18 @@ kode_status_t kode_block_file_read_part(const char *path, uint32_t offset, void 
     return KODE_OK;
 }
 
-kode_status_t kode_block_file_write_buffer(const char *path, const void *data, uint32_t len,
-                            bool append)
+/**
+ * @brief Post a write through s_fs_buf and wait for its answer.
+ * @param path   Absolute, virtual.
+ * @param data   The bytes.
+ * @param len    How many, at most KODE_SYS_FILE_READ_MAX.
+ * @param append Add at the end; truncate otherwise.
+ * @param start  Write over the start of a file that is there; @p append says nothing then.
+ * @return As kode_block_file_write_buffer().
+ */
+static kode_status_t fs_write(const char *path, const void *data, uint32_t len, bool append,
+                              bool start)
 {
-    if ( (NULL == path) || ((NULL == data) && (0U < len)) )
-    {
-        return KODE_ERROR;
-    }
-    if ( (uint32_t)KODE_SYS_FILE_READ_MAX < len )
-    {
-        /* Refused whole, not cut to fit. */
-        return KODE_NO_RESOURCES;
-    }
-
     kode_status_t const claimed = fs_enter();
     if ( KODE_OK != claimed )
     {
@@ -470,11 +469,46 @@ kode_status_t kode_block_file_write_buffer(const char *path, const void *data, u
     {
         payload = s_fs_buf;
     }
-    storage_text_request_wait(&s_fs_wait, gen, path, payload, len, append);
+    if ( start )
+    {
+        storage_start_request_wait(&s_fs_wait, gen, path, payload, len);
+    }
+    else
+    {
+        storage_text_request_wait(&s_fs_wait, gen, path, payload, len, append);
+    }
 
     kode_status_t const rc = fs_await(gen);
     fs_release();
     return rc;
+}
+
+kode_status_t kode_block_file_write_buffer(const char *path, const void *data, uint32_t len,
+                            bool append)
+{
+    if ( (NULL == path) || ((NULL == data) && (0U < len)) )
+    {
+        return KODE_ERROR;
+    }
+    if ( (uint32_t)KODE_SYS_FILE_READ_MAX < len )
+    {
+        /* Refused whole, not cut to fit. */
+        return KODE_NO_RESOURCES;
+    }
+    return fs_write(path, data, len, append, false);
+}
+
+kode_status_t kode_block_file_write_start(const char *path, const void *data, uint32_t len)
+{
+    if ( (NULL == path) || (NULL == data) || (0U == len) )
+    {
+        return KODE_ERROR;
+    }
+    if ( (uint32_t)KODE_SYS_FILE_READ_MAX < len )
+    {
+        return KODE_NO_RESOURCES;
+    }
+    return fs_write(path, data, len, false, true);
 }
 
 /* ---- kode_sys's requests: AO_Storage answers the asking AO ---- */

@@ -1083,15 +1083,22 @@ bool kdrv_storage_fs_files_open(void)
         || ((NULL != s_write) && real_on_fs(s_write_path));
 }
 
-/* Whether the open write is an append onto a file that may already have held
- * good data, as opposed to a truncating create that started the file from
- * nothing. kdrv_storage_discard() reads this to decide whether removing
- * s_write_path whole is undoing this session's write or destroying a
- * caller's pre-existing file along with it - see the note on discard() in the
- * header for why the two cases cannot be treated the same. */
-static bool s_write_append;
+/* Whether the open write is onto a file that may already have held good data -
+ * an append, or a write over the start - as opposed to a truncating create
+ * that started the file from nothing. kdrv_storage_discard() reads this to
+ * decide whether removing s_write_path whole is undoing this session's write
+ * or destroying a caller's pre-existing file along with it - see the note on
+ * discard() in the header for why the two cases cannot be treated the same. */
+static bool s_write_onto;
 
-kode_status_t kdrv_storage_create_path(const char *path, bool append)
+/**
+ * @brief Open @p path for writing. No fallback.
+ * @param path Absolute, normalised, virtual.
+ * @param mode fopen()'s.
+ * @param onto The file may hold data this write did not put there.
+ * @return As kdrv_storage_create_path().
+ */
+static kode_status_t path_write_open(const char *path, const char *mode, bool onto)
 {
     /* The writer alone. A read in flight used to be refused here too, and
      * only because there was one handle to be in the way - not because
@@ -1108,12 +1115,6 @@ kode_status_t kdrv_storage_create_path(const char *path, bool append)
     if ( KODE_OK != rc )
     {
         return rc;
-    }
-
-    const char *mode = "wb";
-    if ( append )
-    {
-        mode = "ab";
     }
 
     FILE *f = fopen(real, mode);
@@ -1133,8 +1134,24 @@ kode_status_t kdrv_storage_create_path(const char *path, bool append)
     /* The real path, not the virtual one: kdrv_storage_discard() hands this
      * straight to remove(), which knows nothing about this layer's tree. */
     (void)snprintf(s_write_path, sizeof(s_write_path), "%s", real);
-    s_write_append = append;
+    s_write_onto = onto;
     return KODE_OK;
+}
+
+kode_status_t kdrv_storage_create_path(const char *path, bool append)
+{
+    const char *mode = "wb";
+
+    if ( append )
+    {
+        mode = "ab";
+    }
+    return path_write_open(path, mode, append);
+}
+
+kode_status_t kdrv_storage_over_path(const char *path)
+{
+    return path_write_open(path, "r+b", true);
 }
 
 kode_status_t kdrv_storage_create(const char *name, kdrv_medium_t first,
@@ -1183,12 +1200,12 @@ kode_status_t kdrv_storage_create(const char *name, kdrv_medium_t first,
 
 void kdrv_storage_discard(void)
 {
-    /* The name and the append flag are both taken before closing, because
+    /* The name and s_write_onto are both taken before closing, because
      * closing forgets both. That order is what keeps this function honest: it
      * can only ever act on the file that was open when it was called, and
      * only in the way that file was opened. */
     char       path[KDRV_REAL_PATH_MAX];
-    bool const was_append = s_write_append;
+    bool const onto = s_write_onto;
     (void)snprintf(path, sizeof(path), "%s", s_write_path);
 
     /* The status is ignored here and nowhere else. kdrv_storage_close()
@@ -1197,8 +1214,8 @@ void kdrv_storage_discard(void)
      * file, and to no caller of this one: a discard is already on its way to
      * removing that file, so "some of it did not land" is news about bytes
      * that are about to stop existing. The one case where it would matter is
-     * an append, and there the removal is refused below for a reason that
-     * has nothing to do with how the close went. */
+     * a file that was there, and there the removal is refused below for a
+     * reason that has nothing to do with how the close went. */
     (void)kdrv_storage_close();
 
     if ( '\0' == path[0] )
@@ -1206,9 +1223,10 @@ void kdrv_storage_discard(void)
         return;
     }
 
-    if ( was_append )
+    if ( onto )
     {
-        /* create_path(path, true) can reopen a file that already held good
+        /* over_path() opens a file whose data is somebody else's, and
+         * create_path(path, true) can reopen a file that already held good
          * data - a log from an earlier session, a capture resumed after a
          * reset - and this function's contract is to undo the write that
          * just failed, not to take the rest of the file down with it.
@@ -1218,7 +1236,7 @@ void kdrv_storage_discard(void)
          * removal is refused here instead of quietly carrying the old
          * assumption forward into the day something calls this after an
          * append - `write append=on` and `file_put` both will. */
-        KLOG_W(TAG, "discard: '%s' was opened for append, leaving it in place",
+        KLOG_W(TAG, "discard: '%s' was there before this write, leaving it in place",
                path);
         return;
     }
@@ -1307,7 +1325,7 @@ kode_status_t kdrv_storage_close(void)
      * for a write that failed half way - remove a file that had been written
      * and closed cleanly, because nothing said a write was what was open.
      * create() then close() then open() then discard() deleted the first
-     * file; both halves are ordinary operations. The append flag is reset for
+     * file; both halves are ordinary operations. s_write_onto is reset for
      * the same reason and on the same schedule: it describes the write that
      * just ended, not whatever opens next. Cleared after the log lines above,
      * which need to be able to name the file they are complaining about.
@@ -1320,7 +1338,7 @@ kode_status_t kdrv_storage_close(void)
      * copy, which is what a host case does when an assertion abandons it
      * half way. */
     s_write_path[0]  = '\0';
-    s_write_append   = false;
+    s_write_onto     = false;
     s_copying        = false;
     return rc;
 }

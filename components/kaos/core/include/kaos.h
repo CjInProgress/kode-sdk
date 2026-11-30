@@ -3907,6 +3907,20 @@ void storage_text_request_wait(StorageWaiter *wait, uint32_t gen,
                                const char *path, const void *data,
                                uint32_t len, bool append);
 
+/**
+ * @brief Put bytes over the start of a file that is there, answered into @p wait.
+ *
+ * What lies past them stays. Otherwise as storage_text_request_wait().
+ *
+ * @param wait Where the answer goes. Not NULL.
+ * @param gen  See storage_path_request_wait().
+ * @param path Absolute, normalised, virtual. Copied into the event.
+ * @param data The bytes to write. NOT copied: must outlive the request.
+ * @param len  How many bytes at @p data.
+ */
+void storage_start_request_wait(StorageWaiter *wait, uint32_t gen, const char *path,
+                                const void *data, uint32_t len);
+
 /*
  * ---- The asks: kode_sys's requests, answered to the asking AO ----
  * The audio asks' contract, with AO_Storage as the owner: the answer is posted to

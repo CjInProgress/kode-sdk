@@ -95,6 +95,40 @@ kode_status_t kode_file_window(const char *vol, uint32_t size, uint32_t offset, 
 bool kode_file_put_bytes(const char *user, const uint8_t *data, uint32_t len, bool append);
 
 /**
+ * @brief Write or append bytes to a volume path, in parts, in its turn among the file calls.
+ *
+ * Straight onto the file, with no copy first: a failure leaves the parts that
+ * went in.
+ *
+ * @param user   The path as typed, for the error text.
+ * @param vol    Its volume path.
+ * @param data   The bytes.
+ * @param len    How many.
+ * @param append Add at the end rather than replace.
+ * @param done   Out: the bytes of the parts that went in.
+ * @return KODE_OK when all of it is written; the last storage answer, with the
+ *         task's error set, otherwise. KODE_NO_RESOURCES if the lock cannot be made.
+ */
+kode_status_t kode_file_put_vol(const char *user, const char *vol, const uint8_t *data, uint32_t len,
+                                bool append, uint32_t *done);
+
+/**
+ * @brief Write bytes over a file's first ones, in its turn among the file calls.
+ * @param vol  The volume path of a file that is there.
+ * @param data The bytes.
+ * @param len  How many, 1 to KODE_SYS_FILE_READ_MAX.
+ * @return The last storage answer, after at most KODE_FILE_BUSY_MS; KODE_NO_RESOURCES if the lock cannot be made.
+ */
+kode_status_t kode_file_put_start(const char *vol, const uint8_t *data, uint32_t len);
+
+/**
+ * @brief Whether a volume path is on the internal flash.
+ * @param vol A path kode_file_path() made.
+ * @return true on the flash; false on the card.
+ */
+bool kode_file_on_flash(const char *vol);
+
+/**
  * @brief A short phrase for a failed status.
  * @param rc The status.
  * @return The phrase; never NULL.

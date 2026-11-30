@@ -460,6 +460,18 @@ kode_status_t kdrv_storage_create(const char *name, kdrv_medium_t first,
  */
 kode_status_t kdrv_storage_create_path(const char *path, bool append);
 
+/**
+ * @brief Open exactly @p path, which is there, to write over its start. No fallback.
+ *
+ * What the write that follows does not reach stays as it was: the file is
+ * neither emptied nor added to. kdrv_storage_discard() leaves it in place, as
+ * after an append.
+ *
+ * @param path Absolute, normalised, virtual.
+ * @return As kdrv_storage_create_path(); KODE_ERROR too when there is no such file.
+ */
+kode_status_t kdrv_storage_over_path(const char *path);
+
 /** @brief Append @p len bytes to the file kdrv_storage_create() opened. */
 kode_status_t kdrv_storage_write(const void *buf, size_t len);
 

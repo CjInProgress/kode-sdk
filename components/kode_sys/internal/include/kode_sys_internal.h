@@ -598,6 +598,16 @@ kode_status_t kode_block_file_read_part(const char *path, uint32_t offset, void 
 kode_status_t kode_block_file_write_buffer(const char *path, const void *data, uint32_t len,
                                            bool append);
 
+/**
+ * @brief Put @p data over the start of @p path, which is there; the rest of it stays.
+ * @note Blocks.
+ * @param path Absolute, virtual.
+ * @param data The bytes.
+ * @param len  How many, 1 to KODE_SYS_FILE_READ_MAX.
+ * @return As kode_block_file_write_buffer(); KODE_ERROR too when there is no such file or @p len is 0.
+ */
+kode_status_t kode_block_file_write_start(const char *path, const void *data, uint32_t len);
+
 /* ---- The network: needs Wi-Fi joined; without CONFIG_KODEOS_NET every call links and answers KODE_DENIED ---- */
 
 /**

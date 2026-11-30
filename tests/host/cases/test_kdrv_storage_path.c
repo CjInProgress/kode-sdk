@@ -679,6 +679,59 @@ TEST_CASE("discard after a failed append leaves the file it reopened alone",
     kdrv_storage_close();
 }
 
+/* ---- Writing over the start of a file that is there -----------------------
+ * A recording's header is written before its length is known, and corrected in
+ * place while the sound goes on after it.
+ */
+
+TEST_CASE("over writes over the start of a file and keeps the rest", "[kdrv_storage_path]")
+{
+    uint32_t size = 0U;
+    char     body[16];
+    size_t   got  = 0U;
+
+    storage_fresh();
+    fake_media_put_fs_file("rec.wav", "0000sound");
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_storage_over_path("/storage/rec.wav"));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_storage_write("1234", 4U));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_storage_close());
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_storage_open_path("/storage/rec.wav", &size));
+    TEST_ASSERT_EQUAL_UINT32(9U, size);
+    (void)memset(body, 0, sizeof(body));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_storage_read(body, sizeof(body) - 1U, &got));
+    TEST_ASSERT_EQUAL_STRING("1234sound", body);
+    (void)kdrv_storage_close();
+}
+
+TEST_CASE("over refuses a missing file, a folder and a bad path, and creates nothing",
+          "[kdrv_storage_path]")
+{
+    storage_fresh();
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_storage_over_path("/storage/none.wav"));
+    TEST_ASSERT_FALSE(fake_media_file_exists(fake_media_fs_dir(), "none.wav"));
+
+    fake_media_put_fs_dir("folder");
+    TEST_ASSERT_EQUAL_INT(KODE_IS_DIR, kdrv_storage_over_path("/storage/folder"));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kdrv_storage_over_path(NULL));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kdrv_storage_over_path("/storage//x"));
+
+    /* One writer, as for a create. */
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_storage_create_path("/storage/a.txt", false));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kdrv_storage_over_path("/storage/a.txt"));
+    (void)kdrv_storage_close();
+}
+
+TEST_CASE("discard after a failed over leaves the file alone", "[kdrv_storage_path]")
+{
+    storage_fresh();
+    fake_media_put_fs_file("rec.wav", "0000sound");
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_storage_over_path("/storage/rec.wav"));
+    kdrv_storage_discard();
+    TEST_ASSERT_TRUE(fake_media_file_exists(fake_media_fs_dir(), "rec.wav"));
+}
+
 /* ---- The two header-documented guards -------------------------------------
  * Finding 3: both of these are behaviour the header promises and, until now,
  * nothing pinned - the same shape of gap that raised the "/sdcardium" finding

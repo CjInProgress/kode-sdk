@@ -7477,6 +7477,10 @@ typedef struct {
                                       *   chosen by the same flag here.
                                       *   Meaningless when `line` is nonzero;
                                       *   see this struct's own doc.         */
+    bool     over;                  /**< Put the bytes over the start of a
+                                      *   file that is there and keep the rest
+                                      *   of it. `append` and `line` say
+                                      *   nothing then.                      */
     uint16_t line;                  /**< 0 = whole file; n = replace line n
                                       *   (1-based), rewritten through a
                                       *   temporary and a rename. Above 32 KB

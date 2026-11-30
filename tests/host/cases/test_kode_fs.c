@@ -397,6 +397,49 @@ TEST_CASE("append keeps what was there and adds after it", "[kode_fs]")
     TEST_ASSERT_EQUAL_MEMORY("abcde", buf, 5U);
 }
 
+TEST_CASE("write_start writes over the start of a file and keeps the rest", "[kode_fs]")
+{
+    char     buf[16];
+    uint32_t got = 0U;
+
+    fs_fresh();
+    fake_media_put_fs_file("w.txt", "abcdef");
+
+    fs_will_settle();
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+                          kode_block_file_write_start(FS_VOL "/w.txt", "XY", 2U));
+
+    fs_will_settle();
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+                          kode_block_file_read_part(FS_VOL "/w.txt", 0U, buf, sizeof(buf),
+                                       &got));
+    TEST_ASSERT_EQUAL_UINT32(6U, got);
+    TEST_ASSERT_EQUAL_MEMORY("XYcdef", buf, 6U);
+}
+
+TEST_CASE("write_start refuses a file that is not there, and makes none", "[kode_fs]")
+{
+    fs_fresh();
+    fs_will_settle();
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR,
+                          kode_block_file_write_start(FS_VOL "/w.txt", "XY", 2U));
+    TEST_ASSERT_FALSE(fake_media_file_exists(fake_media_fs_dir(), "w.txt"));
+}
+
+TEST_CASE("write_start refuses nothing to write and more than its ceiling, posting nothing",
+          "[kode_fs]")
+{
+    static char over[KODE_SYS_FILE_READ_MAX + 1U];
+
+    fs_fresh();
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_block_file_write_start(FS_VOL "/w.txt", NULL, 2U));
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_block_file_write_start(FS_VOL "/w.txt", "XY", 0U));
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_block_file_write_start(NULL, "XY", 2U));
+    TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES,
+                          kode_block_file_write_start(FS_VOL "/w.txt", over, (uint32_t)sizeof(over)));
+    TEST_ASSERT_EQUAL_UINT(0U, fs_pending());
+}
+
 /* ---- A window of a file, 32 KB a call --------------------------------------
  * The numbers below are literals on purpose: the cases around them follow
  * whatever KODE_SYS_FILE_READ_MAX is, these pin what it is.
@@ -1320,7 +1363,7 @@ TEST_CASE("a facade call mid-cat does not steal the console's terminator",
 /* ---- The shared claim, across every call ------------------------------------ */
 
 /** @brief How many calls the overlap case tries, one slot each below. */
-#define OVERLAP_CALLS  9U
+#define OVERLAP_CALLS  10U
 
 /** @brief What each call answered a second, overlapping caller. */
 static kode_status_t s_call_rc[OVERLAP_CALLS];
@@ -1351,6 +1394,7 @@ static void every_call_again_then_settle(void)
     s_call_rc[6] = kode_block_file_write_buffer(FS_VOL "/f.txt", "x", 1U, false);
     s_call_rc[7] = kode_block_file_read_part(FS_VOL "/f.txt", 0U, buf, sizeof(buf), NULL);
     s_call_rc[8] = kode_block_file_space(FS_VOL, &sp);
+    s_call_rc[9] = kode_block_file_write_start(FS_VOL "/f.txt", "x", 1U);
 
     s_second_pending = fs_pending();
     (void)qf_support_pump(AO_Storage, 8U);
