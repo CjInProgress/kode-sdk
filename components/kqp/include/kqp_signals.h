@@ -1985,7 +1985,12 @@ enum KodeSignals {
                                  *   (DisplayShotReqEvt).                     */
     DISPLAY_SHOT_RSP_SIG,       /**< To the requester (DisplayShotRspEvt).    */
     DISPLAY_SHOT_END_SIG,       /**< AO_Display: the requester is done with
-                                 *   the shot; take the buffer back.          */
+                                 *   the shot or the frame; take the buffer
+                                 *   back.                                    */
+    DISPLAY_FRAME_REQ_SIG,      /**< AO_Display: the same, whole or halved,
+                                 *   only when the glass changed
+                                 *   (DisplayFrameReqEvt).                    */
+    DISPLAY_FRAME_RSP_SIG,      /**< To the requester (DisplayFrameRspEvt).   */
     DISPLAY_JPEG_REQ_SIG,       /**< AO_Display: encode the requester's
                                  *   RGB565 and copy the JPEG into its buffer
                                  *   (DisplayJpegReqEvt),
@@ -2001,15 +2006,25 @@ enum KodeSignals {
                                  *   (NetShotReqEvt).                         */
     NET_SHOT_RSP_SIG,           /**< To the requester: how the upload ended
                                  *   (NetShotRspEvt).                         */
-    NET_SHOT_TICK_SIG,          /**< AO_Net private QTimeEvt: the pace of a
-                                 *   stream of uploads.                       */
     NET_SHOT_WAIT_SIG,          /**< AO_Net private QTimeEvt, one-shot: the
-                                 *   display did not answer a shot in time.   */
-
-    NET_SHOT_STOP_SIG,          /**< AO_Net (direct post, from
-                                 *   net_shot_stop_request()): end the
-                                 *   running stream of uploads
-                                 *   (NetShotStopEvt).                        */
+                                 *   display did not answer a shot, or a
+                                 *   mirror's frame, in time.                 */
+    NET_MIRROR_REQ_SIG,         /**< AO_Net (direct post, from
+                                 *   net_mirror_request()): stream the glass
+                                 *   to the Kode channel's `mirror` link
+                                 *   (NetMirrorReqEvt).                       */
+    NET_MIRROR_STOP_SIG,        /**< AO_Net (direct post, from
+                                 *   net_mirror_stop()): end that stream
+                                 *   (NetMirrorStopEvt).                      */
+    NET_MIRROR_INFO_REQ_SIG,    /**< AO_Net (direct post, from
+                                 *   net_mirror_info_request()): say what that
+                                 *   stream is doing (NetMirrorInfoReqEvt).   */
+    NET_MIRROR_RSP_SIG,         /**< To the requester: whether the stream was
+                                 *   taken (NetMirrorRspEvt).                 */
+    NET_MIRROR_INFO_SIG,        /**< To the requester: the stream's live state
+                                 *   (NetMirrorInfoEvt).                      */
+    NET_MIRROR_TICK_SIG,        /**< AO_Net private QTimeEvt, one-shot: time
+                                 *   to look at what that stream does next.   */
 
 #if CONFIG_KODEOS_DUMP_HTTP
     NET_DUMP_REQ_SIG,           /**< AO_Net (direct post, from
@@ -5879,12 +5894,6 @@ typedef struct {
     bool     fast;      /**< The fast mode is on: the station was asked for
                          *   no power save.                                 */
     uint8_t  shot;      /**< kshot_mode_t (kaos.h): the upload running now. */
-    uint32_t shot_sent; /**< Frames the server took: the running stream's,
-                         *   or the last one's once it ended.               */
-    uint16_t shot_fps_x10; /**< The frames a second that stream achieved,
-                            *   times ten.                                  */
-    uint32_t shot_left_s;  /**< Seconds the running stream has left; 0 when
-                            *   none runs.                                  */
     uint32_t keep_s;    /**< UP: the session age the connect asked the broker
                          *   for, in seconds (0xFFFFFFFF is no expiry); 0
                          *   otherwise.                                     */
@@ -6140,6 +6149,15 @@ typedef struct {
     uint8_t  quality;  /**< 1..100 for the JPEG encoder.                     */
 } DisplayShotReqEvt;
 
+/** @brief A frame of the glass for @c who (DISPLAY_FRAME_REQ_SIG). */
+typedef struct {
+    QEvt     super;
+    QActive *who;      /**< Where the response goes.                         */
+    uint8_t  scale;    /**< 1 or 2; anything else is corrected to 1.         */
+    uint8_t  quality;  /**< 1..100 for the JPEG encoder.                     */
+    bool     always;   /**< Make it even of a glass that did not change.     */
+} DisplayFrameReqEvt;
+
 /** @brief What display_jpeg_request() encodes, and where the JPEG goes. */
 typedef struct {
     const uint8_t *src;      /**< RGB565, w*h*2 bytes, row-major: the requester's,
@@ -6244,11 +6262,30 @@ typedef struct {
     QEvt     super;
     uint32_t len;      /**< Bytes of JPEG in display_shot_buf().             */
     uint8_t  status;   /**< kode_status_t: KODE_OK; KODE_DENIED when the
-                        *   codec is busy or a shot is already lent;
-                        *   KODE_NO_RESOURCES with no codec, no framebuffer
+                        *   codec is busy or a shot or a frame is already
+                        *   lent; KODE_NO_RESOURCES with no codec, no framebuffer
                         *   or no PSRAM; KODE_ERROR when the frame is larger
                         *   than KSHOT_JPEG_CAP.                             */
 } DisplayShotRspEvt;
+
+/**
+ * @brief A frame, or why there is none (DISPLAY_FRAME_RSP_SIG).
+ *
+ * The loan is the shot's: display_shot_buf(), until display_shot_release().
+ * Lent only when @c changed is true and @c status is KODE_OK.
+ */
+typedef struct {
+    QEvt     super;
+    uint32_t len;      /**< Bytes of JPEG in display_shot_buf(); 0 when nothing
+                        *   is lent.                                         */
+    uint8_t  status;   /**< kode_status_t, as DisplayShotRspEvt's; KODE_DENIED
+                        *   also when the pixel accelerator refused. With
+                        *   @c changed false, KODE_OK; KODE_DENIED when the
+                        *   mirror streams.                                  */
+    bool     changed;  /**< A frame was due: the glass changed, or it was
+                        *   asked for always. False too when the mirror
+                        *   streams.                                         */
+} DisplayFrameRspEvt;
 
 /** @brief Upload the glass to the Kode channel's `shots` link (NET_SHOT_REQ_SIG). */
 typedef struct {
@@ -6256,16 +6293,7 @@ typedef struct {
     QActive *who;                          /**< Where the answer goes.      */
     char     token[KSHOT_TOKEN_MAX + 1U];  /**< The upload token: the link's
                                             *   last path segment.          */
-    uint8_t  fps;                          /**< Frames a second; 0 with
-                                            *   @c secs 0 is one capture.   */
-    uint16_t secs;                         /**< How long a stream runs.     */
 } NetShotReqEvt;
-
-/** @brief End the running stream of uploads (NET_SHOT_STOP_SIG). */
-typedef struct {
-    QEvt     super;
-    QActive *who;      /**< Where the answer (NET_SHOT_RSP_SIG) goes.       */
-} NetShotStopEvt;
 
 /**
  * @brief How an upload ended (NET_SHOT_RSP_SIG).
@@ -6281,9 +6309,50 @@ typedef struct {
     uint32_t bytes;             /**< JPEG bytes sent; 0 when none were.     */
     char     id[KSHOT_ID_MAX];  /**< The capture's id from a 201; "" else.  */
     uint32_t seq;               /**< The capture's sequence from a 201.     */
-    uint8_t  fps;               /**< A stream's frames a second.            */
-    uint16_t secs;              /**< A stream's length in seconds.          */
 } NetShotRspEvt;
+
+/** @brief Stream the glass to the Kode channel's `mirror` link (NET_MIRROR_REQ_SIG). */
+typedef struct {
+    QEvt     super;
+    QActive *who;                          /**< Where the answer goes.      */
+    char     token[KSHOT_TOKEN_MAX + 1U];  /**< The stream's token: the
+                                            *   link's last path segment.   */
+    uint8_t  scale;                        /**< 1 whole, 2 halved.          */
+    uint8_t  quality;                      /**< 1..KMIRROR_QUALITY_MAX.     */
+    uint16_t secs;                         /**< How long it may run.        */
+} NetMirrorReqEvt;
+
+/** @brief End the stream to the `mirror` link (NET_MIRROR_STOP_SIG). */
+typedef struct {
+    QEvt    super;
+    uint8_t why;       /**< kmirror_why_t.                                  */
+} NetMirrorStopEvt;
+
+/** @brief Ask what the stream to the `mirror` link is doing (NET_MIRROR_INFO_REQ_SIG). */
+typedef struct {
+    QEvt     super;
+    QActive *who;      /**< Where the answer (NET_MIRROR_INFO_SIG) goes.    */
+} NetMirrorInfoReqEvt;
+
+/** @brief Whether the stream was taken, and as what (NET_MIRROR_RSP_SIG). */
+typedef struct {
+    QEvt     super;
+    uint8_t  result;   /**< kmirror_result_t.                               */
+    uint8_t  scale;    /**< 1 whole, 2 halved.                              */
+    uint8_t  quality;  /**< 1..KMIRROR_QUALITY_MAX.                         */
+    uint16_t secs;     /**< How long it may run.                            */
+} NetMirrorRspEvt;
+
+/** @brief The stream's live state, or how the last one ended (NET_MIRROR_INFO_SIG). */
+typedef struct {
+    QEvt     super;
+    uint8_t  state;    /**< kmirror_state_t.                                */
+    uint8_t  why;      /**< kmirror_why_t: why the last one ended.          */
+    uint32_t frames;   /**< Frames sent.                                    */
+    uint32_t bytes;    /**< Bytes sent.                                     */
+    uint16_t fps_x10;  /**< Frames a second, in tenths.                     */
+    uint32_t left_s;   /**< Seconds it may still run; 0 when none runs.     */
+} NetMirrorInfoEvt;
 
 #if CONFIG_KODEOS_DUMP_HTTP
 /** @brief Send the core dump to the Kode channel's `dumps` link (NET_DUMP_REQ_SIG). */
@@ -7605,6 +7674,10 @@ typedef struct {
                                    *   handed back to the caller when the text is drawn. */
 #define KODE_SCREEN_OP_COLOR  9U  /**< Paint widget @c widget in @c num[0] (0xRRGGBB): a
                                    *   button's fill, a text's letters or a value's number. */
+#define KODE_SCREEN_OP_COMPASS 10U /**< The compass calibration's sheet, over the app's
+                                   *   screen, says @c text with @c num[0] per cent; an
+                                   *   empty @c text takes it down. The app's screen stays
+                                   *   as it is, hidden while the sheet is up.          */
 
 /**
  * @brief One change to the standard layer's screen (KODE_SCREEN_REQ_SIG).

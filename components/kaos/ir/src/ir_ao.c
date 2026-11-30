@@ -706,8 +706,7 @@ static QState Ir_initial(Ir * const me, void const * const par)
     else
     {
         me->up = true;
-        KLOG_I(TAG, "up; listening, carrier %u Hz",
-               (unsigned)KDRV_IR_CARRIER_HZ);
+        KLOG_I(TAG, "up, carrier %u Hz", (unsigned)KDRV_IR_CARRIER_HZ);
         /* kdrv_ir_init() arms nothing: with the link up that is a request over
          * it, from the thread starting the AO. The first job arms the
          * receiver; it is refused quietly while the link is down or the
@@ -2196,8 +2195,8 @@ static void link_heard(Ir * const me, RadioStateEvt const *s)
 
 /**
  * @brief Whether a capture is a listener's arm (kode_event.c's
- *        ir_arm_listener()): no buffer, no waiter, no deadline, so it holds
- *        nobody's memory.
+ *        ir_arm_listener(), and `ir_rx`): no buffer, no waiter, no deadline,
+ *        so it holds nobody's memory.
  *
  * @param q The request.
  * @return true for a listener's arm.

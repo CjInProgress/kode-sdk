@@ -3,6 +3,7 @@
 #define Pins_Arduino_h
 
 #include <stdint.h>
+#include "soc/soc_caps.h"
 
 // The Kode Dot with the Kode SDK in its libraries. The board's own buses and pins (its I2C bus, the NFC
 // reader, the buttons, the card, the RFID front end, the display) are the SDK's; a sketch reaches them
@@ -85,6 +86,13 @@ static const uint8_t A5 = 21;
 #define BOARD_SDIO_ESP_HOSTED_D3    52
 // The ESP32-C5's enable line, which resets it.
 #define BOARD_SDIO_ESP_HOSTED_RESET 23
+
+// The board's LED is the SDK's RGB LED, on I2C and on no GPIO. LED_BUILTIN is the first number past the
+// P4's GPIOs, which kode_led_builtin.cpp answers with that LED in pinMode(), digitalWrite() and digitalRead().
+// RGB_BUILTIN is never defined here: with it the core drives a GPIO as an addressable LED.
+static const uint8_t LED_BUILTIN = SOC_GPIO_PIN_COUNT;
+#define BUILTIN_LED LED_BUILTIN  // The older name.
+#define LED_BUILTIN LED_BUILTIN  // So #ifdef LED_BUILTIN is true.
 
 // The SDK's object, Kode, in every sketch with no include, as Serial is: the library Kode's layer, by its
 // path inside the platform, which is the same from this folder in the SDK's tree. Arduino's core includes

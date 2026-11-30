@@ -60,6 +60,16 @@ static size_t answer_with_dumps(char *out, size_t cap, const char *dumps)
                                    ",\"dumps\":\"%s\"}", dumps);
 }
 
+/** @brief The bench capture with a `mirror` member added before its closing brace. */
+static size_t answer_with_mirror(char *out, size_t cap, const char *mirror)
+{
+    size_t base = strlen(CONNECT_ANSWER) - 1U;   /* up to the closing brace */
+
+    (void)memcpy(out, CONNECT_ANSWER, base);
+    return base + (size_t)snprintf(out + base, cap - base,
+                                   ",\"mirror\":\"%s\"}", mirror);
+}
+
 /* ---- The scanner ------------------------------------------------------------ */
 
 TEST_CASE("the bench capture parses into a whole session", "[net_channel]")
@@ -216,6 +226,57 @@ TEST_CASE("test_a_dumps_link_that_is_not_https_is_left_out: the session "
     n = answer_with_dumps(buf, sizeof(buf), "https://api.kode.diy/kodes/S/dumps");
     TEST_ASSERT_TRUE(kchan_parse_connect(buf, n, NULL, &s));
     TEST_ASSERT_EQUAL_UINT(0U, s.dumps[0]);
+}
+
+/* ---- The mirror prefix ------------------------------------------------------ */
+
+/** @brief A mirror link that is dropped leaves the session whole without it. */
+static void expect_mirror_dropped(const char *mirror)
+{
+    char            buf[1024];
+    kchan_session_t s;
+    size_t          n = answer_with_mirror(buf, sizeof(buf), mirror);
+
+    TEST_ASSERT_TRUE(kchan_parse_connect(buf, n, NULL, &s));
+    TEST_ASSERT_EQUAL_STRING("", s.mirror);
+    TEST_ASSERT_EQUAL_STRING("mqtts://kodes.kode.diy:8883", s.broker);
+}
+
+TEST_CASE("connect's mirror link is kept when fit, dropped when not",
+          "[net_channel]")
+{
+    char            buf[1024];
+    char            prefix[KSHOT_PREFIX_MAX + 2U];
+    kchan_session_t s;
+    size_t          n = answer_with_mirror(buf, sizeof(buf), "https://api.kode.diy/m/");
+
+    TEST_ASSERT_TRUE(kchan_parse_connect(buf, n, NULL, &s));
+    TEST_ASSERT_EQUAL_STRING("https://api.kode.diy/m/", s.mirror);
+    TEST_ASSERT_EQUAL_STRING("", s.shots);
+    TEST_ASSERT_EQUAL_STRING("", s.dumps);
+
+    /* Absent. */
+    memset(&s, 0x5A, sizeof(s));
+    TEST_ASSERT_TRUE(kchan_parse_connect(CONNECT_ANSWER, strlen(CONNECT_ANSWER), NULL, &s));
+    TEST_ASSERT_EQUAL_STRING("", s.mirror);
+
+    expect_mirror_dropped("http://api.kode.diy/m/");
+    expect_mirror_dropped("https://api.kode.diy/m");
+
+    /* 128 characters are kept, 129 are not. */
+    (void)memset(prefix, 'a', sizeof(prefix));
+    (void)memcpy(prefix, "https://", 8U);
+    prefix[127] = '/';
+    prefix[128] = '\0';
+    TEST_ASSERT_EQUAL_UINT(128U, strlen(prefix));
+    n = answer_with_mirror(buf, sizeof(buf), prefix);
+    TEST_ASSERT_TRUE(kchan_parse_connect(buf, n, NULL, &s));
+    TEST_ASSERT_EQUAL_STRING(prefix, s.mirror);
+    prefix[127] = 'a';
+    prefix[128] = '/';
+    prefix[129] = '\0';
+    TEST_ASSERT_EQUAL_UINT(129U, strlen(prefix));
+    expect_mirror_dropped(prefix);
 }
 
 

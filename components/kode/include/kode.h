@@ -46,7 +46,12 @@ extern "C" {
  * The first unknown name of each kind (a button, an axis, a vibration, an
  * event...) is also written to the log as a warning, once per boot.
  *
- * kode.h is for tasks: a call from an ISR or an Active Object is refused, and this says why.
+ * kode.h is for tasks. A call from an interrupt returns its failure value at
+ * once and does nothing, and the log says so once per boot; a call from an
+ * Active Object is refused, and this says why. Calls that only read are not
+ * checked: this one, kode_http_status(), kode_rgb(), kode_ble_hid_ready() and
+ * the event names, such as kode_event_wifi_connected(); kode_ble_hid_select()
+ * keeps its choice before it checks.
  *
  * @return Short English text; "" when there is none. Never NULL.
  */
@@ -408,8 +413,17 @@ typedef struct {
 /**
  * @brief A listener.
  *
- * Runs in kodeOS's listener task, one at a time, in event order. Any kode.h
- * call but kode_event_wait() is allowed. The strings live until it returns.
+ * Runs in kodeOS's listener task, one at a time, in event order. The strings
+ * live until it returns.
+ *
+ * kode_event_wait() is refused there, and so are kode_setting_set() and
+ * kode_setting_get(), as that task's stack is in PSRAM; every other kode.h
+ * call is allowed.
+ *
+ * The task runs at the priority of an Arduino sketch's loop(), beside the
+ * app's own task and not between its calls: data they share needs a lock,
+ * an atomic or a queue. kode_error() is per task, so a listener's failure
+ * shows in the listener, not in the app's task.
  *
  * @param e The event.
  */
@@ -419,7 +433,7 @@ typedef void (*kode_listener_t)(const kode_event_t *e);
  * @brief Call @p fn every time the event happens.
  *
  * Listeners run in the order they were added; adding the same pair twice
- * registers it once.
+ * registers it once. What a listener may call: kode_listener_t.
  *
  * @param event The event's name.
  * @param fn    The listener.
@@ -767,7 +781,8 @@ bool kode_file_move(const char *from, const char *to);
 /* ---- IMU and magnetometer ---- */
 
 /* Axes are the parts' own: QMI8658A for accel and gyro, QMC5883P for the field.
- * The QMI8658A's x points to the glass's left and its y to the glass's bottom.
+ * The QMI8658A's x points to the glass's left and its y to the glass's bottom;
+ * the QMC5883P's x points to the glass's bottom and its y to the glass's right.
  * A failed read answers NAN and kode_error() says why. All four block: a read
  * takes its turn behind other tasks' reads, keeps trying for KODE_MOTION_BUSY_MS,
  * and its last try can take 600 ms more. */
@@ -843,7 +858,7 @@ kode_mag_t kode_mag_read(void);
  * first three wait as the reads above do; kode_mag_calibrate() is in the
  * kode_screen component, as it needs the glass. */
 
-#define KODE_MAG_CALIBRATE_MS  30000U  /**< The longest kode_mag_calibrate() asks the user to turn the Dot. */
+#define KODE_MAG_CALIBRATE_MS  60000U  /**< The longest kode_mag_calibrate() asks the user to turn the Dot. */
 
 /**
  * @brief The direction the Dot's top points, from the field and the accelerometer.
@@ -870,16 +885,23 @@ bool kode_mag_clear_calibration(void);
 /**
  * @brief Guide the user to calibrate the compass, and store the result.
  *
- * Takes the glass: a screen asks the user to turn the Dot in every direction
- * and shows how far along they are. Blocks until the sweep is complete or
- * KODE_MAG_CALIBRATE_MS have passed. One calibration runs at a time; if two
+ * Takes the glass: a sheet asks the user to turn the Dot in every direction
+ * and shows how far along they are; the number never falls, and is 100 only once
+ * the compass is ready. Blocks until the readings cover every direction and lie
+ * on one sphere, or KODE_MAG_CALIBRATE_MS have passed; metal or a computer near
+ * the Dot bends the field off that sphere: the sheet then asks to keep turning
+ * away from them, and the sweep may run out of time. The Dot keeps turning until
+ * the sheet says how it went: a second and a half when the compass is ready,
+ * three seconds and what to do differently when it is not. Then the app's screen
+ * is back: its widgets and canvases are the app's throughout, hidden while the
+ * sheet is up. One calibration runs at a time; if two
  * overlap, the last one stored wins. Needs the kode_screen component, and is
  * not available in the kodeOS image.
- * Its screen replaces the app's: call kode_screen_new() again after it, as the old
- * widgets and canvases are gone.
  *
  * @return true when the calibration is stored; false with kode_error()
- *         saying why, such as "not enough directions were covered".
+ *         saying why, such as "not enough directions were covered" or
+ *         "the readings did not form a sphere: turn the Dot in every
+ *         direction, away from metal and computers".
  */
 bool kode_mag_calibrate(void);
 

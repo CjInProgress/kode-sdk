@@ -117,7 +117,9 @@ static void h_ir_send(const kverb_t *c, const karg_val_t *v)
  *
  * Each IR_RX_SIG becomes one record as it arrives; nothing is buffered. The
  * window running out is the ordinary end: the watchdog closes it with `>ok`,
- * not `>err code=6`.
+ * not `>err code=6`. It asks for a listener's arm, so with the C5 link down
+ * AO_Ir asks for the link and arms the receiver when it is up; the window runs
+ * from the command all the same.
  */
 static void h_ir_rx(const kverb_t *c, const karg_val_t *v)
 {
@@ -130,6 +132,7 @@ static void h_ir_rx(const kverb_t *c, const karg_val_t *v)
     console_begin(c->verb);
     s_ir_kind = IR_V_RX;
     console_extend(ms);
+    ir_capture_request(NULL, 0U, NULL, NULL, 0U, 0U, NULL);
 }
 
 /** @brief AO_Ir's answers to the verb in flight. */

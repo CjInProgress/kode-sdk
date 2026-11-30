@@ -456,13 +456,11 @@ static void h_mqtt_unsub(const kverb_t *c, const karg_val_t *v)
  * quoted last into what the other fields leave: at their widest, at least
  * CHAN_BROKER_FLOOR. A URI that does not fit is cut by console_kv_fit(), which
  * says so on the log. */
-/** Tenths in one frame a second: `fps_got` is kept times ten. */
-#define SHOT_FPS_TENTHS    10U
 /** The longest `why` the record carries: ChannelStateEvt.why less its NUL. */
 #define CHAN_WHY_CHARS     23U
 /** The least a quoted broker gets at the record's widest, quotes included
  *  (the line's newline takes the byte after it, kode_log_reply_src()). */
-#define CHAN_BROKER_FLOOR  18U
+#define CHAN_BROKER_FLOOR  69U
 /* Two widest records, because `keep=` and `session=` say something only while
  * the channel is up and `next_s=` only while it waits. Every counter is at
  * 4294967295, every word its longest and `serial`, `why` and the broker's
@@ -471,15 +469,13 @@ static void h_mqtt_unsub(const kverb_t *c, const karg_val_t *v)
  *  session=-`; the longest state that waits is `waiting`. */
 #define CHAN_WIDEST_DOWN ">|channel=waiting serial= broker= " \
                     "since_s=4294967295 why= next_s=4294967295 " \
-                    "lost=4294967295 fast=off shot=stream " \
-                    "sent=4294967295 fps_got=6553.5 left_s=4294967295 " \
+                    "lost=4294967295 fast=off shot=idle " \
                     "keep=- session=-"
 /** Up: no `why` and no next try; the longest age is `604800` (seven days), as
  *  AO_Net asks for no other number but `never`. */
 #define CHAN_WIDEST_UP ">|channel=up serial= broker= " \
                     "since_s=4294967295 why=- next_s=- " \
-                    "lost=4294967295 fast=off shot=stream " \
-                    "sent=4294967295 fps_got=6553.5 left_s=4294967295 " \
+                    "lost=4294967295 fast=off shot=idle " \
                     "keep=604800 session=resumed"
 _Static_assert((sizeof(CHAN_WIDEST_DOWN) + CHAN_WHY_CHARS
                 + CONSOLE_QUOTED_MAX(KHAL_ID_LEN) + CHAN_BROKER_FLOOR)
@@ -765,7 +761,7 @@ static bool net_answer(QEvt const *e)
                     "waiting", "refused",
                 };                                 /* chan_state_t order */
                 static const char *const SHOTS[] = {
-                    "idle", "one", "stream",
+                    "idle", "one",
                 };                                 /* kshot_mode_t order */
                 char        why[sizeof(m->why)];
                 char        next[sizeof("4294967295")];
@@ -859,14 +855,9 @@ static bool net_answer(QEvt const *e)
                                state, console_kv_text(qs, sizeof(qs), serial));
                 (void)snprintf(tail, sizeof(tail),
                                " since_s=%" PRIu32 " why=%s next_s=%s lost=%" PRIu32 " "
-                               "fast=%s shot=%s sent=%" PRIu32 " fps_got=%" PRIu32 ".%" PRIu32 " "
-                               "left_s=%" PRIu32 " keep=%s session=%s",
+                               "fast=%s shot=%s keep=%s session=%s",
                                (uint32_t)m->since_s, wordy, next,
-                               (uint32_t)m->lost, fast, shot,
-                               (uint32_t)m->shot_sent,
-                               (uint32_t)(m->shot_fps_x10 / SHOT_FPS_TENTHS),
-                               (uint32_t)(m->shot_fps_x10 % SHOT_FPS_TENTHS),
-                               (uint32_t)m->shot_left_s, keep, session);
+                               (uint32_t)m->lost, fast, shot, keep, session);
                 if ( '\0' != m->broker[0] )
                 {
                     /* What the rest of the line leaves, NUL and newline apart;

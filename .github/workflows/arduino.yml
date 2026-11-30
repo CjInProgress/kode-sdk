@@ -15,8 +15,9 @@ name: arduino
 #
 # package: the libraries built, the two archives and the index made by
 # arduino/tools/make_package.py, and the package proved by installing it from
-# its own index and compiling two things against it: every example of the
-# library, and a sketch that calls every method of the Kode layer. The three
+# its own index and compiling three things against it: every example of the
+# library, every sketch of arduino/tests/sketches/, and a sketch that calls
+# every method of the Kode layer. The three
 # files are the artifact `arduino-package`, which release.yml attaches to the
 # release whose tag it passes.
 #
@@ -26,9 +27,11 @@ name: arduino
 # defaults that the variant reads and its CMakeLists.txt, which decides the
 # files the variant reads, a component's manifest, which decides the
 # components both projects take and so the Kconfigs they read, or this file.
-# package: the two scripts that make it, the pins it is built from, this file
-# and release.yml, which publishes it; a pull request that touches them is the
-# package's rehearsal. workflow_dispatch rehearses it on any branch.
+# package: the two scripts that make it, the pins it is built from, boards.txt,
+# the variant and the sketches it compiles - the library's examples and
+# arduino/tests/sketches/ - this file and release.yml, which publishes it; a
+# pull request that touches them is the package's rehearsal.
+# workflow_dispatch rehearses it on any branch.
 on:
   pull_request:
     paths:
@@ -77,7 +80,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           CONFIG_PATHS: '^(arduino/.*|components/kbsp/sdkconfig\.board|(.*/)?Kconfig|tests/target/sdkconfig\.[^/]*|tests/target/CMakeLists\.txt|components/[^/]+/idf_component\.yml|\.github/workflows/arduino\.yml)$'
-          PACKAGE_PATHS: '^(arduino/tools/build_libs\.sh|arduino/tools/make_package\.py|arduino/pins\.env|\.github/workflows/(arduino|release)\.yml)$'
+          PACKAGE_PATHS: '^(arduino/tools/build_libs\.sh|arduino/tools/make_package\.py|arduino/pins\.env|arduino/boards\.txt|arduino/variants/.*|arduino/libraries/Kode/examples/.*|arduino/tests/sketches/.*|\.github/workflows/(arduino|release)\.yml)$'
         run: |
           set -euo pipefail
           config=true
@@ -268,10 +271,11 @@ jobs:
           arduino-cli core install "kode:esp32@$VERSION"
           arduino-cli core list
 
-      # Every folder of the library's examples as installed, then a sketch
-      # that calls every method of the Kode layer once, so every call links
-      # against the libraries. Each sketch is built even after one fails, and
-      # the step fails naming each one that does not build.
+      # Every folder of the library's examples as installed, every folder of
+      # arduino/tests/sketches/ from the checkout, then a sketch that calls
+      # every method of the Kode layer once, so every call links against the
+      # libraries. Each sketch is built even after one fails, and the step
+      # fails naming each one that does not build.
       - name: Build the examples against the package
         run: |
           set -euo pipefail
@@ -283,8 +287,13 @@ jobs:
             echo "::error::the installed library has no example under $examples" >&2
             exit 1
           fi
+          tests=("$GITHUB_WORKSPACE/arduino/tests/sketches"/*/)
+          if [ ! -d "${tests[0]}" ]; then
+            echo "::error::arduino/tests/sketches/ has no sketch" >&2
+            exit 1
+          fi
           failed=""
-          for sketch in "${sketches[@]%/}" "$RUNNER_TEMP/sketches/AllCalls"; do
+          for sketch in "${sketches[@]%/}" "${tests[@]%/}" "$RUNNER_TEMP/sketches/AllCalls"; do
             name="$(basename "$sketch")"
             echo "::group::$name"
             if ! arduino-cli compile --fqbn kode:esp32:kodedot --warnings all \
