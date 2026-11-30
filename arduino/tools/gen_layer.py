@@ -192,6 +192,8 @@ CALL_IN_TEXT = re.compile(r"\b(kode_[a-z0-9_]+)\((\)?)")
 # the type included, stops the run rather than be copied into the layer.
 RETURN_WORD = re.compile(r"const|void|bool|char|int|float|double|size_t|u?int(?:8|16|32|64)_t|kode_[a-z0-9_]+_t")
 LITERAL = re.compile(r"^#define\s+(KODE_[A-Z0-9_]+)\s+\S", re.M)
+ENUM_BODY = re.compile(r"\benum\b[^{;]*\{([^}]*)\}")
+ENUM_MEMBER = re.compile(r"\s*(KODE_[A-Z0-9_]+)\b")
 # A cppcheck note between a function's Doxygen block and its prototype.
 SUPPRESSION = re.compile(r"/\*\s*cppcheck-suppress[^\n]*\*/\s*$")
 DOC_TAG = re.compile(r"^@(\w+)")
@@ -967,6 +969,17 @@ def header():
     return "\n".join(lines)
 
 
+def enum_members(text):
+    """The members of a header's enums, which a sketch writes as it writes a #define's name."""
+    members = set()
+    for body in ENUM_BODY.findall(COMMENT.sub("", text)):
+        for item in body.split(","):
+            found = ENUM_MEMBER.match(item)
+            if found is not None:
+                members.add(found.group(1))
+    return members
+
+
 def keywords():
     """keywords.txt: what the Arduino editor colours."""
     text = read(HEADER)
@@ -981,7 +994,7 @@ def keywords():
         if owner and owner not in HANDLES:
             methods.add(owner)
         methods.update(method.name for method in listed)
-    literals = set(LITERAL.findall(bare)) | set(LITERAL.findall(COMMENT.sub("", colors)))
+    literals = set(LITERAL.findall(bare)) | set(LITERAL.findall(COMMENT.sub("", colors))) | enum_members(text)
     lines = []
     for kind, names in (("KEYWORD1", types), ("KEYWORD2", methods), ("LITERAL1", literals)):
         lines += [f"{name}\t{kind}" for name in sorted(names)]

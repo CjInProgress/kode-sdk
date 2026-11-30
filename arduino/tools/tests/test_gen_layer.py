@@ -1119,6 +1119,16 @@ class Generated(unittest.TestCase):
             self.assertIn(name, named)
         self.assertNotIn("pin", named)
 
+    def test_the_enums_members_are_literals(self):
+        listed = (gen_layer.LIBRARY / gen_layer.OUT_KEYWORDS).read_text(encoding="utf-8").splitlines()
+        for name in ("KODE_ALIGN_LEFT", "KODE_ALIGN_CENTER", "KODE_ALIGN_RIGHT", "KODE_REST_SCREEN", "KODE_REST_CPU"):
+            self.assertIn(f"{name}\tLITERAL1", listed)
+
+    def test_an_enums_members_are_read_with_their_values_and_comments_aside(self):
+        text = ("typedef enum {\n    KODE_X_ONE = 1U << 0, /**< One. */\n    KODE_X_TWO /**< Two. */\n} kode_x_t;\n"
+                "/** @brief A call. */\nbool kode_x_set(kode_x_t x);\n")
+        self.assertEqual(gen_layer.enum_members(text), {"KODE_X_ONE", "KODE_X_TWO"})
+
     def test_the_header_power_is_under_header(self):
         # kode_pin_power_*() feed the expansion header and are all the layer keeps of kode_pin_*().
         text = (gen_layer.LIBRARY / gen_layer.OUT_HEADER).read_text(encoding="utf-8")
