@@ -11,7 +11,7 @@
 #include "kode_init.h"
 
 #define KODE_SERIAL_LOOK_MS 1U /**< How long a console write sleeps after a look at Serial that took nothing. */
-#define KODE_SERIAL_TX_RING 4096U /**< Serial's transmit ring, bytes: holds a sketch's first output until Serial reads the port as open. */
+#define KODE_SERIAL_TX_RING 4096U /**< Serial's transmit ring, bytes: room for a sketch's first output. */
 
 /**
  * @brief Arduino's start-up hook, run at the end of initArduino() on the main task: the SDK is up before setup().
