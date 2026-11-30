@@ -1891,6 +1891,27 @@ TEST_CASE("a frame asked while the console's mirror is on is refused and takes n
     mocks_done();
 }
 
+TEST_CASE("a frame asked while the console's mirror is paused is refused too", "[display][frame]")
+{
+    frame_begin();
+
+    mirror_start(1U, 70U);
+    fill_credit_window();
+    for ( unsigned i = 0U; 500U > i; ++i )
+    {
+        mirror_tick();
+    }
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(MIRROR_PAUSE_LINE, fake_klog_line(TEST_MIRROR_WINDOW + 1U),
+                                     "the mirror is not paused");
+    assert_refused_unread(1U, false);
+    assert_refused_unread(2U, true);
+    mirror_stop();
+
+    expect_nothing_dirty();
+    assert_unchanged(frame_ask_changed());
+    mocks_done();
+}
+
 /* ---- A worker's encode, asked of the engine's owner ------------------------
  * AO_TestDot's worker never calls the encoder: it asks AO_Display, which
  * encodes in its own step and copies the JPEG into the asker's buffer before
