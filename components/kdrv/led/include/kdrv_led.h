@@ -15,6 +15,9 @@
 extern "C" {
 #endif
 
+#define KDRV_LED_MA_DEFAULT 5U   /**< Current of a colour at level 255 until it is changed, mA. */
+#define KDRV_LED_MA_MAX     24U  /**< The most a colour takes, mA: the KTD2026's ceiling.       */
+
 /** @brief Bring the chip up. The LED starts off. */
 kode_status_t kdrv_led_init(void);
 
@@ -39,6 +42,18 @@ kode_status_t kdrv_led_park(void);
  * @return KODE_OK, or the bus's error.
  */
 kode_status_t kdrv_led_rgb(uint8_t r, uint8_t g, uint8_t b);
+
+/**
+ * @brief Set the current of a colour at level 255, until the next call.
+ *
+ * A lit LED is redrawn in its colour at once; a dark one is not touched. The
+ * new current is kept also when the chip did not take the redraw.
+ *
+ * @param ma 1 to KDRV_LED_MA_MAX, mA; KDRV_LED_MA_DEFAULT before the first call.
+ * @return KODE_OK; KODE_DENIED outside the range, with nothing changed; or the
+ *         bus's error.
+ */
+kode_status_t kdrv_led_full_scale(uint8_t ma);
 
 /** @brief Drive the LED on (at the last colour set, or white) or off. */
 kode_status_t kdrv_led_set(bool on);

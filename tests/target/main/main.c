@@ -54,6 +54,7 @@ static void link_standard_layer(void)
 
     (void)kode_led_set_color(kode_rgb(0U, 0U, 0U));
     (void)kode_led_set_rgb(0U, 0U, 0U);
+    (void)kode_led_set_max_current(KODE_LED_CURRENT_DEFAULT_MA);
     (void)kode_led_off();
 
     (void)kode_imu_read_axis("temp");
@@ -467,6 +468,7 @@ static void link_sys_commands(void)
     (void)kode_sys_led_set(false);
     (void)kode_sys_led_toggle();
     (void)kode_sys_led_set_rgb(0U, 0U, 0U);
+    (void)kode_sys_led_set_max_current(1U);
     (void)kode_sys_ir_send_nec(0U, 0U);
     (void)kode_sys_audio_tone(KODE_SYS_AUDIO_HZ_MIN, 1U, 1U);
     (void)kode_sys_audio_volume(0U);

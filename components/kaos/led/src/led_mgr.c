@@ -585,7 +585,7 @@ static QState LedMgr_initial(LedMgr * const me, void const * const par)
 }
 
 /**
- * @brief The LED served: set, toggle, colour, blink period, heartbeat and the test row.
+ * @brief The LED served: set, toggle, colour, current, blink period, heartbeat and the test row.
  *
  * @param me The AO.
  * @param e  The event.
@@ -626,6 +626,15 @@ static QState LedMgr_active(LedMgr * const me, QEvt const * const e)
             KLOG_D(TAG, "evt LED_RGB %u,%u,%u",
                    (unsigned)rgb->r, (unsigned)rgb->g, (unsigned)rgb->b);
             led_asked(me, kdrv_led_rgb(rgb->r, rgb->g, rgb->b));
+            status = Q_HANDLED();
+            break;
+        }
+        case LED_CURRENT_SIG: {
+            /* Not a request for what the LED shows: one it puts out stays owed to AWAKE. */
+            uint8_t const ma = Q_EVT_CAST(LedCurrentEvt)->ma;
+
+            KLOG_D(TAG, "evt LED_CURRENT %u mA", (unsigned)ma);
+            led_note_bus(me, kdrv_led_full_scale(ma));
             status = Q_HANDLED();
             break;
         }

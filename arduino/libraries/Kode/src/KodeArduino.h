@@ -626,6 +626,22 @@ public:
     }
 
     /**
+     * @brief kode_led_set_max_current(): Set how bright the LED can be: the current of a colour at its highest level, 255.
+     *
+     * A lower level gets its share of it. It is KODE_LED_CURRENT_DEFAULT_MA until
+     * the app asks for another, and lasts until the app ends; a lit LED takes it at
+     * once. The three colours add up: at KODE_LED_CURRENT_MAX_MA white takes 72 mA
+     * from the battery, against 15 mA at the default. Waits like Kode.led.setColor().
+     *
+     * @param ma 1 to KODE_LED_CURRENT_MAX_MA, mA.
+     * @return As Kode.led.setColor(); false also when @p ma is out of range.
+     */
+    bool setMaxCurrent(uint32_t ma) const
+    {
+        return kode_led_set_max_current(ma);
+    }
+
+    /**
      * @brief kode_led_off(): Switch the LED off; waits like Kode.led.setColor().
      * @return As Kode.led.setColor().
      */

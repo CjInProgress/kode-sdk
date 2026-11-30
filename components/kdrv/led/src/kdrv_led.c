@@ -28,9 +28,9 @@
 #define KTD_CH_ON           0x01
 #define KTD_LED_EN(l1, l2, l3)  ((uint8_t)(((l3) << 4) | ((l2) << 2) | (l1)))
 
-/* Full-scale current per channel. Conservative on purpose: the chip goes to
- * 24 mA, but this LED is a status indicator inside a case, not a torch. */
-#define KTD_FULL_SCALE_MA   5.0f
+#define KTD_STEPS_PER_MA    8U    /* one code is 0.125 mA: I = 0.125 * (code + 1) */
+#define KTD_LEVEL_MAX       255U  /* the level that takes the full scale     */
+#define KTD_LEVEL_ROUND     127U  /* half of it: a level rounds to the nearest step */
 #define KTD_PROBE_MS        100U
 #define KTD_PROBE_TRIES     3U    /* probes of the bring-up before the part is called absent */
 #define KTD_PROBE_GAP_MS    20U   /* wait between two of them */
@@ -39,6 +39,7 @@ static khal_i2c_dev_t s_dev;
 static uint8_t        s_r, s_g, s_b;   /* last colour asked for */
 static bool           s_on;
 static bool           s_led_asleep;  /* Reg0 holds KTD_EN_SLEEP: nothing is lit */
+static uint8_t        s_full_ma = (uint8_t)KDRV_LED_MA_DEFAULT;  /* current of a channel at level 255 */
 
 /**
  * @brief Put the chip to sleep: nothing is lit, and the channels are off.
@@ -93,17 +94,14 @@ static kode_status_t led_wake(void)
  */
 static uint8_t level_to_code(uint8_t level)
 {
-    float const ma = (KTD_FULL_SCALE_MA * (float)level) / 255.0f;
-    int code = (int)((ma / 0.125f) + 0.5f) - 1;
-    if ( 0 > code )
+    uint32_t const full  = (uint32_t)s_full_ma * KTD_STEPS_PER_MA;
+    uint32_t       steps = ((full * (uint32_t)level) + KTD_LEVEL_ROUND) / KTD_LEVEL_MAX;
+
+    if ( 0U == steps )
     {
-        code = 0;
+        steps = 1U;
     }
-    else if ( 0xBF < code )
-    {
-        code = 0xBF;   /* 24 mA, the chip's ceiling */
-    }
-    return (uint8_t)code;
+    return (uint8_t)(steps - 1U);
 }
 
 /** @brief Does the KTD2026 ACK, given a few tries on a bus another device may hold? */
@@ -188,8 +186,8 @@ kode_status_t kdrv_led_init(void)
                              KTD_LED_EN(KTD_CH_OFF, KTD_CH_OFF, KTD_CH_OFF));
     led_sleep();
 
-    KLOG_D(TAG, "KTD2026 ready at 0x%02X (RGB, %.1fmA full scale)",
-           (unsigned)KBSP_I2C_ADDR_LED, KTD_FULL_SCALE_MA);
+    KLOG_D(TAG, "KTD2026 ready at 0x%02X (RGB, %u mA full scale)",
+           (unsigned)KBSP_I2C_ADDR_LED, (unsigned)s_full_ma);
     return KODE_OK;
 }
 
@@ -265,6 +263,22 @@ kode_status_t kdrv_led_rgb(uint8_t r, uint8_t g, uint8_t b)
             s_b = b;
         }
         s_on = ((r | g | b) != 0U);
+    }
+    return st;
+}
+
+kode_status_t kdrv_led_full_scale(uint8_t ma)
+{
+    kode_status_t st = KODE_DENIED;
+
+    if ( (0U < ma) && (KDRV_LED_MA_MAX >= ma) )
+    {
+        s_full_ma = ma;
+        st        = KODE_OK;
+        if ( s_on )
+        {
+            st = led_drive(s_r, s_g, s_b);
+        }
     }
     return st;
 }

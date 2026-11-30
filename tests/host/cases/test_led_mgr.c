@@ -169,6 +169,9 @@ static bool s_bus_down;
 /** @brief The last enable mask the chip took: which dies are lit. */
 static uint8_t s_led_en;
 
+/** @brief The last current code OUT2, the blue die, took. */
+static uint8_t s_iset2;
+
 static kode_status_t count_write(khal_i2c_dev_t dev, uint8_t reg, uint8_t val, int ncalls)
 {
     kode_status_t st = KODE_OK;
@@ -183,9 +186,13 @@ static kode_status_t count_write(khal_i2c_dev_t dev, uint8_t reg, uint8_t val, i
     {
         s_led_en = val;
     }
+    else if ( REG_ISET2 == reg )
+    {
+        s_iset2 = val;
+    }
     else
     {
-        /* a current or the enable control: counted, nothing to keep */
+        /* another current or the enable control: counted, nothing to keep */
     }
     return st;
 }
@@ -461,6 +468,83 @@ TEST_CASE("a colour set during the rest is back after a second round and the wak
 
     lp_awake(AO_LedMgr);
     TEST_ASSERT_EQUAL_HEX8_MESSAGE(0x04U, s_led_en, "the colour set during the rest did not come back");
+
+    led_set(false);
+    rest_down();
+}
+
+/* ---- The current of a full level --------------------------------------------- */
+
+/** @brief The full scale nobody changed, and the chip's ceiling, mA. */
+#define FULL_DEFAULT_MA 5U
+#define FULL_MAX_MA     24U
+
+/** @brief The code of 24 mA, the chip's last. */
+#define CODE_MAX        0xBFU
+
+/** @brief Ask for the current of a full level, as kode_led_set_max_current() does. */
+static void current(uint8_t ma)
+{
+    LedCurrentEvt e = { .super = QEVT_INITIALIZER(LED_CURRENT_SIG), .ma = ma };
+
+    QASM_DISPATCH(AO_LedMgr, &e.super, 0U);
+}
+
+TEST_CASE("a new current shows on the LED as it is lit, and stays over a rest", "[led_mgr][lowpower]")
+{
+    rest_up();
+    heartbeat(false);
+    colour(0U, 0U, 255U);                       /* blue: OUT2 */
+    TEST_ASSERT_EQUAL_HEX8(CODE_FULL, s_iset2);
+
+    current(FULL_MAX_MA);
+    TEST_ASSERT_EQUAL_HEX8(CODE_MAX, s_iset2);
+
+    lp_round(AO_LedMgr, KODE_LP_ASLEEP);
+    lp_expect_answer(false, NULL);
+    TEST_ASSERT_EQUAL_HEX8(0x00U, s_led_en);
+    lp_awake(AO_LedMgr);
+    TEST_ASSERT_EQUAL_HEX8(0x04U, s_led_en);
+    TEST_ASSERT_EQUAL_HEX8(CODE_MAX, s_iset2);
+
+    led_set(false);
+    current(FULL_DEFAULT_MA);
+    rest_down();
+}
+
+TEST_CASE("a current asked for during the rest lights nothing, and the wake has it", "[led_mgr][lowpower]")
+{
+    rest_up();
+    heartbeat(false);
+    colour(0U, 0U, 255U);
+
+    lp_round(AO_LedMgr, KODE_LP_ASLEEP);
+    lp_expect_answer(false, NULL);
+    s_led_writes = 0U;
+    current(FULL_MAX_MA);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, s_led_writes, "a current lit a resting LED");
+
+    lp_awake(AO_LedMgr);
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(0x04U, s_led_en, "the wake left the app's colour out");
+    TEST_ASSERT_EQUAL_HEX8(CODE_MAX, s_iset2);
+
+    led_set(false);
+    current(FULL_DEFAULT_MA);
+    rest_down();
+}
+
+TEST_CASE("a current the LED did not take is warned of", "[led_mgr]")
+{
+    rest_up();
+    colour(255U, 0U, 0U);
+    fake_klog_reset();
+
+    s_bus_down = true;
+    current(FULL_MAX_MA);
+    TEST_ASSERT_EQUAL_UINT(1U, ledmgr_lines("!W"));
+    s_bus_down = false;
+    current(FULL_DEFAULT_MA);
+    TEST_ASSERT_EQUAL_UINT(1U, ledmgr_lines("!N"));
 
     led_set(false);
     rest_down();
