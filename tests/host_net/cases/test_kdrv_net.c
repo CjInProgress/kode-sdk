@@ -227,7 +227,7 @@ TEST_CASE("a job type nobody recognises is refused", "[kdrv_net]")
     kdrv_net_req_t req;
 
     (void)memset(&req, 0, sizeof(req));
-    req.type = (kdrv_net_job_t)(KDRV_NET_JOB_MQTT_STOP + 1);
+    req.type = (kdrv_net_job_t)(KDRV_NET_JOB_FEED_CLOSE + 1);
     TEST_ASSERT_EQUAL_INT(KODE_DENIED, kdrv_net_run(&req));
 
     req.type = (kdrv_net_job_t)0x7F;

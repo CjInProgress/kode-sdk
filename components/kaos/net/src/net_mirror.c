@@ -13,9 +13,6 @@
 #define MIRROR_HTTP_FORBID 403U    /**< The status of an order not allowed.      */
 #define MIRROR_HTTP_NONE   404U    /**< The status of a token nobody waits for.  */
 
-/** @brief Milliseconds between two frames asked for. */
-#define MIRROR_PACE_MS     (MIRROR_MS_PER_S / KMIRROR_HTTP_FPS_MAX)
-
 /** @brief How many reasons there are, KMIRROR_W_NONE included. */
 #define MIRROR_WHY_COUNT   ((uint32_t)KMIRROR_W_RESTING + 1U)
 
@@ -72,7 +69,7 @@ kmirror_ask_t kmirror_ask(bool first, uint32_t since_ask_ms, uint32_t since_sent
     {
         ask = KMIRROR_ASK_ALWAYS;
     }
-    else if ( MIRROR_PACE_MS > since_ask_ms )
+    else if ( KMIRROR_PACE_MS > since_ask_ms )
     {
         /* Not before the pace. */
     }

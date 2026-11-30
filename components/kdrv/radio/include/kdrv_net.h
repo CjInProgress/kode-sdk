@@ -79,9 +79,9 @@ extern "C" {
  *  of up to 511 characters (the Kode channel's measures 379). */
 /* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c alone, no twin */
 #define KDRV_NET_AUTH_MAX     520U
-/** A PUT's content type, terminator included. */
+/** A PUT's or a feed's content type, terminator included. */
 /* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c alone, no twin */
-#define KDRV_NET_PUT_TYPE_MAX  32U
+#define KDRV_NET_PUT_TYPE_MAX  64U
 
 /* ---- The one-shots (blocking, reentrant, never from an AO) -------------- */
 
@@ -369,6 +369,17 @@ typedef enum {
     KDRV_NET_JOB_MQTT_START,   /**< Create and start the client on req.uri,
                                 *   with the session if one is set.        */
     KDRV_NET_JOB_MQTT_STOP,    /**< Stop and destroy it.                    */
+    KDRV_NET_JOB_FEED_OPEN,    /**< Open the request kdrv_net_feed_prepare()
+                                *   named, its body to come in parts. The
+                                *   server's answer is not waited for.       */
+    KDRV_NET_JOB_FEED_PART,    /**< Write what kdrv_net_feed_part() stored
+                                *   into the open request. KODE_OK with a
+                                *   status of 0 (kdrv_net_http_result()): it
+                                *   is written; KODE_OK with any other: the
+                                *   server answered, which ends the request;
+                                *   KODE_ERROR: the connection failed.       */
+    KDRV_NET_JOB_FEED_CLOSE    /**< End the request and let go of it: KODE_OK,
+                                *   also when none is open.                  */
 } kdrv_net_job_t;
 
 /** @brief One job, carrying copies of everything it needs (kodeOS rule 7). */
@@ -526,6 +537,48 @@ kode_status_t kdrv_net_http_post_body(const char *json, size_t len);
 kode_status_t kdrv_net_http_put_prepare(const char *url, const uint8_t *body,
                                         size_t len, const char *content_type,
                                         const char *bearer);
+
+/**
+ * @brief Store what the next FEED_OPEN job opens: one POST whose body is
+ *        written part by part.
+ *
+ * All three are copied, like a PUT's, and the rules are its rules: only while
+ * AO_Net's worker is idle, no redirect followed, @p url's path in no log line.
+ *
+ * @param url          `https://` target, at most KDRV_NET_PUT_URL_MAX - 1
+ *                     characters.
+ * @param content_type Value of the Content-Type header, shorter than
+ *                     KDRV_NET_PUT_TYPE_MAX.
+ * @param bearer       The token alone, without "Bearer ". Non-empty, shorter
+ *                     than KDRV_NET_AUTH_MAX - 7.
+ * @return KODE_OK: a FEED_CLOSE job is owed, whether FEED_OPEN runs or not.
+ *         KODE_ERROR when an argument is NULL, empty or past its limit, or
+ *         @p url is not `https://`; KODE_NO_RESOURCES when PSRAM cannot give
+ *         the room.
+ */
+kode_status_t kdrv_net_feed_prepare(const char *url, const char *content_type,
+                                    const char *bearer);
+
+/**
+ * @brief Store the part the next FEED_PART job writes: head, body and tail, in
+ *        that order and as they are.
+ *
+ * All three are copied: they may go the moment this returns. Only while
+ * AO_Net's worker is idle.
+ *
+ * @param head     Bytes before the body.
+ * @param head_len How many.
+ * @param body     The body.
+ * @param len      How many; at least 1.
+ * @param tail     Bytes after the body.
+ * @param tail_len How many.
+ * @return KODE_OK; KODE_ERROR when an argument is NULL, @p len is 0 or the
+ *         part does not fit; KODE_NO_RESOURCES when PSRAM cannot give the
+ *         room.
+ */
+kode_status_t kdrv_net_feed_part(const char *head, size_t head_len,
+                                 const uint8_t *body, size_t len,
+                                 const char *tail, size_t tail_len);
 
 /**
  * @brief The host of @p url, for a log line that must not carry its path.

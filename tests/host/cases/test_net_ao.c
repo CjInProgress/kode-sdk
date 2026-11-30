@@ -31,6 +31,7 @@
 #include "kqp.h"
 #include "kqp_worker.h"
 #include "net_channel.h"
+#include "net_mirror.h"
 #include "kset.h"
 #include "lowpower_cases.h"
 #include "qf_support.h"
@@ -778,6 +779,9 @@ static unsigned             s_nput;
 static kode_status_t        s_put_rc;
 static bool                 s_put_released;
 
+/* Jobs run, by kind, whatever s_reqs had room for. */
+static unsigned             s_njob[KDRV_NET_JOB_FEED_CLOSE + 1];
+
 static bool display_end_waiting(void);
 
 /** @brief kdrv_net_run(): records the job the worker has run. */
@@ -789,7 +793,8 @@ static kode_status_t stub_run(const kdrv_net_req_t *req, int n)
         s_reqs[s_nreq] = *req;
     }
     s_nreq++;
-    if ( KDRV_NET_JOB_HTTP_PUT == req->type )
+    s_njob[req->type]++;
+    if ( (KDRV_NET_JOB_HTTP_PUT == req->type) || (KDRV_NET_JOB_FEED_PART == req->type) )
     {
         s_put_released = display_end_waiting();
     }
@@ -975,14 +980,18 @@ static const char *s_shots_link = SHOT_LINK;
 /** @brief The `dumps` link connect_answer() names; NULL names none. */
 static const char *s_dumps_link;
 
+/** @brief The `mirror` link connect_answer() names; NULL names none. */
+static const char *s_mirror_link;
+
 /** @brief What the api answers connect with: a 379-char token, the `shots`
- *         link unless s_no_shots says otherwise, and the `dumps` link when
- *         s_dumps_link names one. */
+ *         link unless s_no_shots says otherwise, and the `dumps` and `mirror`
+ *         links when s_dumps_link and s_mirror_link name one. */
 static void connect_answer(char *out, size_t cap)
 {
     char        token[400];
     char        shots[200];
     char        dumps[200];
+    char        mirror[80];
 
     (void)snprintf(shots, sizeof(shots), ",\"shots\":\"%s\"", s_shots_link);
     if ( s_no_shots )
@@ -994,6 +1003,11 @@ static void connect_answer(char *out, size_t cap)
     {
         (void)snprintf(dumps, sizeof(dumps), ",\"dumps\":\"%s\"", s_dumps_link);
     }
+    mirror[0] = '\0';
+    if ( NULL != s_mirror_link )
+    {
+        (void)snprintf(mirror, sizeof(mirror), ",\"mirror\":\"%s\"", s_mirror_link);
+    }
     (void)memset(token, s_token_fill, 379U);
     token[379] = '\0';
     (void)snprintf(out, cap,
@@ -1002,8 +1016,8 @@ static void connect_answer(char *out, size_t cap)
         "\"clientId\":\"%s\",\"token\":\"%s\",\"expiresAt\":\"2026-10-17T10:52:04.438Z\","
         "\"topics\":{\"in\":\"kode/KODE0001F00MR1C/cmd/in\","
         "\"out\":\"kode/KODE0001F00MR1C/cmd/out\","
-        "\"status\":\"kode/KODE0001F00MR1C/status\"}%s%s}", CHAN_CLIENT, token,
-        shots, dumps);
+        "\"status\":\"kode/KODE0001F00MR1C/status\"}%s%s%s}", CHAN_CLIENT, token,
+        shots, dumps, mirror);
 }
 
 /**
@@ -1230,6 +1244,8 @@ static void chan_fresh(void)
     s_no_shots = false;
     s_shots_link = SHOT_LINK;
     s_dumps_link = NULL;
+    s_mirror_link = NULL;
+    (void)memset(s_njob, 0, sizeof(s_njob));
     s_nresult = 0U;
     s_nforget = 0U;
 
@@ -11066,3 +11082,1683 @@ TEST_CASE("a topic PSRAM cannot keep is refused and unsubscribed again", "[net_a
     user_client_down();
     net_done();
 }
+
+#if CONFIG_KODEOS_MIRROR_HTTP
+/* ======================================================================== *
+ * The mirror over HTTP
+ *
+ * One request to the session's `mirror` link plus the order's token, its body
+ * the glass as JPEG parts: AO_Net asks AO_Display for a frame, kdrv_net writes
+ * it, the next is asked for once it is out. kdrv_net is a mock and AO_Display
+ * a mailbox: each case plays both.
+ * ======================================================================== */
+
+/** @brief The `mirror` link of these cases' session. */
+#define MIRROR_LINK   "https://api.kode.diy/m/"
+
+/** @brief An order's token. */
+#define MIRROR_TOKEN  "Ab-3_"
+
+/** @brief Seconds most cases order: past any of them. */
+#define MIRROR_SECS   300U
+
+/** @brief The quality every order asks for. */
+#define MIRROR_Q      70U
+
+/** @brief More than the pace, in whole steps of the clock. */
+#define MIRROR_PACE   70U
+
+/** @brief What kdrv_net_feed_prepare() was handed. */
+static struct {
+    char url[KDRV_NET_PUT_URL_MAX];
+    char type[KDRV_NET_PUT_TYPE_MAX];
+    char bearer[KDRV_MQTT_TOKEN_MAX];
+} s_feed;
+static unsigned      s_nfeed;
+static kode_status_t s_feed_rc;
+
+/** @brief What kdrv_net_feed_part() was handed. */
+static struct {
+    char           head[KMIRROR_PART_HEAD_MAX];
+    size_t         head_len;
+    const uint8_t *body;
+    size_t         len;
+    char           tail[8];
+    size_t         tail_len;
+    bool           lent;   /**< The display's loan was not given back yet. */
+} s_part;
+static unsigned      s_npart;
+static kode_status_t s_part_rc;
+
+static kode_status_t stub_feed_prepare(const char *url, const char *content_type,
+                                       const char *bearer, int n)
+{
+    (void)n;
+    (void)snprintf(s_feed.url, sizeof(s_feed.url), "%s", url);
+    (void)snprintf(s_feed.type, sizeof(s_feed.type), "%s", content_type);
+    (void)snprintf(s_feed.bearer, sizeof(s_feed.bearer), "%s", bearer);
+    s_nfeed++;
+    return s_feed_rc;
+}
+
+static kode_status_t stub_feed_part(const char *head, size_t head_len,
+                                    const uint8_t *body, size_t len,
+                                    const char *tail, size_t tail_len, int n)
+{
+    (void)n;
+    (void)snprintf(s_part.head, sizeof(s_part.head), "%.*s", (int)head_len, head);
+    s_part.head_len = head_len;
+    s_part.body     = body;   /* nothing is lent in this binary */
+    s_part.len      = len;
+    (void)snprintf(s_part.tail, sizeof(s_part.tail), "%.*s", (int)tail_len, tail);
+    s_part.tail_len = tail_len;
+    s_part.lent     = !display_end_waiting();
+    s_npart++;
+    return s_part_rc;
+}
+
+/** @brief A case is between mirror_fresh() and mirror_done(). */
+static bool s_mirror_on;
+
+static void mirror_done(void);
+
+/** @brief AO_Net joined to nothing yet, the feed stubbed and the link ready to be named. */
+static void mirror_fresh(void)
+{
+    if ( s_mirror_on )
+    {
+        mirror_done();   /* a case that failed: its timers must not outlive it */
+    }
+    s_mirror_on = true;
+    shot_fresh();
+    s_mirror_link = MIRROR_LINK;
+    s_nfeed = 0U;
+    s_npart = 0U;
+    s_feed_rc = KODE_OK;
+    s_part_rc = KODE_OK;
+    (void)memset(&s_feed, 0, sizeof(s_feed));
+    (void)memset(&s_part, 0, sizeof(s_part));
+    kdrv_net_feed_prepare_Stub(&stub_feed_prepare);
+    kdrv_net_feed_part_Stub(&stub_feed_part);
+}
+
+/** @brief The channel up, its session naming the link; nothing in any mailbox. */
+static void mirror_up(void)
+{
+    mirror_fresh();
+    drive_to_up();
+    radio_drain();
+    display_drain();
+    ao_spy_drain();
+}
+
+/** @brief Order a stream through the front door, answered to the spy. */
+static void mirror_order(const char *token, uint16_t secs_for)
+{
+    TEST_ASSERT_TRUE(net_mirror_request(ao_spy(), token, 1U, MIRROR_Q, secs_for));
+    (void)net_settle();
+}
+
+/**
+ * @brief How many order answers reached the spy since the last look.
+ *
+ * @param[out] out The last one.
+ * @return The count; everything else waiting is dropped.
+ */
+static unsigned mirror_answers(NetMirrorRspEvt *out)
+{
+    const QEvt *e;
+    unsigned    n = 0U;
+
+    (void)memset(out, 0, sizeof(*out));
+    while ( (e = ao_spy_take()) != NULL )
+    {
+        if ( (QSignal)NET_MIRROR_RSP_SIG == e->sig )
+        {
+            *out = *(const NetMirrorRspEvt *)e;
+            n++;
+        }
+    }
+    ao_spy_drain();
+    return n;
+}
+
+/** @brief What the stream is doing, asked through the front door. */
+static NetMirrorInfoEvt mirror_info(void)
+{
+    NetMirrorInfoEvt out;
+    const QEvt      *e;
+    unsigned         n = 0U;
+
+    (void)memset(&out, 0, sizeof(out));
+    ao_spy_drain();
+    TEST_ASSERT_TRUE(net_mirror_info_request(ao_spy()));
+    (void)net_settle();
+    while ( (e = ao_spy_take()) != NULL )
+    {
+        if ( (QSignal)NET_MIRROR_INFO_SIG == e->sig )
+        {
+            out = *(const NetMirrorInfoEvt *)e;
+            n++;
+        }
+    }
+    ao_spy_drain();
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, n, "the state was not answered once");
+    return out;
+}
+
+/** @brief End the stream through the front door. */
+static void mirror_stop_why(kmirror_why_t why)
+{
+    TEST_ASSERT_TRUE(net_mirror_stop((uint8_t)why));
+    (void)net_settle();
+}
+
+/** @brief End the stream as `mirror_stop` does. */
+static void mirror_stop(void)
+{
+    mirror_stop_why(KMIRROR_W_STOPPED);
+}
+
+/** @brief Turn the channel on or off, as `config key="chan"` does. */
+static void mirror_chan(bool on)
+{
+    (void)config_ask(AO_Net, &(config_ask_t){ .key = KSET_KEY_CHAN, .set = true, .b = on });
+    (void)net_settle();
+}
+
+/** @brief The last lines written: how many streams ended. */
+static unsigned mirror_ended(void)
+{
+    return logged_count("mirror: http ended");
+}
+
+/** @brief AO_Display answers the frame it was asked for. */
+static void frame_answer(kode_status_t st, uint32_t len, bool changed)
+{
+    DisplayFrameRspEvt a;
+
+    (void)memset(&a, 0, sizeof(a));
+    a.super   = (QEvt)QEVT_INITIALIZER(DISPLAY_FRAME_RSP_SIG);
+    a.len     = len;
+    a.status  = (uint8_t)st;
+    a.changed = changed;
+    net_dispatch(&a.super);
+}
+
+/** @brief The next thing AO_Display was told is to make a frame; what was asked. */
+static DisplayFrameReqEvt frame_asked(void)
+{
+    DisplayFrameReqEvt q;
+
+    (void)memset(&q, 0, sizeof(q));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(DISPLAY_FRAME_REQ_SIG, (int)display_take(&q, sizeof(q)),
+                                  "no frame was asked for");
+    TEST_ASSERT_TRUE(q.who == AO_Net);
+    return q;
+}
+
+/** @brief AO_Display was told nothing (more). */
+static void display_quiet(const char *what)
+{
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, (int)display_take(NULL, 0U), what);
+}
+
+/** @brief The loan was given back, and nothing else was said to AO_Display. */
+static void loan_back_once(void)
+{
+    TEST_ASSERT_EQUAL_INT_MESSAGE(DISPLAY_SHOT_END_SIG, (int)display_take(NULL, 0U),
+                                  "the loan was not given back");
+    display_quiet("AO_Display was told more than the loan's end");
+}
+
+/** @brief The channel up and a stream running, its first frame asked for and not answered. */
+static void mirror_to_run(uint16_t secs_for)
+{
+    NetMirrorRspEvt r;
+
+    mirror_up();
+    mirror_order(MIRROR_TOKEN, secs_for);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_R_OK, r.result);
+    TEST_ASSERT_EQUAL_INT(DISPLAY_MIRROR_STOP_SIG, (int)display_take(NULL, 0U));
+    display_quiet("a frame was asked for before the connection was open");
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    TEST_ASSERT_TRUE(frame_asked().always);
+    display_quiet("more than one frame was asked for");
+}
+
+/** @brief The frame asked for lands, lent: its part goes out. */
+static void part_out(uint32_t len)
+{
+    unsigned const parts = s_njob[KDRV_NET_JOB_FEED_PART];
+
+    frame_answer(KODE_OK, len, true);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(parts + 1U, s_njob[KDRV_NET_JOB_FEED_PART], "no part went out");
+    loan_back_once();
+}
+
+/** @brief The worker's part came back with @p rc, the service saying @p status (0: nothing). */
+static void part_done(kode_status_t rc, uint16_t status)
+{
+    s_http_status = status;
+    job_done(KDRV_NET_JOB_FEED_PART, rc);
+}
+
+/** @brief A part goes out and is written. */
+static void part_whole(uint32_t len)
+{
+    part_out(len);
+    part_done(KODE_OK, 0U);
+}
+
+/** @brief Let the pace pass: the next frame is asked for. */
+static DisplayFrameReqEvt next_frame(void)
+{
+    ms(MIRROR_PACE);
+    return frame_asked();
+}
+
+/** @brief Whatever runs ends, every job comes back and AO_Net goes offline. */
+static void mirror_done(void)
+{
+    unsigned left = 8U;
+
+    s_mirror_on = false;
+    (void)net_mirror_stop((uint8_t)KMIRROR_W_STOPPED);
+    (void)net_settle();
+    frame_answer(KODE_OK, 0U, false);
+    while ( (0U < left) && (NULL != s_held) )
+    {
+        deliver_held(KODE_ERROR);
+        left--;
+    }
+    ms(100U);
+    while ( (0U < left) && (NULL != s_held) )
+    {
+        deliver_held(KODE_ERROR);
+        left--;
+    }
+    display_drain();
+    ao_spy_drain();
+    net_done();
+}
+
+TEST_CASE("a start opens one feed at the link plus the token, with the channel's bearer",
+          "[net_ao][mirror]")
+{
+    NetMirrorRspEvt  r;
+    NetMirrorInfoEvt info;
+    char             jwt[400];
+    unsigned         jobs;
+
+    mirror_up();
+    fast_idle();
+    jobs = s_nreq;
+
+    mirror_order(MIRROR_TOKEN, 90U);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, mirror_answers(&r), "the answer waits for no job");
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_R_OK, r.result);
+    TEST_ASSERT_EQUAL_UINT8(1U, r.scale);
+    TEST_ASSERT_EQUAL_UINT8(MIRROR_Q, r.quality);
+    TEST_ASSERT_EQUAL_UINT16(90U, r.secs);
+
+    TEST_ASSERT_EQUAL_UINT(1U, s_nfeed);
+    TEST_ASSERT_EQUAL_STRING("https://api.kode.diy/m/Ab-3_", s_feed.url);
+    TEST_ASSERT_EQUAL_STRING(KMIRROR_CONTENT_TYPE, s_feed.type);
+    (void)memset(jwt, 'x', 379U);
+    jwt[379] = '\0';
+    TEST_ASSERT_EQUAL_STRING(jwt, s_feed.bearer);
+    TEST_ASSERT_EQUAL_UINT(jobs + 1U, s_nreq);
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_OPEN]);
+    TEST_ASSERT_TRUE_MESSAGE(radio_fast_posts().last_on, "the fast mode was not asked for");
+    TEST_ASSERT_TRUE(chan_now().fast);
+    info = mirror_info();
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_S_OPENING, info.state);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_W_NONE, info.why);
+    TEST_ASSERT_EQUAL_UINT32(90U, info.left_s);
+
+    TEST_ASSERT_EQUAL_INT(DISPLAY_MIRROR_STOP_SIG, (int)display_take(NULL, 0U));
+    display_quiet("a frame was asked for before the connection was open");
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_S_RUNNING, mirror_info().state);
+    TEST_ASSERT_EQUAL_UINT(jobs + 1U, s_nreq);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    mirror_done();
+}
+
+TEST_CASE("a start with no link, no channel or a channel not up is refused",
+          "[net_ao][mirror]")
+{
+    NetMirrorRspEvt r;
+
+    /* No address, so no channel. */
+    mirror_fresh();
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_R_CHANNEL, r.result);
+
+    /* An address, and the join half way. */
+    drive_to_connect();
+    ao_spy_drain();
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_R_CHANNEL, r.result);
+    mirror_done();
+
+    /* A session with no link. */
+    mirror_fresh();
+    s_mirror_link = NULL;
+    drive_to_up();
+    display_drain();
+    ao_spy_drain();
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_R_CHANNEL, r.result);
+
+    /* A token the door sends as none. */
+    mirror_done();
+    mirror_up();
+    mirror_order("no/slash", MIRROR_SECS);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_R_CHANNEL, r.result);
+
+    TEST_ASSERT_EQUAL_UINT(0U, s_nfeed);
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_OPEN]);
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    display_quiet("a refused start reached AO_Display");
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_W_NONE, mirror_info().why);
+    mirror_done();
+}
+
+TEST_CASE("a frame is one part, and the next is asked when it is out", "[net_ao][mirror]")
+{
+    char               head[KMIRROR_PART_HEAD_MAX];
+    size_t             head_len;
+    DisplayFrameReqEvt q;
+    NetMirrorInfoEvt   info;
+
+    mirror_up();
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    display_drain();   /* the console's mirror was told to stop */
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    q = frame_asked();
+    TEST_ASSERT_EQUAL_UINT8(1U, q.scale);
+    TEST_ASSERT_EQUAL_UINT8(MIRROR_Q, q.quality);
+    TEST_ASSERT_TRUE(q.always);
+
+    frame_answer(KODE_OK, 100U, true);
+    head_len = kmirror_part_head(head, sizeof(head), 100U);
+    TEST_ASSERT_EQUAL_UINT(1U, s_npart);
+    TEST_ASSERT_EQUAL_STRING(head, s_part.head);
+    TEST_ASSERT_EQUAL_UINT(head_len, s_part.head_len);
+    TEST_ASSERT_TRUE(s_part.body == display_shot_buf());
+    TEST_ASSERT_EQUAL_UINT(100U, s_part.len);
+    TEST_ASSERT_EQUAL_STRING("\r\n", s_part.tail);
+    TEST_ASSERT_EQUAL_UINT(2U, s_part.tail_len);
+    TEST_ASSERT_TRUE_MESSAGE(s_part.lent, "the loan was given back before it was copied");
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_PART]);
+    TEST_ASSERT_TRUE_MESSAGE(s_put_released, "the part went out with the frame still lent");
+    loan_back_once();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, mirror_info().frames, "a frame not written was counted");
+
+    ms(200U);
+    display_quiet("a frame was asked for with a part out");
+
+    part_done(KODE_OK, 0U);
+    info = mirror_info();
+    TEST_ASSERT_EQUAL_UINT32(1U, info.frames);
+    TEST_ASSERT_EQUAL_UINT32(100U, info.bytes);
+    q = frame_asked();   /* the pace passed while the part was out */
+    TEST_ASSERT_FALSE(q.always);
+
+    part_whole(50U);
+    ms(60U);
+    display_quiet("a frame was asked for before the pace");
+    ms(10U);
+    q = frame_asked();
+    TEST_ASSERT_FALSE(q.always);
+    info = mirror_info();
+    TEST_ASSERT_EQUAL_UINT32(2U, info.frames);
+    TEST_ASSERT_EQUAL_UINT32(150U, info.bytes);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    mirror_done();
+}
+
+TEST_CASE("a glass that did not change sends nothing until two seconds", "[net_ao][mirror]")
+{
+    unsigned asks  = 0U;
+    unsigned waits = 0U;
+    bool     always = false;
+
+    mirror_to_run(MIRROR_SECS);
+    part_whole(100U);
+
+    while ( (!always) && (300U > waits) )
+    {
+        DisplayFrameReqEvt q;
+
+        ms(10U);
+        waits++;
+        if ( (enum_t)DISPLAY_FRAME_REQ_SIG == display_take(&q, sizeof(q)) )
+        {
+            asks++;
+            always = q.always;
+            if ( !always )
+            {
+                frame_answer(KODE_OK, 0U, false);
+            }
+        }
+    }
+    TEST_ASSERT_TRUE(always);
+    /* 2,000 ms after the part, at the first look the pace allows. */
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT(200U, waits);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT(207U, waits);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT(28U, asks);
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_PART]);
+    display_quiet("a frame that was not lent was given back");
+
+    /* The frame it gave is sent, and the two seconds begin again. */
+    part_whole(100U);
+    TEST_ASSERT_FALSE(next_frame().always);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    mirror_done();
+}
+
+/** @brief How a stream that runs, its frame asked for, is ended. */
+typedef enum {
+    END_STOPPED = 0,    /**< `mirror_stop`.                                 */
+    END_REPLACED,       /**< A console mirror took its place.               */
+    END_TIME,           /**< Its seconds ran out.                           */
+    END_EXPIRED,        /**< The service answered a part 410.               */
+    END_REFUSED,        /**< The service answered a part 403, 100 ms in.    */
+    END_PART,           /**< A part failed.                                 */
+    END_OPEN,           /**< The open failed.                               */
+    END_SILENT,         /**< AO_Display said nothing for 2,000 ms.          */
+    END_NO_CODEC,       /**< AO_Display has no codec.                       */
+    END_CHANNEL,        /**< The channel left.                              */
+    END_COUNT           /**< How many there are.                            */
+} mirror_end_t;
+
+/** @brief Play @p end on a stream that runs (END_OPEN: whose open is out). */
+static void mirror_play_end(mirror_end_t end)
+{
+    switch ( end )
+    {
+        case END_STOPPED:
+            mirror_stop();
+            break;
+        case END_REPLACED:
+            mirror_stop_why(KMIRROR_W_REPLACED);
+            break;
+        case END_TIME:
+            frame_answer(KODE_OK, 0U, false);
+            fake_time_advance_ms(MIRROR_SECS * 1000U);
+            (void)net_tick(MIRROR_PACE / 10U);
+            break;
+        case END_EXPIRED:
+            part_out(100U);
+            part_done(KODE_OK, 410U);
+            break;
+        case END_REFUSED:
+            part_out(100U);
+            ms(100U);
+            part_done(KODE_OK, 403U);
+            break;
+        case END_PART:
+            part_out(100U);
+            part_done(KODE_ERROR, 0U);
+            break;
+        case END_OPEN:
+            job_done(KDRV_NET_JOB_FEED_OPEN, KODE_ERROR);
+            break;
+        case END_SILENT:
+            ms(KMIRROR_HTTP_IDLE_MS);
+            break;
+        case END_NO_CODEC:
+            frame_answer(KODE_NO_RESOURCES, 0U, true);
+            break;
+        case END_CHANNEL:
+            mirror_chan(false);
+            break;
+        default:
+            TEST_FAIL_MESSAGE("no such end");
+            break;
+    }
+}
+
+TEST_CASE("each end has its reason and one close", "[net_ao][mirror]")
+{
+    static const struct {
+        kmirror_why_t why;
+        const char   *line;
+    } ends[END_COUNT] = {
+        [END_STOPPED]  = { KMIRROR_W_STOPPED,  "mirror: http ended (stopped): " },
+        [END_REPLACED] = { KMIRROR_W_REPLACED, "mirror: http ended (replaced): " },
+        [END_TIME]     = { KMIRROR_W_TIME,     "mirror: http ended (time): " },
+        [END_EXPIRED]  = { KMIRROR_W_EXPIRED,  "mirror: http ended (expired): " },
+        [END_REFUSED]  = { KMIRROR_W_REFUSED,  "mirror: http ended (refused): " },
+        [END_PART]     = { KMIRROR_W_NETWORK,  "mirror: http ended (network): " },
+        [END_OPEN]     = { KMIRROR_W_NETWORK,  "mirror: http ended (network): " },
+        [END_SILENT]   = { KMIRROR_W_DISPLAY,  "mirror: http ended (display): " },
+        [END_NO_CODEC] = { KMIRROR_W_DISPLAY,  "mirror: http ended (display): " },
+        [END_CHANNEL]  = { KMIRROR_W_CHANNEL,  "mirror: http ended (channel): " },
+    };
+
+    for ( unsigned i = 0U; (unsigned)END_COUNT > i; ++i )
+    {
+        NetMirrorInfoEvt info;
+        unsigned         left = 4U;
+
+        mirror_up();
+        mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+        display_drain();
+        if ( (unsigned)END_OPEN != i )
+        {
+            job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+            (void)frame_asked();
+        }
+        TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+
+        mirror_play_end((mirror_end_t)i);
+        TEST_ASSERT_TRUE_MESSAGE(logged(ends[i].line), ends[i].line);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, mirror_ended(), ends[i].line);
+
+        /* The channel's stop goes first when both are owed. */
+        while ( (0U < left) && (NULL != s_held)
+               && ((int)KDRV_NET_JOB_FEED_CLOSE != s_ran_job) )
+        {
+            deliver_held(KODE_OK);
+            left--;
+        }
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE], ends[i].line);
+        job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+        ms(500U);
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE], "closed twice");
+        TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, mirror_ended(), "said twice");
+        TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_OPEN]);
+        display_quiet("a stream that ended asked for a frame");
+
+        info = mirror_info();
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_S_IDLE, info.state);
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)ends[i].why, info.why);
+        TEST_ASSERT_EQUAL_UINT32(0U, info.frames);
+        TEST_ASSERT_EQUAL_UINT32(0U, info.bytes);
+        TEST_ASSERT_EQUAL_UINT32(0U, info.left_s);
+        if ( (unsigned)END_CHANNEL == i )
+        {
+            mirror_chan(true);
+        }
+        mirror_done();
+    }
+}
+
+TEST_CASE("the last line has the frames, the seconds and the rate, and the state keeps them",
+          "[net_ao][mirror]")
+{
+    NetMirrorInfoEvt info;
+
+    mirror_to_run(MIRROR_SECS);
+    for ( unsigned i = 0U; 9U > i; ++i )
+    {
+        part_whole(1000U);
+        ms(100U);
+        (void)frame_asked();
+    }
+    part_whole(1000U);
+    (void)next_frame();
+    fake_time_advance_ms(5000U - 970U);
+
+    info = mirror_info();
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_S_RUNNING, info.state);
+    TEST_ASSERT_EQUAL_UINT32(10U, info.frames);
+    TEST_ASSERT_EQUAL_UINT16(20U, info.fps_x10);
+    TEST_ASSERT_EQUAL_UINT32(MIRROR_SECS - 5U, info.left_s);
+
+    mirror_stop();
+    TEST_ASSERT_TRUE(logged("mirror: http ended (stopped): 10 frames in 5 s, 2.0 fps"));
+    for ( unsigned i = 0U; fake_klog_count() > i; ++i )
+    {
+        const char * const l = fake_klog_line(i);
+
+        if ( (NULL != l) && (strstr(l, "mirror: http ended") != NULL) )
+        {
+            TEST_ASSERT_EQUAL_INT_MESSAGE(0, strncmp(l, "!N", 2U), "not a NOTICE");
+        }
+    }
+
+    fake_time_advance_ms(60000U);
+    info = mirror_info();
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_S_IDLE, info.state);
+    TEST_ASSERT_EQUAL_UINT32(10U, info.frames);
+    TEST_ASSERT_EQUAL_UINT32(10000U, info.bytes);
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(20U, info.fps_x10, "the rate went on falling after the end");
+    TEST_ASSERT_EQUAL_UINT32(0U, info.left_s);
+    mirror_done();
+}
+
+TEST_CASE("the stream's clock begins when its connection is open", "[net_ao][mirror]")
+{
+    mirror_up();
+    mirror_order(MIRROR_TOKEN, 20U);
+    display_drain();
+    ms(5000U);
+    TEST_ASSERT_EQUAL_UINT32(15U, mirror_info().left_s);
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT32(20U, mirror_info().left_s);
+    (void)frame_asked();
+    part_out(100U);
+    ms(100U);
+    part_done(KODE_OK, 403U);
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (refused): 0 frames in 0 s"));
+    mirror_done();
+
+    /* A connection that never opens is time's too, and is closed. */
+    mirror_up();
+    mirror_order(MIRROR_TOKEN, 20U);
+    ms(20100U);
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (time): 0 frames in 20 s"));
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    mirror_done();
+}
+
+TEST_CASE("an end while a job is out closes after it", "[net_ao][mirror]")
+{
+    unsigned jobs;
+
+    mirror_to_run(MIRROR_SECS);
+    part_whole(100U);
+    (void)next_frame();
+    part_out(100U);
+    jobs = s_nreq;
+
+    mirror_stop();
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    ms(200U);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(jobs, s_nreq, "a second job with one out");
+
+    s_nresult = 0U;
+    part_done(KODE_ERROR, 0U);
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_FEED_CLOSE, last_job());
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, s_nresult, "a dead stream's answer was read");
+    TEST_ASSERT_EQUAL_UINT32(1U, mirror_info().frames);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_W_STOPPED, mirror_info().why);
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_ERROR);
+    ms(500U);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE],
+                                   "a close that failed was sent again");
+    display_quiet("a stream that ended asked for a frame");
+    mirror_done();
+}
+
+TEST_CASE("a part written after the end is not counted", "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    part_out(100U);
+    mirror_stop();
+    part_done(KODE_OK, 0U);
+    TEST_ASSERT_EQUAL_UINT32(0U, mirror_info().frames);
+    TEST_ASSERT_EQUAL_UINT32(0U, mirror_info().bytes);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    mirror_done();
+}
+
+TEST_CASE("a part the worker could not write is not counted", "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    part_out(100U);
+    s_nresult = 0U;
+    part_done(KODE_ERROR, 0U);
+    TEST_ASSERT_EQUAL_UINT32(0U, mirror_info().frames);
+    TEST_ASSERT_EQUAL_UINT32(0U, mirror_info().bytes);
+    TEST_ASSERT_EQUAL_UINT(0U, s_nresult);
+    TEST_ASSERT_TRUE(logged("mirror: http ended (network): 0 frames in 0 s, 0.0 fps"));
+    mirror_done();
+}
+
+TEST_CASE("a stop between the open's submit and its outcome closes what opened",
+          "[net_ao][mirror]")
+{
+    mirror_up();
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    display_drain();
+    mirror_stop();
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    display_quiet("a stream that ended asked for a frame");
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_S_IDLE, mirror_info().state);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_W_STOPPED, mirror_info().why);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    mirror_done();
+}
+
+TEST_CASE("a stop with no stream changes nothing", "[net_ao][mirror]")
+{
+    unsigned jobs;
+
+    mirror_up();
+    jobs = s_nreq;
+    mirror_stop();
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_W_NONE, mirror_info().why);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT(jobs, s_nreq);
+
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    display_drain();
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_ERROR);
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    jobs = s_nreq;
+    mirror_stop();
+    mirror_stop_why(KMIRROR_W_REPLACED);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_W_NETWORK, mirror_info().why);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT(jobs, s_nreq);
+    display_quiet("a stop with no stream reached AO_Display");
+    mirror_done();
+}
+
+TEST_CASE("a start while the last feed closes waits for the close", "[net_ao][mirror]")
+{
+    NetMirrorRspEvt r;
+
+    mirror_to_run(MIRROR_SECS);
+    mirror_stop();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_FEED_CLOSE, last_job());
+    ao_spy_drain();
+
+    mirror_order("Second", MIRROR_SECS);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_R_OK, r.result);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_S_OPENING, mirror_info().state);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_nfeed, "the next request was named before the last let go");
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_OPEN]);
+
+    /* The first stream's frame, answered at last, is nobody's: no ask of the
+     * second waits behind it. */
+    frame_answer(KODE_OK, 0U, false);
+    display_drain();
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT(2U, s_nfeed);
+    TEST_ASSERT_EQUAL_STRING(MIRROR_LINK "Second", s_feed.url);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_FEED_OPEN, last_job());
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    TEST_ASSERT_TRUE(frame_asked().always);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_W_NONE, mirror_info().why);
+
+    /* Over one that runs: it ends replaced, and the same. */
+    part_whole(100U);
+    ao_spy_drain();
+    mirror_order("Third", MIRROR_SECS);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_R_OK, r.result);
+    TEST_ASSERT_EQUAL_UINT(2U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (replaced): 1 frames"));
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_FEED_CLOSE, last_job());
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_FEED_OPEN, last_job());
+    TEST_ASSERT_EQUAL_STRING(MIRROR_LINK "Third", s_feed.url);
+    TEST_ASSERT_EQUAL_UINT32(0U, mirror_info().frames);
+    TEST_ASSERT_EQUAL_UINT(3U, s_nfeed);
+    TEST_ASSERT_EQUAL_UINT(2U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    mirror_done();
+}
+
+TEST_CASE("two starts in a row: both are taken, the first ends replaced and never opens twice",
+          "[net_ao][mirror]")
+{
+    NetMirrorRspEvt r;
+
+    mirror_up();
+    TEST_ASSERT_TRUE(net_mirror_request(ao_spy(), "First", 1U, MIRROR_Q, MIRROR_SECS));
+    TEST_ASSERT_TRUE(net_mirror_request(ao_spy(), "Second", 2U, 40U, 10U));
+    (void)net_settle();
+    TEST_ASSERT_EQUAL_UINT(2U, mirror_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_R_OK, r.result);
+    TEST_ASSERT_EQUAL_UINT8(2U, r.scale);
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (replaced): 0 frames in 0 s"));
+    display_drain();
+
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);   /* the first's */
+    display_quiet("the first one asked for a frame");
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    TEST_ASSERT_EQUAL_STRING(MIRROR_LINK "Second", s_feed.url);
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    {
+        DisplayFrameReqEvt const q = frame_asked();
+
+        TEST_ASSERT_EQUAL_UINT8(2U, q.scale);
+        TEST_ASSERT_EQUAL_UINT8(40U, q.quality);
+    }
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    mirror_done();
+}
+
+TEST_CASE("a stream that never opened ends with its line and no close", "[net_ao][mirror]")
+{
+    unsigned const first_ping = 1U;
+
+    /* Another job holds the worker: the open waits, and the stop finds
+     * nothing to close. */
+    mirror_up();
+    ask_ping("192.168.0.1", 1U);
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_S_OPENING, mirror_info().state);
+    TEST_ASSERT_EQUAL_UINT(0U, s_nfeed);
+    mirror_stop();
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    kdrv_net_ping_count_IgnoreAndReturn(0U);
+    kdrv_net_ping_stats_Ignore();
+    job_done(KDRV_NET_JOB_PING, KODE_ERROR);
+    ms(200U);
+    TEST_ASSERT_EQUAL_UINT(first_ping, s_njob[KDRV_NET_JOB_PING]);
+
+    /* The driver refuses what it would open. */
+    s_feed_rc = KODE_ERROR;
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    TEST_ASSERT_EQUAL_UINT(1U, s_nfeed);
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (network): 0 frames in 0 s, 0.0 fps"));
+    ms(200U);
+    TEST_ASSERT_EQUAL_UINT(2U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_OPEN]);
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    mirror_done();
+}
+
+TEST_CASE("a part the driver refuses ends the stream network, with the loan given back",
+          "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    s_part_rc = KODE_NO_RESOURCES;
+    frame_answer(KODE_OK, 100U, true);
+    loan_back_once();
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_PART]);
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (network)"));
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    TEST_ASSERT_EQUAL_UINT32(0U, mirror_info().frames);
+    mirror_done();
+}
+
+TEST_CASE("a start over HTTP ends the console's mirror, before it is answered",
+          "[net_ao][mirror]")
+{
+    QActive * const    spy = ao_spy();
+    QueueHandle_t      display;
+    const QEvt        *e;
+    enum_t             sigs[4];
+    unsigned           n = 0U;
+
+    /* Both post into one queue here, so their order can be read. */
+    mirror_up();
+    display = AO_Display->eQueue;
+    AO_Display->eQueue = spy->eQueue;
+    TEST_ASSERT_TRUE(net_mirror_request(spy, MIRROR_TOKEN, 1U, MIRROR_Q, MIRROR_SECS));
+    (void)net_settle();
+    AO_Display->eQueue = display;
+    while ( (4U > n) && ((e = ao_spy_take()) != NULL) )
+    {
+        sigs[n] = (enum_t)e->sig;
+        n++;
+    }
+    ao_spy_drain();
+    TEST_ASSERT_EQUAL_UINT(2U, n);
+    TEST_ASSERT_EQUAL_INT(DISPLAY_MIRROR_STOP_SIG, (int)sigs[0]);
+    TEST_ASSERT_EQUAL_INT(NET_MIRROR_RSP_SIG, (int)sigs[1]);
+
+    /* Once, whatever the stream does next. */
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    (void)frame_asked();
+    part_whole(100U);
+    (void)next_frame();
+    display_quiet("the console's mirror was told to stop again");
+    mirror_done();
+}
+
+TEST_CASE("a frame that lands late is given back", "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    mirror_stop();
+    frame_answer(KODE_OK, 100U, true);
+    loan_back_once();
+    TEST_ASSERT_EQUAL_UINT(0U, s_npart);
+
+    frame_answer(KODE_OK, 0U, false);
+    frame_answer(KODE_DENIED, 0U, true);
+    frame_answer(KODE_ERROR, 0U, true);
+    frame_answer(KODE_NO_RESOURCES, 0U, true);
+    display_quiet("what was not lent was given back");
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_W_STOPPED, mirror_info().why);
+    TEST_ASSERT_EQUAL_UINT(0U, s_npart);
+    mirror_done();
+}
+
+TEST_CASE("a frame answered twice is sent once, and the second is given back",
+          "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    part_out(100U);
+    frame_answer(KODE_OK, 100U, true);
+    loan_back_once();
+    TEST_ASSERT_EQUAL_UINT(1U, s_npart);
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_PART]);
+    part_done(KODE_OK, 0U);
+    TEST_ASSERT_EQUAL_UINT32(1U, mirror_info().frames);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    mirror_done();
+}
+
+TEST_CASE("the last stream's frame, late, is not the next stream's", "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    mirror_stop();
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    mirror_order("Second", MIRROR_SECS);
+    display_drain();
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    display_quiet("a second frame was asked for with one at AO_Display");
+
+    frame_answer(KODE_OK, 100U, true);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(DISPLAY_SHOT_END_SIG, (int)display_take(NULL, 0U),
+                                  "the last stream's frame was kept");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, s_npart, "the last stream's frame was sent");
+    TEST_ASSERT_TRUE(frame_asked().always);
+    part_whole(50U);
+    TEST_ASSERT_EQUAL_UINT32(50U, mirror_info().bytes);
+    mirror_done();
+}
+
+TEST_CASE("the last stream's frame that never comes holds the next one 2,000 ms at most",
+          "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    mirror_stop();
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    mirror_order("Second", MIRROR_SECS);
+    display_drain();
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    ms(KMIRROR_HTTP_IDLE_MS + 20U);
+    TEST_ASSERT_TRUE(frame_asked().always);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, mirror_ended(), "the last one's silence ended the next");
+    part_whole(100U);
+    TEST_ASSERT_EQUAL_UINT32(1U, mirror_info().frames);
+    mirror_done();
+}
+
+TEST_CASE("a deadline that expires behind the frame's answer does not end the next ask",
+          "[net_ao][mirror]")
+{
+    DisplayFrameRspEvt *a;
+
+    mirror_to_run(MIRROR_SECS);
+    part_whole(100U);
+    (void)next_frame();
+    ms(KMIRROR_HTTP_IDLE_MS - 100U);
+    display_quiet("a second ask before the first was answered");
+
+    /* The answer is queued, and the deadline expires behind it. */
+    a = Q_NEW(DisplayFrameRspEvt, DISPLAY_FRAME_RSP_SIG);
+    a->len     = 0U;
+    a->status  = (uint8_t)KODE_OK;
+    a->changed = false;
+    QACTIVE_POST(AO_Net, &a->super, NULL);
+    for ( unsigned i = 0U; 12U > i; ++i )
+    {
+        fake_time_advance_ms(LINE_WAIT_STEP_MS);
+        (void)qf_support_pump(AO_Net, 0U);   /* the ticks alone */
+    }
+    (void)net_settle();
+
+    TEST_ASSERT_EQUAL_INT_MESSAGE(DISPLAY_FRAME_REQ_SIG, (int)display_take(NULL, 0U),
+                                  "the next frame was not asked for");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, mirror_ended(), "the old deadline ended the stream");
+    ms(KMIRROR_HTTP_IDLE_MS - 100U);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    ms(200U);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, logged_count("mirror: http ended (display)"),
+                                   "the next ask has no deadline");
+    mirror_done();
+}
+
+TEST_CASE("a frame that could not be made is skipped, not the end", "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    frame_answer(KODE_DENIED, 0U, true);
+    ms(60U);
+    display_quiet("asked again before the pace");
+    ms(10U);
+    (void)frame_asked();
+
+    for ( unsigned i = 0U; 3U > i; ++i )
+    {
+        frame_answer(KODE_ERROR, 0U, true);
+        (void)next_frame();
+    }
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: a frame is too big"));
+    TEST_ASSERT_TRUE(warned("mirror: a frame is too big"));
+    TEST_ASSERT_EQUAL_UINT(0U, s_npart);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    display_quiet("a loan that was never made was given back");
+
+    part_whole(100U);
+    TEST_ASSERT_EQUAL_UINT32(1U, mirror_info().frames);
+
+    /* Once a stream: the next one says it again. */
+    mirror_order("Second", MIRROR_SECS);
+    display_drain();
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    (void)frame_asked();
+    frame_answer(KODE_ERROR, 0U, true);
+    TEST_ASSERT_EQUAL_UINT(2U, logged_count("mirror: a frame is too big"));
+    mirror_done();
+}
+
+TEST_CASE("the first frame is asked for always until one goes", "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    frame_answer(KODE_DENIED, 0U, true);
+    TEST_ASSERT_TRUE_MESSAGE(next_frame().always, "a still glass would not be shown");
+    part_whole(100U);
+    TEST_ASSERT_FALSE(next_frame().always);
+    mirror_done();
+}
+
+TEST_CASE("a picture ordered while the mirror runs is answered between parts",
+          "[net_ao][mirror][shot]")
+{
+    NetShotRspEvt     r;
+    DisplayShotReqEvt q;
+
+    mirror_to_run(MIRROR_SECS);
+    part_out(100U);
+    ao_spy_drain();
+
+    shot_ask(SHOT_TOKEN);
+    display_quiet("the picture asked for the glass with a part out");
+    TEST_ASSERT_EQUAL_UINT(0U, shot_answers(&r));
+    ms(200U);
+    display_quiet("a frame was asked for with a picture in hand");
+
+    part_done(KODE_OK, 0U);
+    TEST_ASSERT_EQUAL_INT(DISPLAY_SHOT_REQ_SIG, (int)display_take(&q, sizeof(q)));
+    display_quiet("a frame was asked for beside the picture");
+    ms(200U);
+    display_quiet("a frame was asked for beside the picture");
+    display_answer(KODE_OK, 500U);
+    loan_back_once();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_HTTP_PUT, last_job());
+    http_reply(201U, "{\"ok\":true,\"id\":\"a\",\"seq\":1}");
+    TEST_ASSERT_EQUAL_UINT(1U, shot_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_OK, r.result);
+    TEST_ASSERT_FALSE(frame_asked().always);
+    part_whole(100U);
+    TEST_ASSERT_EQUAL_UINT32(2U, mirror_info().frames);
+
+    /* A job that is not the mirror's holds the worker: busy, as ever. */
+    display_drain();
+    ask_ping("192.168.0.1", 1U);
+    ao_spy_drain();
+    shot_ask(SHOT_TOKEN);
+    TEST_ASSERT_EQUAL_INT(DISPLAY_SHOT_REQ_SIG, (int)display_take(&q, sizeof(q)));
+    display_answer(KODE_OK, 500U);
+    loan_back_once();
+    TEST_ASSERT_EQUAL_UINT(1U, shot_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_BUSY, r.result);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    kdrv_net_ping_count_IgnoreAndReturn(0U);
+    kdrv_net_ping_stats_Ignore();
+    job_done(KDRV_NET_JOB_PING, KODE_ERROR);
+    mirror_done();
+}
+
+TEST_CASE("a picture ordered with a frame at AO_Display waits for it, and goes first",
+          "[net_ao][mirror][shot]")
+{
+    NetShotRspEvt     r;
+    DisplayShotReqEvt q;
+
+    mirror_to_run(MIRROR_SECS);
+    part_whole(100U);
+    TEST_ASSERT_FALSE(next_frame().always);
+    ao_spy_drain();
+    shot_ask(SHOT_TOKEN);
+    display_quiet("two asks at AO_Display at once");
+
+    frame_answer(KODE_OK, 100U, true);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_npart, "a part went before the picture");
+    TEST_ASSERT_EQUAL_INT(DISPLAY_SHOT_END_SIG, (int)display_take(NULL, 0U));
+    TEST_ASSERT_EQUAL_INT(DISPLAY_SHOT_REQ_SIG, (int)display_take(&q, sizeof(q)));
+    display_answer(KODE_DENIED, 0U);
+    TEST_ASSERT_EQUAL_UINT(1U, shot_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_BUSY, r.result);
+
+    /* The frame given back unsent is asked for again, changed or not. */
+    ms(MIRROR_PACE);
+    TEST_ASSERT_TRUE(frame_asked().always);
+    part_whole(100U);
+    TEST_ASSERT_FALSE(next_frame().always);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    mirror_done();
+}
+
+TEST_CASE("a picture that waits is answered when the channel goes, and the frame before it keeps "
+          "its deadline", "[net_ao][mirror][shot]")
+{
+    static char     answer[1000];
+    IdSignReqEvt    sq;
+    NetShotRspEvt   r;
+
+    mirror_to_run(MIRROR_SECS);
+    ao_spy_drain();
+    shot_ask(SHOT_TOKEN);
+    go_offline();
+    TEST_ASSERT_EQUAL_UINT(1U, shot_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_CHANNEL, r.result);
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (channel)"));
+    job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+
+    /* The channel is back, and the frame asked for never came: its deadline
+     * frees AO_Display for the next stream. */
+    radio_drain();
+    go_online();
+    answer_cert();
+    http_reply(200U, "{\"nonce\":\"v1.connect.abc-123\"}");
+    (void)radio_take(&sq, sizeof(sq));
+    answer_sign((uint8_t)KODE_ST_OK, 70U);
+    connect_answer(answer, sizeof(answer));
+    http_reply(200U, answer);
+    job_done(KDRV_NET_JOB_MQTT_START, KODE_OK);
+    mqtt_link(KDRV_NET_MQTT_CONNECTED);
+    mirror_order("Second", MIRROR_SECS);
+    display_drain();
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    ms(KMIRROR_HTTP_IDLE_MS + 20U);
+    TEST_ASSERT_TRUE(frame_asked().always);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    mirror_done();
+}
+
+TEST_CASE("a picture behind a job past its guard is answered busy, waiting or ordered then",
+          "[net_ao][mirror][shot]")
+{
+    NetShotRspEvt r;
+
+    mirror_to_run(MIRROR_SECS);
+    part_out(100U);
+    ao_spy_drain();
+    shot_ask(SHOT_TOKEN);
+    TEST_ASSERT_EQUAL_UINT(0U, shot_answers(&r));
+    (void)net_tick(GUARD_STEPS(KODE_NET_GUARD_MS));
+    TEST_ASSERT_EQUAL_UINT(1U, shot_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_BUSY, r.result);
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (network)"));
+
+    display_drain();
+    shot_ask(SHOT_TOKEN);
+    TEST_ASSERT_EQUAL_INT(DISPLAY_SHOT_REQ_SIG, (int)display_take(NULL, 0U));
+    display_answer(KODE_OK, 500U);
+    TEST_ASSERT_EQUAL_UINT(1U, shot_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KSHOT_R_BUSY, r.result);
+    mirror_done();
+}
+
+/** @brief The clock to the renewal's second, the glass still and every frame answered. */
+static void mirror_still_until_renewal(void)
+{
+    unsigned steps = 0U;
+
+    while ( (1300U > steps) && ((int)KDRV_NET_JOB_HTTP_POST != s_ran_job)
+           && ((unsigned)0U == logged_count("busy; job")) )
+    {
+        DisplayFrameReqEvt q;
+
+        ms(100U);
+        steps++;
+        if ( (enum_t)DISPLAY_FRAME_REQ_SIG == display_take(&q, sizeof(q)) )
+        {
+            frame_answer(KODE_OK, 0U, false);
+        }
+    }
+}
+
+TEST_CASE("a renewal in the middle leaves the stream running", "[net_ao][mirror]")
+{
+    static char  answer[1000];
+    IdSignReqEvt sq;
+
+    mirror_to_run(MIRROR_SECS);
+    part_whole(100U);
+    s_ran_job = -1;
+    mirror_still_until_renewal();
+    display_drain();
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_NET_JOB_HTTP_POST, s_ran_job, "no renewal began");
+    radio_drain();
+
+    http_reply(200U, "{\"nonce\":\"v1.connect.second\"}");
+    TEST_ASSERT_EQUAL_INT(ID_SIGN_REQ_SIG, (int)radio_take(&sq, sizeof(sq)));
+    answer_sign((uint8_t)KODE_ST_OK, 70U);
+    s_token_fill = 'y';
+    connect_answer(answer, sizeof(answer));
+    http_reply(200U, answer);
+    job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
+    job_done(KDRV_NET_JOB_MQTT_START, KODE_OK);
+    mqtt_link(KDRV_NET_MQTT_CONNECTED);
+
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_S_RUNNING, mirror_info().state);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    frame_answer(KODE_OK, 0U, false);   /* the one out when the renewal began, if any */
+    display_drain();
+    (void)next_frame();
+    part_whole(100U);
+    TEST_ASSERT_EQUAL_UINT32(2U, mirror_info().frames);
+    mirror_done();
+}
+
+TEST_CASE("a channel step waiting for the worker goes before a part", "[net_ao][mirror]")
+{
+    unsigned left = 100U;
+
+    mirror_to_run(MIRROR_SECS);
+    part_whole(100U);
+    /* A part is out when the renewal falls due. */
+    for ( unsigned i = 0U; 1185U > i; ++i )
+    {
+        DisplayFrameReqEvt q;
+
+        ms(100U);
+        if ( (enum_t)DISPLAY_FRAME_REQ_SIG == display_take(&q, sizeof(q)) )
+        {
+            frame_answer(KODE_OK, 0U, false);
+        }
+    }
+    while ( (0U < left) && ((enum_t)DISPLAY_FRAME_REQ_SIG != display_take(NULL, 0U)) )
+    {
+        ms(10U);
+        left--;
+    }
+    part_out(100U);
+    TEST_ASSERT_EQUAL_UINT(2U, s_njob[KDRV_NET_JOB_HTTP_POST]);
+    ms(3000U);   /* the renewal came and found the worker taken */
+    TEST_ASSERT_EQUAL_UINT(2U, s_njob[KDRV_NET_JOB_HTTP_POST]);
+
+    part_done(KODE_OK, 0U);
+    display_quiet("a frame was asked for ahead of the channel's step");
+    ms(250U);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(3U, s_njob[KDRV_NET_JOB_HTTP_POST], "the step did not go");
+    TEST_ASSERT_EQUAL_UINT(2U, s_njob[KDRV_NET_JOB_FEED_PART]);
+    display_quiet("a frame was asked for with the channel's step out");
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    mirror_done();
+}
+
+TEST_CASE("a job past its guard ends the mirror network and reads nothing", "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    part_out(100U);
+    s_nresult = 0U;
+    (void)net_tick(GUARD_STEPS(KODE_NET_GUARD_MS));
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (network)"));
+    TEST_ASSERT_EQUAL_UINT(0U, s_nresult);
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_S_IDLE, mirror_info().state);
+
+    part_done(KODE_OK, 0U);
+    TEST_ASSERT_EQUAL_UINT(0U, s_nresult);
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    TEST_ASSERT_EQUAL_UINT32(0U, mirror_info().frames);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    mirror_done();
+}
+
+TEST_CASE("a close past its guard says nothing more, and a start waits for it", "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    mirror_stop();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_FEED_CLOSE, last_job());
+    (void)net_tick(GUARD_STEPS(KODE_NET_GUARD_MS));
+    mirror_order("Second", MIRROR_SECS);
+    TEST_ASSERT_EQUAL_UINT(1U, s_nfeed);
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT(2U, s_nfeed);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    mirror_done();
+}
+
+TEST_CASE("an open past its guard ends the mirror network, and what it opened late is closed",
+          "[net_ao][mirror]")
+{
+    mirror_up();
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    display_drain();
+    (void)net_tick(GUARD_STEPS(KODE_NET_GUARD_MS));
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (network): 0 frames"));
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    display_quiet("a stream that ended asked for a frame");
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    mirror_done();
+}
+
+TEST_CASE("a running mirror answers asleep busy, and OFF ends it", "[net_ao][mirror][lowpower]")
+{
+    mirror_to_run(MIRROR_SECS);
+    part_out(100U);
+    lp_round(AO_Net, KODE_LP_ASLEEP);
+    pull_jobs();
+    lp_expect_answer(true, "mirror");
+    lp_expect_no_more();
+    part_done(KODE_OK, 0U);
+    (void)next_frame();
+    lp_round(AO_Net, KODE_LP_ASLEEP);
+    pull_jobs();
+    lp_expect_answer(true, "mirror");
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+
+    /* OFF is an order: with nothing out, the stream ends in the round. */
+    lp_round(AO_Net, KODE_LP_OFF);
+    pull_jobs();
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (resting): 1 frames"));
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    lp_expect_silence();
+    job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
+    lp_expect_silence();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_FEED_CLOSE, last_job());
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    lp_expect_answer(false, NULL);
+    lp_expect_no_more();
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    lp_awake(AO_Net);
+    mirror_done();
+}
+
+TEST_CASE("OFF with a part out ends the stream now and is ready once the close ended",
+          "[net_ao][mirror][lowpower]")
+{
+    mirror_to_run(MIRROR_SECS);
+    part_out(100U);
+    lp_round(AO_Net, KODE_LP_OFF);
+    pull_jobs();
+    lp_expect_answer(true, "net job");
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (resting)"));
+    part_done(KODE_OK, 0U);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_FEED_CLOSE, last_job());
+    lp_round_again(AO_Net, KODE_LP_OFF);
+    pull_jobs();
+    lp_expect_answer(true, "net job");
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    lp_round_again(AO_Net, KODE_LP_OFF);
+    pull_jobs();
+    lp_expect_silence();
+    job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
+    lp_expect_answer(false, NULL);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    lp_awake(AO_Net);
+    mirror_done();
+}
+
+TEST_CASE("OFF after the channel went closes a feed that is still open",
+          "[net_ao][mirror][lowpower]")
+{
+    mirror_to_run(MIRROR_SECS);
+    mirror_chan(false);
+    job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_FEED_CLOSE, last_job());
+    lp_round(AO_Net, KODE_LP_ASLEEP);
+    lp_expect_answer(true, "mirror");
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    lp_round(AO_Net, KODE_LP_ASLEEP);
+    lp_expect_answer(false, NULL);
+    lp_awake(AO_Net);
+    mirror_chan(true);
+    mirror_done();
+}
+
+TEST_CASE("no token, link or bearer in any line of a mirror's life", "[net_ao][mirror]")
+{
+    char jwt[400];
+
+    (void)memset(jwt, 'x', 379U);
+    jwt[379] = '\0';
+    for ( unsigned i = 0U; (unsigned)END_COUNT > i; ++i )
+    {
+        mirror_up();
+        fake_klog_reset();   /* at D, and with room for every line that follows */
+        mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+        display_drain();
+        if ( (unsigned)END_OPEN != i )
+        {
+            job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+            (void)frame_asked();
+            part_whole(100U);
+            (void)next_frame();
+        }
+        mirror_play_end((mirror_end_t)i);
+        TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+        mirror_done();
+
+        TEST_ASSERT_LESS_OR_EQUAL_UINT_MESSAGE(80U, fake_klog_count(), "lines past the sink's room");
+        TEST_ASSERT_FALSE(logged(MIRROR_TOKEN));
+        TEST_ASSERT_FALSE(logged("/m/"));
+        TEST_ASSERT_FALSE(logged(jwt));
+        if ( (unsigned)END_CHANNEL == i )
+        {
+            mirror_chan(true);
+        }
+    }
+
+    /* The refusals, and what the driver would not take. */
+    mirror_up();
+    fake_klog_reset();
+    s_feed_rc = KODE_ERROR;
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    ms(200U);
+    s_feed_rc = KODE_OK;
+    s_part_rc = KODE_ERROR;
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    display_drain();
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    (void)frame_asked();
+    frame_answer(KODE_ERROR, 0U, true);
+    (void)next_frame();
+    frame_answer(KODE_OK, 100U, true);
+    TEST_ASSERT_EQUAL_UINT(2U, mirror_ended());
+    mirror_done();
+    TEST_ASSERT_FALSE(logged(MIRROR_TOKEN));
+    TEST_ASSERT_FALSE(logged("/m/"));
+    TEST_ASSERT_FALSE(logged(jwt));
+}
+
+TEST_CASE("the session's wipe takes the mirror's link and token", "[net_ao][mirror]")
+{
+    static char     answer[1000];
+    IdSignReqEvt    sq;
+    NetMirrorRspEvt r;
+
+    /* An order waits behind another job when the channel goes. */
+    mirror_up();
+    ask_ping("192.168.0.1", 1U);
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    TEST_ASSERT_EQUAL_UINT(0U, s_nfeed);
+    mirror_chan(false);
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (channel)"));
+    ao_spy_drain();
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_R_CHANNEL, r.result);
+    kdrv_net_ping_count_IgnoreAndReturn(0U);
+    kdrv_net_ping_stats_Ignore();
+    job_done(KDRV_NET_JOB_PING, KODE_ERROR);
+    job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
+
+    /* The next session names no link: the last one's is not used, and the
+     * order that waited does not come back. */
+    s_mirror_link = NULL;
+    radio_drain();
+    mirror_chan(true);
+    answer_cert();
+    http_reply(200U, "{\"nonce\":\"v1.connect.abc-123\"}");
+    while ( (enum_t)ID_SIGN_REQ_SIG != radio_take(&sq, sizeof(sq)) )
+    {
+        TEST_ASSERT_NOT_EQUAL_MESSAGE(0U, uxQueueMessagesWaiting(AO_Radio->eQueue),
+                                      "no signature was asked for");
+    }
+    answer_sign((uint8_t)KODE_ST_OK, 70U);
+    connect_answer(answer, sizeof(answer));
+    http_reply(200U, answer);
+    job_done(KDRV_NET_JOB_MQTT_START, KODE_OK);
+    mqtt_link(KDRV_NET_MQTT_CONNECTED);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)CHAN_UP, chan_now().state);
+    ao_spy_drain();
+    ms(200U);
+    TEST_ASSERT_EQUAL_UINT(0U, s_nfeed);
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_R_CHANNEL, r.result);
+    TEST_ASSERT_EQUAL_UINT(0U, s_nfeed);
+    mirror_done();
+}
+
+TEST_CASE("a start during a station's pass is refused busy", "[net_ao][mirror][quiet]")
+{
+    NetMirrorRspEvt r;
+
+    mirror_up();
+    TEST_ASSERT_TRUE(net_quiet_request(true));
+    (void)net_settle();
+    ao_spy_drain();
+    display_drain();
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_R_BUSY, r.result);
+    TEST_ASSERT_EQUAL_UINT(0U, s_nfeed);
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_OPEN]);
+    display_quiet("a refused start reached AO_Display");
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    TEST_ASSERT_TRUE(net_quiet_request(false));
+    (void)net_settle();
+    mirror_done();
+}
+
+TEST_CASE("a start while the board sleeps is refused busy", "[net_ao][mirror][lowpower]")
+{
+    NetMirrorRspEvt r;
+
+    mirror_up();
+    lp_round(AO_Net, KODE_LP_ASLEEP);
+    pull_jobs();
+    lp_expect_answer(false, NULL);
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_R_BUSY, r.result);
+    TEST_ASSERT_EQUAL_UINT(0U, s_nfeed);
+    lp_awake(AO_Net);
+    mirror_done();
+}
+
+TEST_CASE("the fast mode holds while the glass is still", "[net_ao][mirror][fast]")
+{
+    mirror_to_run(MIRROR_SECS);
+    for ( unsigned i = 0U; 610U > i; ++i )   /* CHAN_FAST_HOLD_MS is 60 s */
+    {
+        DisplayFrameReqEvt q;
+
+        frame_answer(KODE_OK, 0U, false);
+        ms(100U);
+        TEST_ASSERT_EQUAL_INT(DISPLAY_FRAME_REQ_SIG, (int)display_take(&q, sizeof(q)));
+    }
+    TEST_ASSERT_TRUE_MESSAGE(chan_now().fast, "the fast mode ran out under a running mirror");
+
+    mirror_stop();
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    frame_answer(KODE_OK, 0U, false);
+    secs(58U);
+    TEST_ASSERT_TRUE(chan_now().fast);
+    secs(3U);
+    TEST_ASSERT_FALSE_MESSAGE(chan_now().fast, "the fast mode outlived its hold");
+    mirror_done();
+}
+
+TEST_CASE("a core dump asked while the mirror runs is answered busy", "[net_ao][mirror][dump]")
+{
+    NetDumpRspEvt r;
+
+    mirror_fresh();   /* a case that failed is cleared away */
+    mirror_done();
+    dump_fresh();
+    s_mirror_link = MIRROR_LINK;
+    s_dumps_link  = DUMP_LINK;
+    s_feed_rc     = KODE_OK;
+    s_part_rc     = KODE_OK;
+    kdrv_net_feed_prepare_Stub(&stub_feed_prepare);
+    kdrv_net_feed_part_Stub(&stub_feed_part);
+    drive_to_up();
+    display_drain();
+    ao_spy_drain();
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    display_drain();
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    (void)frame_asked();
+
+    /* No job is out: the stream alone is in the way. */
+    TEST_ASSERT_NULL(s_held);
+    dump_ask();
+    TEST_ASSERT_EQUAL_UINT(1U, dump_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KDUMP_R_BUSY, r.result);
+    TEST_ASSERT_EQUAL_UINT(0U, s_dump.reads);
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_HTTP_PUT]);
+
+    mirror_stop();
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    frame_answer(KODE_OK, 0U, false);
+    dump_ask();
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_HTTP_PUT]);
+    http_reply(500U, "");
+    TEST_ASSERT_EQUAL_UINT(1U, dump_answers(&r));
+    (void)net_mirror_stop((uint8_t)KMIRROR_W_STOPPED);
+    (void)net_settle();
+    ms(100U);
+    dump_done();
+}
+
+/** @brief The body of the no-room case, run in a child: an assert there ends the child alone. */
+static void mirror_full_asker_body(void *arg)
+{
+    (void)arg;
+    TEST_ASSERT_TRUE_MESSAGE(qf_support_queue_stuff(ao_spy_other(), &s_dump_filler),
+                             "the asker's queue never filled");
+    TEST_ASSERT_TRUE(net_mirror_request(ao_spy_other(), MIRROR_TOKEN, 1U, MIRROR_Q, MIRROR_SECS));
+    TEST_ASSERT_TRUE(net_mirror_info_request(ao_spy_other()));
+    (void)net_settle();
+    TEST_ASSERT_TRUE_MESSAGE(warned("mirror: an answer was lost"), "the lost answer was not said");
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_OPEN]);
+}
+
+TEST_CASE("an answer that finds no room is lost with a warning: no assert", "[net_ao][mirror]")
+{
+    ask_support_child_t ended;
+
+    mirror_up();
+    ao_spy_other_drain();
+    ended = ask_support_fork_run(&mirror_full_asker_body, NULL);
+    ao_spy_other_drain();
+    mirror_done();
+    TEST_ASSERT_EQUAL_INT(ASK_CHILD_RETURNED, ended);
+}
+#endif /* CONFIG_KODEOS_MIRROR_HTTP */

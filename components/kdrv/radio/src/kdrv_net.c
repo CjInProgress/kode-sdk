@@ -1468,6 +1468,30 @@ kode_status_t kdrv_net_http_put_prepare(const char *url, const uint8_t *body,
     return KODE_OK;
 }
 
+/* ---- The feed ------------------------------------------------------------ */
+
+kode_status_t kdrv_net_feed_prepare(const char *url, const char *content_type,
+                                    const char *bearer)
+{
+    (void)url;
+    (void)content_type;
+    (void)bearer;
+    return KODE_ERROR;
+}
+
+kode_status_t kdrv_net_feed_part(const char *head, size_t head_len,
+                                 const uint8_t *body, size_t len,
+                                 const char *tail, size_t tail_len)
+{
+    (void)head;
+    (void)head_len;
+    (void)body;
+    (void)len;
+    (void)tail;
+    (void)tail_len;
+    return KODE_ERROR;
+}
+
 /* ---- UDP ---------------------------------------------------------------- */
 
 kode_status_t kdrv_net_udp_send(const char *host, uint16_t port,
@@ -2506,6 +2530,11 @@ kode_status_t kdrv_net_run(const kdrv_net_req_t *req)
             break;
         case KDRV_NET_JOB_MQTT_STOP:
             rc = mqtt_do_stop();
+            break;
+        case KDRV_NET_JOB_FEED_OPEN:
+        case KDRV_NET_JOB_FEED_PART:
+        case KDRV_NET_JOB_FEED_CLOSE:
+            rc = KODE_ERROR;
             break;
         default:
             /* Refused, not skipped: a job that answers nobody leaves the

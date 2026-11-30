@@ -33,6 +33,7 @@
                              * the core dump a fault report reads and erases */
 #include "kode_wire.h"      /* KODE_ST_*: what the C5 answers with           */
 #include "net_channel.h"
+#include "net_mirror.h"
 #include "kset.h"
 #endif
 
@@ -290,6 +291,12 @@ typedef enum {
 /* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t field, which keeps AO_Net's struct small */
 } chan_id_t;
 
+#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_MIRROR_HTTP
+/** @brief How long AO_Display has to answer an upload's shot or a mirror's
+ *         frame. */
+#define KSHOT_DISPLAY_MS   2000U
+#endif
+
 #if CONFIG_KODEOS_SHOT_HTTP
 /** @brief The type an upload is sent as. */
 #define SHOT_CONTENT_TYPE  "image/jpeg"
@@ -301,9 +308,6 @@ typedef enum {
 /** @brief The first status past the 2xx range. */
 #define SHOT_HTTP_OK_END   300U
 
-/** @brief How long AO_Display has to answer a shot before the upload ends. */
-#define KSHOT_DISPLAY_MS   2000U
-
 /* The longest link the api may name and the longest token fit one PUT URL,
  * terminator included: shot_url_build()'s refusal is only a defence. */
 _Static_assert((KSHOT_PREFIX_MAX + KSHOT_TOKEN_MAX) < KDRV_NET_PUT_URL_MAX,
@@ -313,6 +317,9 @@ _Static_assert((KSHOT_PREFIX_MAX + KSHOT_TOKEN_MAX) < KDRV_NET_PUT_URL_MAX,
 /* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t field, which keeps AO_Net's struct small */
 typedef enum {
     SP_IDLE = 0,   /**< None.                                               */
+#if CONFIG_KODEOS_MIRROR_HTTP
+    SP_WAIT,       /**< It waits for the mirror's job, or frame, to end.    */
+#endif
     SP_DISPLAY,    /**< AO_Display is encoding the glass.                   */
     SP_PUT         /**< The worker is sending it.                           */
 /* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t field, which keeps AO_Net's struct small */
@@ -351,6 +358,72 @@ _Static_assert((KSHOT_PREFIX_MAX + KDUMP_NAME_MAX) < KDRV_NET_PUT_URL_MAX,
                "a dumps link and a dump's name must fit one PUT URL");
 #endif /* CONFIG_KODEOS_DUMP_HTTP */
 
+#if CONFIG_KODEOS_MIRROR_HTTP
+#define MIRROR_MS_PER_S  1000U   /**< Milliseconds in a second.             */
+#define MIRROR_TENTHS    10U     /**< Tenths in one.                        */
+
+/* The longest link the api may name and the longest token fit one URL,
+ * terminator included. */
+_Static_assert((KSHOT_PREFIX_MAX + KSHOT_TOKEN_MAX) < KDRV_NET_PUT_URL_MAX,
+               "a mirror link and a token must fit one URL");
+_Static_assert(sizeof(KMIRROR_CONTENT_TYPE) <= KDRV_NET_PUT_TYPE_MAX,
+               "kdrv_net must hold the mirror's content type");
+
+/** @brief Where the mirror is. */
+/* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t field, which keeps AO_Net's struct small */
+typedef enum {
+    MP_IDLE = 0,   /**< None.                                               */
+    MP_WAIT,       /**< Ordered; it opens once the worker is free.          */
+    MP_OPEN,       /**< Its request is being opened.                        */
+    MP_RUN         /**< Frames leave.                                       */
+/* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t field, which keeps AO_Net's struct small */
+} mirror_phase_t;
+
+/** @brief Whose job of the feed's the worker has. */
+typedef enum {
+    MJ_NONE = 0,   /**< None is.                                            */
+    MJ_LIVE,       /**< The stream's open or part.                          */
+    MJ_STALE,      /**< The open or part of a stream that ended.            */
+    MJ_CLOSE       /**< The close.                                          */
+} mirror_job_t;
+
+/** @brief Whose frame AO_Display was asked for and has not answered. */
+/* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t field, which keeps AO_Net's struct small */
+typedef enum {
+    MF_NONE = 0,   /**< None is.                                            */
+    MF_LIVE,       /**< The stream's.                                       */
+    MF_STALE       /**< One of a stream that ended.                         */
+/* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t field, which keeps AO_Net's struct small */
+} mirror_frame_t;
+
+/** @brief The mirror: the stream that runs, or how the last one ended. */
+typedef struct {
+    QTimeEvt tick;     /**< One-shot: time to look at what comes next, armed
+                        *   while a stream or a feed is left. Delivers
+                        *   NET_MIRROR_TICK_SIG.                             */
+    uint32_t t0_ms;    /**< When it was ordered, then when it opened.        */
+    uint32_t ask_ms;   /**< When a frame was last asked for.                 */
+    uint32_t sent_ms;  /**< When a part was last written, or it opened.      */
+    uint32_t ran_ms;   /**< How long the last one ran.                       */
+    uint32_t frames;   /**< Frames written.                                  */
+    uint32_t bytes;    /**< Their JPEG bytes.                                */
+    uint32_t len;      /**< The JPEG bytes of the part kdrv_net has.         */
+    uint16_t secs;     /**< How long it was ordered for.                     */
+    uint8_t  scale;    /**< 1 whole, 2 halved.                               */
+    uint8_t  quality;  /**< 1..KMIRROR_QUALITY_MAX.                          */
+    uint8_t  phase;    /**< mirror_phase_t                                   */
+    uint8_t  job;      /**< mirror_job_t                                     */
+    uint8_t  frame;    /**< mirror_frame_t                                   */
+    uint8_t  why;      /**< kmirror_why_t: why the last one ended.           */
+    bool     held;     /**< kdrv_net has a feed, so a close is owed.         */
+    bool     first;    /**< No frame of it has been asked for.               */
+    bool     owed;     /**< The next ask takes a frame, changed or not: none
+                        *   has gone out, or one was let go unsent.          */
+    bool     part;     /**< kdrv_net has a part no job has written.          */
+    bool     said;     /**< A frame too big was logged once already.         */
+} NetMirror;
+#endif /* CONFIG_KODEOS_MIRROR_HTTP */
+
 /** @brief The channel's buffers. PSRAM, taken on the first join (rule 8). */
 typedef struct {
     kchan_session_t     sess;      /**< What connect described.             */
@@ -388,7 +461,7 @@ typedef struct {
                                     *   logged once already.                 */
     bool                cq_bsaid;  /**< So was the console's being busy; both
                                     *   end with the line.                   */
-#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP
+#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP || CONFIG_KODEOS_MIRROR_HTTP
     char                jwt[KDRV_MQTT_TOKEN_MAX]; /**< The session's token, the
                                     *   uploads' bearer: the MQTT start wipes
                                     *   sess.token, this lives as long as the
@@ -403,6 +476,12 @@ typedef struct {
 #if CONFIG_KODEOS_DUMP_HTTP
     char                dump_url[KDRV_NET_PUT_URL_MAX]; /**< `dumps` + the
                                     *   dump's name, while kdrv_net takes it. */
+#endif
+#if CONFIG_KODEOS_MIRROR_HTTP
+    char                mirror_token[KSHOT_TOKEN_MAX + 1U]; /**< The order's
+                                    *   token, until its request opens.      */
+    char                mirror_url[KDRV_NET_PUT_URL_MAX]; /**< `mirror` + that
+                                    *   token, while kdrv_net takes it.      */
 #endif
 } ChanWork;
 #endif /* CONFIG_KODEOS_CHANNEL */
@@ -548,9 +627,12 @@ typedef struct {
     char      cwhy[24];      /**< Why the state is what it is.               */
     char      cwait_why[24]; /**< The reason for the wait that is owed.      */
     char      cnote[24];     /**< The last cause a NOTICE was written for.   */
+#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_MIRROR_HTTP
+    NetGuard  sdguard;       /**< One-shot: the display's deadline for the
+                              *   shot or the frame it was asked for, one at
+                              *   a time. Delivers NET_SHOT_WAIT_SIG.        */
+#endif
 #if CONFIG_KODEOS_SHOT_HTTP
-    QTimeEvt  sdtmo;         /**< One-shot: the display's deadline for a
-                              *   shot. Delivers NET_SHOT_WAIT_SIG.          */
     QActive  *shwho;         /**< Who the upload in hand answers; NULL when
                               *   there is none.                             */
     uint32_t  sbytes;        /**< JPEG bytes the upload in hand sends.       */
@@ -562,6 +644,9 @@ typedef struct {
     QActive  *dwho;          /**< Who the dump being sent answers; NULL when
                               *   none is, or its guard already answered.    */
     bool      dput;          /**< The PUT with the worker is the dump's.     */
+#endif
+#if CONFIG_KODEOS_MIRROR_HTTP
+    NetMirror mir;           /**< The mirror over HTTP.                      */
 #endif
 #endif
 } Net;
@@ -2413,7 +2498,17 @@ static void net_ip_str(uint32_t ip4, char *out, size_t cap)
 static void shot_channel_gone(Net * const me);
 #endif
 
-#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP
+#if CONFIG_KODEOS_MIRROR_HTTP
+static void mirror_end(Net * const me, kmirror_why_t why);
+
+/** @brief Whether a stream, or the feed the last one left, is there. */
+static bool mirror_alive(const Net * const me)
+{
+    return ((uint8_t)MP_IDLE != me->mir.phase) || me->mir.held;
+}
+#endif
+
+#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP || CONFIG_KODEOS_MIRROR_HTTP
 /**
  * @brief Whether the session serves an upload now: up, or the old session of
  *        a renewal whose token still has an hour left.
@@ -2424,6 +2519,7 @@ static bool chan_serving(const Net * const me)
            || (me->crenew && ((uint8_t)MQTT_LIVE == me->phase));
 }
 
+#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP
 /**
  * @brief Whether an upload waits for its answer: a capture in hand, or a
  *        dump being sent. One upload of the two at a time.
@@ -2438,10 +2534,11 @@ static bool upload_in_hand(const Net * const me)
     return NULL != me->dwho;
 #endif
 }
+#endif /* CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP */
 
 /**
  * @brief The channel's session ended: forget its bearer, end the capture in
- *        hand.
+ *        hand and the stream.
  *
  * A dump being sent is left to finish: kdrv_net holds its own copy of the
  * bearer, and a 201 means the service has it whatever the channel does.
@@ -2455,8 +2552,11 @@ static void upload_channel_gone(Net * const me)
 #if CONFIG_KODEOS_SHOT_HTTP
     shot_channel_gone(me);
 #endif
+#if CONFIG_KODEOS_MIRROR_HTTP
+    mirror_end(me, KMIRROR_W_CHANNEL);
+#endif
 }
-#endif /* CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP */
+#endif /* CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP || CONFIG_KODEOS_MIRROR_HTTP */
 
 /** @brief Milliseconds as QP ticks, never zero (a zero arms nothing). */
 static uint32_t chan_ticks(uint32_t ms)
@@ -2582,7 +2682,8 @@ static void chan_fast_set(Net * const me, bool on)
     }
 }
 
-/** @brief A command line arrived: the fast mode is on, and held CHAN_FAST_HOLD_MS more. */
+/** @brief A command line arrived, or the mirror asks for a frame: the fast
+ *         mode is on, and held CHAN_FAST_HOLD_MS more. */
 static void chan_fast_touch(Net * const me)
 {
     chan_fast_set(me, true);
@@ -2790,7 +2891,7 @@ static void chan_fail(Net * const me, const char *why, uint16_t http)
     if ( !me->crenew )
     {
         chan_stop_client(me);
-#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP
+#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP || CONFIG_KODEOS_MIRROR_HTTP
         upload_channel_gone(me);   /* a renewal's old session still serves,
                                     * with its bearer */
 #endif
@@ -2831,7 +2932,7 @@ static void chan_refused(Net * const me, const char *why)
     (void)QTimeEvt_disarm(&me->wtmo);
     chan_fast_set(me, false);
     chan_stop_client(me);
-#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP
+#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP || CONFIG_KODEOS_MIRROR_HTTP
     upload_channel_gone(me);
 #endif
     chan_set(me, CHAN_REFUSED, why);
@@ -2851,7 +2952,7 @@ static void chan_no_identity(Net * const me)
     (void)QTimeEvt_disarm(&me->wtmo);
     chan_fast_set(me, false);
     chan_stop_client(me);   /* a renewal's old client must not outlive this */
-#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP
+#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP || CONFIG_KODEOS_MIRROR_HTTP
     upload_channel_gone(me);
 #endif
     chan_set(me, CHAN_NO_IDENTITY, "no_identity");
@@ -3135,7 +3236,7 @@ static void chan_halt(Net * const me)
          * to a join that is over. */
         me->cjob = (uint8_t)CJ_STALE;
     }
-#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP
+#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP || CONFIG_KODEOS_MIRROR_HTTP
     upload_channel_gone(me);
 #endif
     if ( NULL != me->cw )
@@ -3614,7 +3715,7 @@ static void chan_on_connect(Net * const me, uint8_t job_status)
          * topics. */
         me->cw->sess = me->cw->scratch;
         (void)memset(&me->cw->scratch, 0, sizeof(me->cw->scratch));
-#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP
+#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP || CONFIG_KODEOS_MIRROR_HTTP
         /* The uploads' bearer, kept: the MQTT start wipes the session's. */
         (void)snprintf(me->cw->jwt, sizeof(me->cw->jwt), "%s", me->cw->sess.token);
 #endif
@@ -4547,7 +4648,10 @@ static void shot_refuse(Net * const me, QActive *who, kshot_result_t result)
 /** @brief The capture in hand is over: answer it and forget its token and link. */
 static void shot_end(Net * const me, const NetShotRspEvt *a)
 {
-    (void)QTimeEvt_disarm(&me->sdtmo);
+    if ( (uint8_t)SP_DISPLAY == me->sp )
+    {
+        net_guard_stop(&me->sdguard);   /* in any other step it is not this one's */
+    }
     shot_reply(me, me->shwho, a);
     shot_wipe(me);
     me->shwho  = NULL;
@@ -4588,10 +4692,30 @@ static void shot_channel_gone(Net * const me)
 static void shot_ask_display(Net * const me)
 {
     me->sp = (uint8_t)SP_DISPLAY;
-    (void)QTimeEvt_disarm(&me->sdtmo);
-    QTimeEvt_armX(&me->sdtmo, chan_ticks(KSHOT_DISPLAY_MS), 0U);
+    net_guard_start(&me->sdguard, KSHOT_DISPLAY_MS);
     display_shot_request(&me->super, (uint8_t)KSHOT_QUALITY);
 }
+
+#if CONFIG_KODEOS_MIRROR_HTTP
+/**
+ * @brief Whether a picture waits for the mirror: a job of the feed's that may
+ *        still answer is with the worker, or AO_Display owes a frame.
+ */
+static bool shot_waits(const Net * const me)
+{
+    return (((uint8_t)MJ_NONE != me->mir.job) && (!me->wreplied))
+           || ((uint8_t)MF_NONE != me->mir.frame);
+}
+
+/** @brief Ask for the glass once the mirror is out of the picture's way. */
+static void shot_kick(Net * const me)
+{
+    if ( ((uint8_t)SP_WAIT == me->sp) && (!shot_waits(me)) )
+    {
+        shot_ask_display(me);
+    }
+}
+#endif /* CONFIG_KODEOS_MIRROR_HTTP */
 
 /**
  * @brief The display did not answer in KSHOT_DISPLAY_MS: the capture ends as
@@ -4642,7 +4766,12 @@ static void shot_on_request(Net * const me, const NetShotReqEvt *r)
         {
             me->shwho = r->who;
             me->smode = (uint8_t)KSHOT_ONE;
+#if CONFIG_KODEOS_MIRROR_HTTP
+            me->sp = (uint8_t)SP_WAIT;
+            shot_kick(me);
+#else
             shot_ask_display(me);
+#endif
         }
     }
 }
@@ -4667,7 +4796,7 @@ static void shot_on_display(Net * const me, const DisplayShotRspEvt *d)
         }
         return;
     }
-    (void)QTimeEvt_disarm(&me->sdtmo);
+    net_guard_stop(&me->sdguard);
     if ( (uint8_t)KODE_OK != d->status )
     {
         if ( (uint8_t)KODE_ERROR == d->status )
@@ -4830,16 +4959,17 @@ static bool dump_ready(const Net * const me)
 }
 
 /**
- * @brief Whether the network is taken: a job with the worker, or an upload
- *        that waits for its answer.
+ * @brief Whether the network is taken: a job with the worker, an upload that
+ *        waits for its answer, or the mirror.
  */
 static bool dump_busy(const Net * const me)
 {
-#if CONFIG_KODEOS_SHOT_HTTP
-    return me->busy || upload_in_hand(me) || ((uint8_t)KSHOT_IDLE != me->smode);
-#else
-    return me->busy || upload_in_hand(me);
+    bool busy = me->busy || upload_in_hand(me);
+
+#if CONFIG_KODEOS_MIRROR_HTTP
+    busy = busy || mirror_alive(me);
 #endif
+    return busy;
 }
 
 /** @brief The word the log says for @p result. */
@@ -5165,6 +5295,547 @@ static void upload_put_expired(Net * const me)
 }
 #endif /* CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_DUMP_HTTP */
 
+#if CONFIG_KODEOS_MIRROR_HTTP
+/* ---- The mirror over HTTP -------------------------------------------------
+ * The glass as JPEG parts of one request to the session's `mirror` link plus
+ * the order's token, one step at a time: AO_Display makes a frame, kdrv_net
+ * writes it, the next is asked for at the pace once the worker is free.
+ * mirror_kick() starts every job, behind a picture, a channel step and
+ * whatever else holds the worker; mirror_end() ends every stream.
+ */
+
+/** @brief Milliseconds since the stream's clock began. */
+static uint32_t mirror_ran(const Net * const me)
+{
+    return khal_time_ms() - me->mir.t0_ms;
+}
+
+/** @brief Forget the stream's token and link. */
+static void mirror_wipe(Net * const me)
+{
+    if ( NULL != me->cw )
+    {
+        (void)memset(me->cw->mirror_token, 0, sizeof(me->cw->mirror_token));
+        (void)memset(me->cw->mirror_url, 0, sizeof(me->cw->mirror_url));
+    }
+}
+
+/** @brief Whether the session can take a stream now: serving, with a valid
+ *         `mirror` link and a bearer. */
+static bool mirror_ready(const Net * const me)
+{
+    bool ready = false;
+
+    if ( (NULL != me->cw) && chan_serving(me) )
+    {
+        ready = kchan_upload_valid(me->cw->sess.mirror) && ('\0' != me->cw->jwt[0]);
+    }
+    return ready;
+}
+
+/**
+ * @brief Whether the stream gives way: a picture is in hand, or a channel step
+ *        polls for the worker (chan_retry()) or waits to stop the client.
+ */
+static bool mirror_yields(const Net * const me)
+{
+    bool yields = me->stop_pending || (0U != me->cretry);
+
+#if CONFIG_KODEOS_SHOT_HTTP
+    yields = yields || ((uint8_t)KSHOT_IDLE != me->smode);
+#endif
+    return yields;
+}
+
+/**
+ * @brief The stream is over: say so once and let go of what it holds.
+ *
+ * Starts no job: the feed's close is mirror_kick()'s, once the worker is free.
+ * A job or a frame still out belongs to nobody from here on. With no stream
+ * nothing changes.
+ *
+ * @param me  The AO.
+ * @param why Why it ended.
+ */
+static void mirror_end(Net * const me, kmirror_why_t why)
+{
+    NetMirror * const m = &me->mir;
+
+    if ( (uint8_t)MP_IDLE != m->phase )
+    {
+        uint32_t fps;
+
+        m->ran_ms = mirror_ran(me);
+        m->why    = (uint8_t)why;
+        m->phase  = (uint8_t)MP_IDLE;
+        m->part   = false;
+        if ( (uint8_t)MJ_LIVE == m->job )
+        {
+            m->job = (uint8_t)MJ_STALE;
+        }
+        if ( (uint8_t)MF_LIVE == m->frame )
+        {
+            m->frame = (uint8_t)MF_STALE;
+        }
+        mirror_wipe(me);
+        fps = kmirror_fps_x10(m->frames, m->ran_ms);
+        KLOG_N(TAG, "mirror: http ended (%s): %lu frames in %lu s, %u.%u fps",
+               kmirror_why_word(m->why), (unsigned long)m->frames,
+               (unsigned long)(m->ran_ms / MIRROR_MS_PER_S),
+               (unsigned)(fps / MIRROR_TENTHS), (unsigned)(fps % MIRROR_TENTHS));
+    }
+}
+
+/** @brief Hand the worker a job of the feed's. */
+static bool mirror_submit(Net * const me, kdrv_net_job_t type, mirror_job_t job)
+{
+    kdrv_net_req_t req;
+    bool           given;
+
+    net_req_init(&req, type);
+    given = net_submit(me, &req);
+    if ( given )
+    {
+        me->mir.job = (uint8_t)job;
+    }
+    return given;
+}
+
+/**
+ * @brief Open the feed: `mirror` + the token, with the live session's bearer.
+ *
+ * The token and the link go once kdrv_net has its copy.
+ */
+static void mirror_open(Net * const me)
+{
+    kmirror_why_t why = KMIRROR_W_CHANNEL;
+    bool          out = false;
+
+    if ( mirror_ready(me) )
+    {
+        ChanWork * const w = me->cw;
+
+        (void)snprintf(w->mirror_url, sizeof(w->mirror_url), "%s%s",
+                       w->sess.mirror, w->mirror_token);
+        why = KMIRROR_W_NETWORK;
+        if ( kdrv_net_feed_prepare(w->mirror_url, KMIRROR_CONTENT_TYPE, w->jwt) == KODE_OK )
+        {
+            me->mir.held = true;
+            out = mirror_submit(me, KDRV_NET_JOB_FEED_OPEN, MJ_LIVE);
+        }
+    }
+    if ( out )
+    {
+        me->mir.phase = (uint8_t)MP_OPEN;
+        mirror_wipe(me);
+    }
+    else
+    {
+        mirror_end(me, why);
+    }
+}
+
+/**
+ * @brief Ask AO_Display for a frame, if one is due, with KSHOT_DISPLAY_MS to
+ *        answer.
+ *
+ * Each ask holds the fast mode: a still glass sends no job that would.
+ */
+static void mirror_ask(Net * const me)
+{
+    NetMirror * const   m   = &me->mir;
+    uint32_t const      now = khal_time_ms();
+    kmirror_ask_t const ask = kmirror_ask(m->first, now - m->ask_ms, now - m->sent_ms);
+
+    if ( KMIRROR_ASK_NO != ask )
+    {
+        m->first  = false;
+        m->ask_ms = now;
+        m->frame  = (uint8_t)MF_LIVE;
+        chan_fast_touch(me);
+        net_guard_start(&me->sdguard, KSHOT_DISPLAY_MS);
+        display_frame_request(&me->super, m->scale, m->quality,
+                              m->owed || (KMIRROR_ASK_ALWAYS == ask));
+    }
+}
+
+/** @brief Look again when the next frame may be asked for, while a stream or a
+ *         feed is left. */
+static void mirror_rearm(Net * const me)
+{
+    NetMirror * const m    = &me->mir;
+    uint32_t const    past = khal_time_ms() - m->ask_ms;
+
+    (void)QTimeEvt_disarm(&m->tick);
+    if ( mirror_alive(me) )
+    {
+        uint32_t wait = KMIRROR_PACE_MS;
+
+        if ( KMIRROR_PACE_MS > past )
+        {
+            wait = KMIRROR_PACE_MS - past;
+        }
+        QTimeEvt_armX(&m->tick, chan_ticks(wait), 0U);
+    }
+}
+
+/**
+ * @brief Do what the mirror does next: end on time, close, open, write the
+ *        part, ask for the next frame.
+ *
+ * A feed the last stream left is closed before the next one opens.
+ *
+ * @param me The AO.
+ */
+static void mirror_kick(Net * const me)
+{
+    NetMirror * const m = &me->mir;
+
+    if ( ((uint8_t)MP_IDLE != m->phase) && kmirror_time_up(m->secs, mirror_ran(me)) )
+    {
+        mirror_end(me, KMIRROR_W_TIME);
+    }
+    if ( (!me->busy) && (!mirror_yields(me)) )
+    {
+        if ( m->held && (((uint8_t)MP_IDLE == m->phase) || ((uint8_t)MP_WAIT == m->phase)) )
+        {
+            (void)mirror_submit(me, KDRV_NET_JOB_FEED_CLOSE, MJ_CLOSE);
+        }
+        else if ( (uint8_t)MP_WAIT == m->phase )
+        {
+            mirror_open(me);
+        }
+        else if ( m->part )
+        {
+            m->part = false;
+            m->owed = false;
+            if ( !mirror_submit(me, KDRV_NET_JOB_FEED_PART, MJ_LIVE) )
+            {
+                mirror_end(me, KMIRROR_W_NETWORK);
+            }
+        }
+        else if ( ((uint8_t)MP_RUN == m->phase) && ((uint8_t)MF_NONE == m->frame) )
+        {
+            mirror_ask(me);
+        }
+        else
+        {
+            /* Nothing to start. */
+        }
+    }
+    mirror_rearm(me);
+}
+
+/** @brief Answer an order. */
+static void mirror_answer(const Net * const me, const NetMirrorReqEvt *r,
+                          kmirror_result_t result)
+{
+    NetMirrorRspEvt * const e = Q_NEW_X(NetMirrorRspEvt, 0U, NET_MIRROR_RSP_SIG);
+    bool                    posted = false;
+
+    (void)me;   /* the sender is only named when QP traces */
+    if ( NULL != e )
+    {
+        e->result  = (uint8_t)result;
+        e->scale   = r->scale;
+        e->quality = r->quality;
+        e->secs    = r->secs;
+        posted = QACTIVE_POST_X(r->who, &e->super, KQP_MIRROR_ANSWER_MARGIN, &me->super);
+    }
+    if ( !posted )
+    {
+        KLOG_W(TAG, "mirror: an answer was lost; whoever asked is still waiting");
+    }
+}
+
+/**
+ * @brief An order: end whatever streams the glass, take it, answer.
+ *
+ * The console's mirror is told to stop before the answer goes.
+ */
+static void mirror_on_request(Net * const me, const NetMirrorReqEvt *r)
+{
+    NetMirror * const m = &me->mir;
+
+    if ( (!mirror_ready(me)) || (!kshot_token_valid(r->token)) )
+    {
+        mirror_answer(me, r, KMIRROR_R_CHANNEL);
+    }
+    else
+    {
+        mirror_end(me, KMIRROR_W_REPLACED);
+        (void)snprintf(me->cw->mirror_token, sizeof(me->cw->mirror_token), "%s", r->token);
+        m->phase   = (uint8_t)MP_WAIT;
+        m->scale   = r->scale;
+        m->quality = r->quality;
+        m->secs    = r->secs;
+        m->why     = (uint8_t)KMIRROR_W_NONE;
+        m->said    = false;
+        m->frames  = 0U;
+        m->bytes   = 0U;
+        m->t0_ms   = khal_time_ms();
+        display_mirror_stop();
+        mirror_answer(me, r, KMIRROR_R_OK);
+        chan_fast_touch(me);
+    }
+}
+
+/** @brief Say what the stream does, or how the last one ended. */
+static void mirror_on_info(const Net * const me, const NetMirrorInfoReqEvt *r)
+{
+    const NetMirror * const  m = &me->mir;
+    NetMirrorInfoEvt * const e = Q_NEW_X(NetMirrorInfoEvt, 0U, NET_MIRROR_INFO_SIG);
+    uint32_t                 ran = m->ran_ms;
+    bool                     posted = false;
+
+    if ( NULL != e )
+    {
+        e->state  = (uint8_t)KMIRROR_S_OPENING;
+        e->left_s = 0U;
+        if ( (uint8_t)MP_IDLE == m->phase )
+        {
+            e->state = (uint8_t)KMIRROR_S_IDLE;
+        }
+        else
+        {
+            ran       = mirror_ran(me);
+            e->left_s = kmirror_left_s(m->secs, ran);
+            if ( (uint8_t)MP_RUN == m->phase )
+            {
+                e->state = (uint8_t)KMIRROR_S_RUNNING;
+            }
+        }
+        e->why     = m->why;
+        e->frames  = m->frames;
+        e->bytes   = m->bytes;
+        e->fps_x10 = kmirror_fps_x10(m->frames, ran);
+        posted = QACTIVE_POST_X(r->who, &e->super, KQP_MIRROR_ANSWER_MARGIN, &me->super);
+    }
+    if ( !posted )
+    {
+        KLOG_W(TAG, "mirror: an answer was lost; whoever asked is still waiting");
+    }
+}
+
+/**
+ * @brief A frame was lent: give kdrv_net its part and give the loan back.
+ *
+ * When the worker is taken or the stream gives way, the frame is let go and the
+ * next ask takes one, changed or not.
+ */
+static void mirror_frame(Net * const me, uint32_t len)
+{
+    NetMirror * const m = &me->mir;
+    kode_status_t     rc = KODE_OK;
+
+    if ( me->busy || mirror_yields(me) )
+    {
+        m->owed = true;
+    }
+    else
+    {
+        char         head[KMIRROR_PART_HEAD_MAX];
+        size_t const n = kmirror_part_head(head, sizeof(head), len);
+
+        rc = kdrv_net_feed_part(head, n, display_shot_buf(), (size_t)len,
+                                KMIRROR_PART_TAIL, sizeof(KMIRROR_PART_TAIL) - 1U);
+        m->len  = len;
+        m->part = (KODE_OK == rc);
+    }
+    display_shot_release();
+    if ( KODE_OK != rc )
+    {
+        mirror_end(me, KMIRROR_W_NETWORK);
+    }
+}
+
+/**
+ * @brief AO_Display answered a frame's ask: the live stream's part, or nobody's.
+ *
+ * A frame that could not be made is skipped; with no codec to make any, the
+ * stream ends.
+ */
+static void mirror_on_display(Net * const me, const DisplayFrameRspEvt *d)
+{
+    NetMirror * const m     = &me->mir;
+    uint8_t const     frame = m->frame;
+    bool const        lent  = d->changed && ((uint8_t)KODE_OK == d->status);
+
+    if ( (uint8_t)MF_NONE != frame )
+    {
+        net_guard_stop(&me->sdguard);
+        m->frame = (uint8_t)MF_NONE;
+    }
+    if ( lent && ((uint8_t)MF_LIVE == frame) )
+    {
+        mirror_frame(me, d->len);
+    }
+    else if ( lent )
+    {
+        display_shot_release();
+    }
+    else if ( (uint8_t)MF_LIVE != frame )
+    {
+        /* Nobody's, and nothing was lent. */
+    }
+    else if ( (uint8_t)KODE_NO_RESOURCES == d->status )
+    {
+        mirror_end(me, KMIRROR_W_DISPLAY);
+    }
+    else if ( ((uint8_t)KODE_ERROR == d->status) && (!m->said) )
+    {
+        m->said = true;
+        KLOG_W(TAG, "mirror: a frame is too big for %u bytes; skipped",
+               (unsigned)KSHOT_JPEG_CAP);
+    }
+    else
+    {
+        /* The glass did not change, or the codec was busy. */
+    }
+}
+
+/** @brief AO_Display did not answer a frame's ask in KSHOT_DISPLAY_MS. */
+static void mirror_on_wait(Net * const me)
+{
+    uint8_t const frame = me->mir.frame;
+
+    me->mir.frame = (uint8_t)MF_NONE;
+    if ( (uint8_t)MF_LIVE == frame )
+    {
+        mirror_end(me, KMIRROR_W_DISPLAY);
+    }
+}
+
+/** @brief The open came back: the stream's clock begins, or it ends. */
+static void mirror_opened(Net * const me, kode_status_t rc)
+{
+    NetMirror * const m = &me->mir;
+
+    if ( KODE_OK == rc )
+    {
+        m->t0_ms   = khal_time_ms();
+        m->sent_ms = m->t0_ms;
+        m->first   = true;
+        m->owed    = true;
+        m->phase   = (uint8_t)MP_RUN;
+    }
+    else
+    {
+        mirror_end(me, KMIRROR_W_NETWORK);
+    }
+}
+
+/** @brief A part came back: counted, or the stream's end. */
+static void mirror_written(Net * const me, kode_status_t rc)
+{
+    NetMirror * const m = &me->mir;
+
+    if ( KODE_OK == rc )
+    {
+        kdrv_net_http_result_t r;
+
+        kdrv_net_http_result(&r);
+        if ( 0U == r.status )
+        {
+            m->frames++;
+            m->bytes  += m->len;
+            m->sent_ms = khal_time_ms();
+        }
+        else
+        {
+            mirror_end(me, kmirror_answer_why(r.status, mirror_ran(me)));
+        }
+    }
+    else
+    {
+        mirror_end(me, KMIRROR_W_NETWORK);
+    }
+}
+
+/**
+ * @brief The worker finished a job of the feed's.
+ *
+ * A stale one, its stream over, leads to nothing here; the close it owes is
+ * mirror_kick()'s.
+ *
+ * @param me   The AO.
+ * @param type Which job it was.
+ * @param rc   How it went.
+ */
+static void mirror_on_job(Net * const me, kdrv_net_job_t type, kode_status_t rc)
+{
+    uint8_t const job = me->mir.job;
+
+    me->mir.job = (uint8_t)MJ_NONE;
+    if ( (uint8_t)MJ_CLOSE == job )
+    {
+        me->mir.held = false;
+    }
+    else if ( (uint8_t)MJ_LIVE != job )
+    {
+        /* Nobody waits for it. */
+    }
+    else if ( KDRV_NET_JOB_FEED_OPEN == type )
+    {
+        mirror_opened(me, rc);
+    }
+    else
+    {
+        mirror_written(me, rc);
+    }
+}
+
+/**
+ * @brief A job of the feed's outlived its guard: the stream ends, and a picture
+ *        behind it is answered busy.
+ *
+ * Nothing is read: the worker may still be writing the driver's tables.
+ *
+ * @param me The AO.
+ */
+static void mirror_job_expired(Net * const me)
+{
+    if ( (uint8_t)MJ_LIVE == me->mir.job )
+    {
+        mirror_end(me, KMIRROR_W_NETWORK);
+    }
+#if CONFIG_KODEOS_SHOT_HTTP
+    if ( (uint8_t)SP_WAIT == me->sp )
+    {
+        shot_end_with(me, KSHOT_R_BUSY);
+    }
+#endif
+}
+
+/** @brief The worker, AO_Display or the clock moved on: the picture's next step
+ *         first, then the mirror's. */
+static void upload_kick(Net * const me)
+{
+#if CONFIG_KODEOS_SHOT_HTTP
+    shot_kick(me);
+#endif
+    mirror_kick(me);
+}
+#endif /* CONFIG_KODEOS_MIRROR_HTTP */
+
+#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_MIRROR_HTTP
+/** @brief AO_Display's deadline ran out: whoever asked it, a picture or the
+ *         mirror, is answered. */
+static void upload_on_wait(Net * const me)
+{
+    if ( net_guard_genuine(&me->sdguard) )
+    {
+#if CONFIG_KODEOS_SHOT_HTTP
+        shot_on_wait(me);
+#endif
+#if CONFIG_KODEOS_MIRROR_HTTP
+        mirror_on_wait(me);
+        upload_kick(me);
+#endif
+    }
+}
+#endif /* CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_MIRROR_HTTP */
+
 #endif /* CONFIG_KODEOS_CHANNEL */
 
 /* ---- Leaving for a jump --------------------------------------------------
@@ -5292,6 +5963,7 @@ static void net_leave(Net * const me)
 #define NET_LP_WHY_JOB       "net job"        /**< A worker job is out.              */
 #define NET_LP_WHY_TRANSFER  "net transfer"   /**< A download is open.               */
 #define NET_LP_WHY_SHOT      "screen upload"  /**< A capture is under way.           */
+#define NET_LP_WHY_MIRROR    "mirror"         /**< The glass is being streamed.      */
 #define NET_LP_WHY_LEAVING   "net leaving"    /**< A jump asked for the leave.       */
 #define NET_LP_WHY_JOINING   "net joining"    /**< The channel is between steps of a join. */
 #define NET_LP_WHY_WAKE      "net wake"       /**< The wake time had no event to go in. */
@@ -5301,8 +5973,9 @@ static void net_leave(Net * const me)
  * @brief What stops the sessions from being put to rest now.
  *
  * @param me    The AO.
- * @param dwell Whether the check's dwell is in the way: not for a round to
- *              OFF, which closes the sessions the dwell would listen to.
+ * @param dwell Whether the check's dwell and the mirror are in the way: not
+ *              for a round to OFF, which ends the stream and closes the
+ *              sessions the dwell would listen to.
  * @return A busy reason, or NULL when nothing is in the way.
  */
 static const char *net_lp_busy_why(Net const * const me, bool dwell)
@@ -5313,6 +5986,12 @@ static const char *net_lp_busy_why(Net const * const me, bool dwell)
     {
         why = NET_LP_WHY_LEAVING;
     }
+#if CONFIG_KODEOS_CHANNEL && CONFIG_KODEOS_MIRROR_HTTP
+    else if ( dwell && mirror_alive(me) )
+    {
+        why = NET_LP_WHY_MIRROR;
+    }
+#endif
     else if ( me->busy )
     {
         why = NET_LP_WHY_JOB;
@@ -5355,7 +6034,7 @@ static bool net_lp_joining(Net const * const me)
 #endif
 
 /**
- * @brief Whether a client is stopping or is owed a stop.
+ * @brief Whether a client is stopping or is owed a stop, or a feed its close.
  * @param me The AO.
  * @return true while the sessions are not all closed.
  */
@@ -5365,6 +6044,9 @@ static bool net_lp_closing(Net const * const me)
 
 #if CONFIG_KODEOS_CHANNEL
     closing = closing || me->stop_pending;
+#endif
+#if CONFIG_KODEOS_CHANNEL && CONFIG_KODEOS_MIRROR_HTTP
+    closing = closing || me->mir.held;
 #endif
     return closing;
 }
@@ -5624,9 +6306,16 @@ static void net_lp_rejoin(Net * const me)
  */
 static void net_lp_round(Net * const me, const LowPowerRoundEvt * const r)
 {
-    bool const dwell = ((uint8_t)KODE_LP_OFF != r->target);
-    const char * const why = net_lp_busy_why(me, dwell);
+    bool const  dwell = ((uint8_t)KODE_LP_OFF != r->target);
+    const char *why;
 
+#if CONFIG_KODEOS_CHANNEL && CONFIG_KODEOS_MIRROR_HTTP
+    if ( (uint8_t)KODE_LP_OFF == r->target )
+    {
+        mirror_end(me, KMIRROR_W_RESTING);   /* OFF asked for is an order */
+    }
+#endif
+    why = net_lp_busy_why(me, dwell);
     me->lp_round = r->round;
     me->lp_owed  = false;
     me->lp_dark  = false;   /* a round ends the dark wake's work */
@@ -5645,6 +6334,9 @@ static void net_lp_round(Net * const me, const LowPowerRoundEvt * const r)
         me->lp_owed   = true;
         net_fast_job_drop(me);
         net_lp_close(me);
+#if CONFIG_KODEOS_CHANNEL && CONFIG_KODEOS_MIRROR_HTTP
+        upload_kick(me);   /* with no client to stop, the feed's close goes now */
+#endif
         net_lp_settle(me);
     }
 #if CONFIG_KODEOS_CHANNEL
@@ -5978,8 +6670,12 @@ void Net_ctor(void)
     me->stop_pending = false;
     me->cwhy[0]      = '\0';
     me->cnote[0]     = '\0';
+#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_MIRROR_HTTP
+    QTimeEvt_ctorX(&me->sdguard.te, &me->super, NET_SHOT_WAIT_SIG, 0U);
+    me->sdguard.stale = 0U;
+    me->sdguard.live  = false;
+#endif
 #if CONFIG_KODEOS_SHOT_HTTP
-    QTimeEvt_ctorX(&me->sdtmo, &me->super, NET_SHOT_WAIT_SIG, 0U);
     me->shwho        = NULL;
     me->sbytes       = 0U;
     me->smode        = (uint8_t)KSHOT_IDLE;
@@ -5989,6 +6685,10 @@ void Net_ctor(void)
 #if CONFIG_KODEOS_DUMP_HTTP
     me->dwho         = NULL;
     me->dput         = false;
+#endif
+#if CONFIG_KODEOS_MIRROR_HTTP
+    (void)memset(&me->mir, 0, sizeof(me->mir));
+    QTimeEvt_ctorX(&me->mir.tick, &me->super, NET_MIRROR_TICK_SIG, 0U);
 #endif
 #endif
 }
@@ -6215,6 +6915,15 @@ static void net_expired_net(Net * const me)
             me->wreplied = true;
             break;
         }
+#if CONFIG_KODEOS_CHANNEL && CONFIG_KODEOS_MIRROR_HTTP
+        case KDRV_NET_JOB_FEED_OPEN:
+        case KDRV_NET_JOB_FEED_PART:
+        case KDRV_NET_JOB_FEED_CLOSE: {
+            mirror_job_expired(me);
+            me->wreplied = true;
+            break;
+        }
+#endif
         default: {
             break;
         }
@@ -6763,6 +7472,15 @@ static void net_done_net(Net * const me, kdrv_net_job_t type, kode_status_t rc,
 #endif
             break;
         }
+#if CONFIG_KODEOS_CHANNEL && CONFIG_KODEOS_MIRROR_HTTP
+        case KDRV_NET_JOB_FEED_OPEN:
+        case KDRV_NET_JOB_FEED_PART:
+        case KDRV_NET_JOB_FEED_CLOSE: {
+            /* As a PUT's: the mirror's own record says who still waits. */
+            mirror_on_job(me, type, rc);
+            break;
+        }
+#endif
         case KDRV_NET_JOB_MQTT_START: {
             if ( KODE_OK != rc )
             {
@@ -6838,6 +7556,9 @@ static void net_job_done(Net * const me, KqpWorkerDoneEvt const * const j)
     }
 #if CONFIG_KODEOS_CHANNEL
     chan_after_job(me);
+#endif
+#if CONFIG_KODEOS_CHANNEL && CONFIG_KODEOS_MIRROR_HTTP
+    upload_kick(me);
 #endif
     net_leave_settle(me);
 #if CONFIG_KODE_LOWPOWER
@@ -7380,11 +8101,49 @@ static QState Net_root(Net * const me, QEvt const * const e)
         }
         case DISPLAY_SHOT_RSP_SIG: {
             shot_on_display(me, Q_EVT_CAST(DisplayShotRspEvt));
+#if CONFIG_KODEOS_MIRROR_HTTP
+            upload_kick(me);
+#endif
             status = Q_HANDLED();
             break;
         }
+#endif
+#if CONFIG_KODEOS_SHOT_HTTP || CONFIG_KODEOS_MIRROR_HTTP
         case NET_SHOT_WAIT_SIG: {
-            shot_on_wait(me);
+            upload_on_wait(me);
+            status = Q_HANDLED();
+            break;
+        }
+#endif
+#if CONFIG_KODEOS_MIRROR_HTTP
+        case NET_MIRROR_REQ_SIG: {
+            mirror_on_request(me, Q_EVT_CAST(NetMirrorReqEvt));
+            upload_kick(me);
+            status = Q_HANDLED();
+            break;
+        }
+        case NET_MIRROR_STOP_SIG: {
+            mirror_end(me, (kmirror_why_t)Q_EVT_CAST(NetMirrorStopEvt)->why);
+            upload_kick(me);
+            status = Q_HANDLED();
+            break;
+        }
+        case NET_MIRROR_INFO_REQ_SIG: {
+            mirror_on_info(me, Q_EVT_CAST(NetMirrorInfoReqEvt));
+            status = Q_HANDLED();
+            break;
+        }
+        case DISPLAY_FRAME_RSP_SIG: {
+            mirror_on_display(me, Q_EVT_CAST(DisplayFrameRspEvt));
+            upload_kick(me);
+            status = Q_HANDLED();
+            break;
+        }
+        case NET_MIRROR_TICK_SIG: {
+            upload_kick(me);
+#if CONFIG_KODE_LOWPOWER
+            net_lp_dark_check(me);   /* a stream that ended is no work left */
+#endif
             status = Q_HANDLED();
             break;
         }
@@ -7628,6 +8387,11 @@ static bool net_work_refuse(Net * const me, QEvt const * const e)
 #if CONFIG_KODEOS_CHANNEL && CONFIG_KODEOS_SHOT_HTTP
         case NET_SHOT_REQ_SIG:
             shot_refuse(me, Q_EVT_CAST(NetShotReqEvt)->who, KSHOT_R_BUSY);
+            break;
+#endif
+#if CONFIG_KODEOS_CHANNEL && CONFIG_KODEOS_MIRROR_HTTP
+        case NET_MIRROR_REQ_SIG:
+            mirror_answer(me, Q_EVT_CAST(NetMirrorReqEvt), KMIRROR_R_BUSY);
             break;
 #endif
 #if CONFIG_KODEOS_CHANNEL && CONFIG_KODEOS_DUMP_HTTP

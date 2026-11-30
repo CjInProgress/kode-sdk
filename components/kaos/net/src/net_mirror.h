@@ -30,6 +30,9 @@ extern "C" {
  *         refusal of the order, in milliseconds. */
 #define KMIRROR_REFUSE_MS     3000U
 
+/** @brief Milliseconds between two frames asked for. */
+#define KMIRROR_PACE_MS       (1000U / KMIRROR_HTTP_FPS_MAX)
+
 /** @brief What to ask AO_Display for now. */
 typedef enum {
     KMIRROR_ASK_NO = 0,    /**< Nothing.                                    */
@@ -53,7 +56,7 @@ size_t kmirror_part_head(char *out, size_t cap, uint32_t len);
  * @brief Whether a frame is asked for now.
  *
  * The first one is asked for at once, changed or not. From then on one every
- * 1000 / KMIRROR_HTTP_FPS_MAX milliseconds, changed or not once
+ * KMIRROR_PACE_MS, changed or not once
  * KMIRROR_HTTP_IDLE_MS have passed with no part sent.
  *
  * @param first         No frame has been asked for yet.

@@ -2019,6 +2019,9 @@ _Static_assert(KQP_FRAMES_POOL_MARGIN < KQP_MEDIUM_POOL_COUNT,
 #if CONFIG_KODEOS_DUMP_HTTP
 #define KQP_DUMP_ANSWER_MARGIN  0U    /**< Slots a fault report's answer leaves free in its asker's queue: 0 only asks that there be one; an answer with no room is lost, and the asker's own guard ends its wait. */
 #endif
+#if CONFIG_KODEOS_MIRROR_HTTP
+#define KQP_MIRROR_ANSWER_MARGIN 0U   /**< Slots a mirror's answer leaves free in its asker's queue: 0 only asks that there be one; an answer with no room is lost, and the asker's own guard ends its wait. */
+#endif
 #define KQP_HEARD_POOL_MARGIN   16U   /**< Blocks a BLE advertisement (the medium tier) leaves free in its tier, for every other AO's events; kqp.c pins the event to its tier. */
 _Static_assert(KQP_HEARD_MARGIN > 0U,
                "an advertisement leaves some of its asker's queue free for the answer to a stop");

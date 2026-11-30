@@ -2007,7 +2007,8 @@ enum KodeSignals {
     NET_SHOT_RSP_SIG,           /**< To the requester: how the upload ended
                                  *   (NetShotRspEvt).                         */
     NET_SHOT_WAIT_SIG,          /**< AO_Net private QTimeEvt, one-shot: the
-                                 *   display did not answer a shot in time.   */
+                                 *   display did not answer a shot, or a
+                                 *   mirror's frame, in time.                 */
     NET_MIRROR_REQ_SIG,         /**< AO_Net (direct post, from
                                  *   net_mirror_request()): stream the glass
                                  *   to the Kode channel's `mirror` link
@@ -2022,6 +2023,8 @@ enum KodeSignals {
                                  *   taken (NetMirrorRspEvt).                 */
     NET_MIRROR_INFO_SIG,        /**< To the requester: the stream's live state
                                  *   (NetMirrorInfoEvt).                      */
+    NET_MIRROR_TICK_SIG,        /**< AO_Net private QTimeEvt, one-shot: time
+                                 *   to look at what that stream does next.   */
 
 #if CONFIG_KODEOS_DUMP_HTTP
     NET_DUMP_REQ_SIG,           /**< AO_Net (direct post, from
