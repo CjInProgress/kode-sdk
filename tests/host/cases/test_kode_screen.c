@@ -76,7 +76,7 @@ static atomic_bool       s_drop_text;     /**< The fake drops the texts it is ha
 #define SHEET_LOG_MAX  128U
 
 /** @brief The first characters kept of what the sheet says. */
-#define SHEET_LINE_MAX 40U
+#define SHEET_LINE_MAX 64U
 
 /** @brief What one request asked of the calibration's sheet (KODE_SCREEN_OP_COMPASS). */
 typedef struct {
@@ -1892,6 +1892,25 @@ TEST_CASE("an image or a PNG drawn with no path is refused", "[kode_image]")
 #define SWEEP_FAR_MG    19800    /**< How far the too-strong script moves the full sweep on x, mG. */
 #define SWEEP_SLACK     2U       /**< Readings the clock may add to a count.               */
 
+#define GROWS_AT        26U      /**< The reading the growing script finds a far one at: a second settled. */
+#define GROWS_MG        301      /**< How far past the poles that reading is on x, mG.     */
+#define DRIFT_READS     2U       /**< Readings the drifting script's sphere takes to grow 1 mG. */
+#define FULL_SHOWN      22U      /**< What the sheet shows of a full sweep: 0, 49 and 80 to 99. */
+#define FULL_SPANS_PCT  80       /**< What it shows once the full sweep's spans agree.     */
+#define BAND_SHOWN      50       /**< What it shows of the band: z spans half what x and y do. */
+#define BAND_SHOWN_TOL  2        /**< The noise of the readings on that, per cent.         */
+
+#define SAYS_ASK   "Turn the Dot in every direction"               /**< The sheet while it sweeps.        */
+#define SAYS_KEEP  "Keep turning, away from metal and computers"   /**< Once settled off one sphere.      */
+#define SAYS_DONE  "Compass ready"                                 /**< Its last words on success.        */
+#define SAYS_AGAIN "Try again"                                     /**< On a failure turning cannot mend. */
+#define SAYS_MORE  "Try again, in more directions"                 /**< On a thin sweep.                  */
+#define SAYS_FAST  "Try again, a bit faster"                       /**< On one still growing.             */
+#define SAYS_AWAY  "Try again, away from metal and computers"      /**< On one off one sphere.            */
+
+/** @brief What a calibration still reaching new directions at the time limit says. */
+#define UNSETTLED "the Dot was still reaching new directions when the time ran out; keep turning it"
+
 /** @brief What a calibration whose spans were complete but whose readings were off one sphere says. */
 #define NOT_ROUND "the readings did not form a sphere: turn the Dot in every direction, away from metal and computers"
 
@@ -1934,7 +1953,9 @@ typedef enum {
     SCRIPT_CONE,       /**< The same field, turned through a 60 deg cone about (1, 1, 1). */
     SCRIPT_HEMI,       /**< The same field, turned through the hemisphere about (1, 1, 1). */
     SCRIPT_LATE,       /**< That cone until it has settled, then the whole sphere. */
-    SCRIPT_STRAY       /**< The sphere, with one reading of the offset alone.    */
+    SCRIPT_STRAY,      /**< The sphere, with one reading of the offset alone.    */
+    SCRIPT_GROWS,      /**< The full sweep, then one far reading on x, and holds. */
+    SCRIPT_DRIFT       /**< The six poles over and over, of a sphere that never stops growing. */
 } script_t;
 
 static script_t            s_script;         /**< The case's script.                    */
@@ -2049,15 +2070,31 @@ static bool script_read(int32_t mg[KDRV_QMC5883P_AXES])
     {
         field_read(at, false, mg);
     }
-    else if ( (SCRIPT_FULL == s_script) || (SCRIPT_FAR == s_script) )
+    else if ( (SCRIPT_FULL == s_script) || (SCRIPT_FAR == s_script) || (SCRIPT_GROWS == s_script)
+             || (SCRIPT_DRIFT == s_script) )
     {
         /* +x, -x, +y, -y, +z, -z about (200, -200, 200); a sweep that is over keeps its last reading */
         static const int32_t centre[KDRV_QMC5883P_AXES] = { FULL_RADIUS_MG, -FULL_RADIUS_MG, FULL_RADIUS_MG };
-        uint32_t             pole = at;
+        uint32_t             pole   = at;
+        int32_t              radius = FULL_RADIUS_MG;
 
-        if ( FULL_READS <= pole )
+        if ( SCRIPT_DRIFT == s_script )
+        {
+            pole   = at % FULL_READS;
+            radius += (int32_t)(at / DRIFT_READS);
+        }
+        else if ( FULL_READS <= pole )
         {
             pole = FULL_READS - 1U;
+        }
+        else
+        {
+            /* a pole of its own */
+        }
+        if ( (SCRIPT_GROWS == s_script) && (GROWS_AT <= at) )
+        {
+            pole   = 0U;
+            radius += GROWS_MG;
         }
         for ( uint32_t i = 0U; KDRV_QMC5883P_AXES > i; i++ )
         {
@@ -2065,11 +2102,11 @@ static bool script_read(int32_t mg[KDRV_QMC5883P_AXES])
         }
         if ( (pole % 2U) == 0U )
         {
-            mg[pole / 2U] += FULL_RADIUS_MG;
+            mg[pole / 2U] += radius;
         }
         else
         {
-            mg[pole / 2U] -= FULL_RADIUS_MG;
+            mg[pole / 2U] -= radius;
         }
         if ( SCRIPT_FAR == s_script )
         {
@@ -2165,6 +2202,38 @@ static void sheet_is(uint32_t n, const char *line, int32_t pct)
     TEST_ASSERT_EQUAL_INT32(pct, s_sheet[n].pct);
 }
 
+/** @brief Wait until the sheet has been taken down, its requests all handled. */
+static void sheet_wait(void)
+{
+    uint32_t took = 0U;
+    bool     down = false;
+
+    while ( (!down) && seen_wait(1U) )
+    {
+        const uint32_t n = atomic_load(&s_sheet_n);
+
+        took++;
+        down = (took == n) && (SHEET_LOG_MAX >= n) && ('\0' == s_sheet[n - 1U].line[0]);
+    }
+    TEST_ASSERT_TRUE_MESSAGE(down, "the sheet was not taken down");
+}
+
+/** @brief Check that the sheet's progress never fell, nor was whole before its last words. */
+static void sheet_climbs(void)
+{
+    const uint32_t n = atomic_load(&s_sheet_n);
+
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(SHEET_LOG_MAX, n);
+    for ( uint32_t i = 0U; (i + 2U) < n; i++ )
+    {
+        TEST_ASSERT_LESS_THAN_INT32(100, s_sheet[i].pct);
+        if ( 0U < i )
+        {
+            TEST_ASSERT_GREATER_OR_EQUAL_INT32(s_sheet[i - 1U].pct, s_sheet[i].pct);
+        }
+    }
+}
+
 /** @brief Check that the sheet's last words are @p line, and that it was then taken down. */
 static void sheet_ends(const char *line)
 {
@@ -2193,14 +2262,41 @@ TEST_CASE("a full sweep stores the fit once it has settled and shows its progres
         TEST_ASSERT_EQUAL_INT32(KDRV_QMC5883P_CAL_SCALE_UNIT, s_stored.scale_milli[i]);
     }
 
-    /* The sheet, the progress as z joins in, the last words, and down. */
-    TEST_ASSERT_TRUE(seen_wait(5U));
-    TEST_ASSERT_EQUAL_UINT32(5U, atomic_load(&s_sheet_n));
-    sheet_is(0U, "Turn the Dot in every direction", 0);
-    sheet_is(1U, "Turn the Dot in every direction", 62);
-    sheet_is(2U, "Turn the Dot in every direction", 100);
-    sheet_is(3U, "Compass ready", 100);
-    sheet_is(4U, "", 0);
+    /* The sheet, the progress as z joins in and as the spans settle, the last words, and down. */
+    sheet_wait();
+    TEST_ASSERT_EQUAL_UINT32(FULL_SHOWN + 2U, atomic_load(&s_sheet_n));
+    sheet_is(0U, SAYS_ASK, 0);
+    sheet_is(1U, SAYS_ASK, 49);
+    for ( uint32_t i = 2U; FULL_SHOWN > i; i++ )
+    {
+        sheet_is(i, SAYS_ASK, FULL_SPANS_PCT + (int32_t)i - 2);
+    }
+    sheet_is(FULL_SHOWN, SAYS_DONE, 100);
+    sheet_is(FULL_SHOWN + 1U, "", 0);
+}
+
+TEST_CASE("the calibration's progress does not fall when one axis outgrows the others", "[kode_compass]")
+{
+    compass_case(SCRIPT_GROWS);
+
+    TEST_ASSERT_FALSE(compass_run());
+    TEST_ASSERT_EQUAL_STRING("not enough directions were covered", kode_error());
+    sheet_wait();
+    sheet_climbs();
+    sheet_ends(SAYS_MORE);
+    TEST_ASSERT_GREATER_THAN_INT32(FULL_SPANS_PCT, s_sheet[atomic_load(&s_sheet_n) - 2U].pct);
+}
+
+TEST_CASE("a calibration still reaching new directions at the time limit asks for a faster turn", "[kode_compass]")
+{
+    compass_case(SCRIPT_DRIFT);
+
+    TEST_ASSERT_FALSE(compass_run());
+    TEST_ASSERT_EQUAL_STRING(UNSETTLED, kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, s_stores);
+    sheet_wait();
+    sheet_climbs();
+    sheet_ends(SAYS_FAST);
 }
 
 TEST_CASE("the calibration's last words stay up before its sheet is taken down", "[kode_compass]")
@@ -2208,16 +2304,19 @@ TEST_CASE("the calibration's last words stay up before its sheet is taken down",
     compass_case(SCRIPT_FULL);
 
     TEST_ASSERT_TRUE(compass_run());
-    TEST_ASSERT_TRUE(seen_wait(5U));
-    sheet_ends("Compass ready");
-    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(KODE_COMPASS_RESULT_MS, s_sheet[4].at_ms - s_sheet[3].at_ms);
+    sheet_wait();
+    sheet_ends(SAYS_DONE);
+    uint32_t n = atomic_load(&s_sheet_n);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(KODE_COMPASS_RESULT_MS, s_sheet[n - 1U].at_ms - s_sheet[n - 2U].at_ms);
+    TEST_ASSERT_LESS_THAN_UINT32(KODE_COMPASS_WHY_MS, s_sheet[n - 1U].at_ms - s_sheet[n - 2U].at_ms);
 
     compass_case(SCRIPT_FAILS);
 
     TEST_ASSERT_FALSE(compass_run());
-    TEST_ASSERT_TRUE(seen_wait(3U));
-    sheet_ends("Try again");
-    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(KODE_COMPASS_RESULT_MS, s_sheet[2].at_ms - s_sheet[1].at_ms);
+    sheet_wait();
+    sheet_ends(SAYS_AGAIN);
+    n = atomic_load(&s_sheet_n);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(KODE_COMPASS_WHY_MS, s_sheet[n - 1U].at_ms - s_sheet[n - 2U].at_ms);
 }
 
 /**
@@ -2304,7 +2403,7 @@ TEST_CASE("a calibration whose last words found the screen busy keeps its answer
     TEST_ASSERT_TRUE(compass_run());
     TEST_ASSERT_EQUAL_STRING("", kode_error());
     TEST_ASSERT_EQUAL_UINT32(1U, s_stores);
-    TEST_ASSERT_TRUE(gate_open(2U + 3U + s_held_n));
+    TEST_ASSERT_TRUE(gate_open(2U + FULL_SHOWN + s_held_n));
 
     compass_case(SCRIPT_FULL);
     TEST_ASSERT_TRUE(kode_screen_new("Busy"));
@@ -2313,7 +2412,7 @@ TEST_CASE("a calibration whose last words found the screen busy keeps its answer
 
     TEST_ASSERT_FALSE(compass_run());
     TEST_ASSERT_EQUAL_STRING("magnetometer: the calibration could not be stored", kode_error());
-    TEST_ASSERT_TRUE(gate_open(2U + 3U + s_held_n));
+    TEST_ASSERT_TRUE(gate_open(2U + FULL_SHOWN + s_held_n));
 }
 
 TEST_CASE("a field turned through a sphere stores its offset within the tolerance", "[kode_compass]")
@@ -2341,6 +2440,11 @@ TEST_CASE("a field turned only through a band about z fails after the time limit
     TEST_ASSERT_EQUAL_STRING("not enough directions were covered", kode_error());
     TEST_ASSERT_EQUAL_UINT32(0U, s_stores);
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(KODE_MAG_CALIBRATE_MS, kode_uptime_ms() - t0);
+    sheet_wait();
+    sheet_climbs();
+    sheet_ends(SAYS_MORE);
+    /* The time that passes is no progress while the spans do not agree. */
+    TEST_ASSERT_INT32_WITHIN(BAND_SHOWN_TOL, BAND_SHOWN, s_sheet[atomic_load(&s_sheet_n) - 2U].pct);
 }
 
 TEST_CASE("a sweep that leaves an axis flat fails after the time limit", "[kode_compass]")
@@ -2355,8 +2459,8 @@ TEST_CASE("a sweep that leaves an axis flat fails after the time limit", "[kode_
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(KODE_MAG_CALIBRATE_MS, kode_uptime_ms() - t0);
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(SWEEP_TIME_READS, s_reads);
     TEST_ASSERT_LESS_OR_EQUAL_UINT32(SWEEP_TIME_READS + SWEEP_SLACK, s_reads);
-    TEST_ASSERT_TRUE(seen_wait(3U));
-    sheet_ends("Try again");
+    sheet_wait();
+    sheet_ends(SAYS_MORE);
 }
 
 TEST_CASE("a field turned through a 60 degree cone about the diagonal is refused at the time limit", "[kode_compass]")
@@ -2371,6 +2475,9 @@ TEST_CASE("a field turned through a 60 degree cone about the diagonal is refused
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(KODE_MAG_CALIBRATE_MS, kode_uptime_ms() - t0);
     TEST_ASSERT_EQUAL_UINT32(0U, s_stores);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(kept, held(), "the readings' block was not given back");
+    sheet_wait();
+    sheet_climbs();
+    sheet_ends(SAYS_AWAY);
 }
 
 TEST_CASE("a field turned through the hemisphere about the diagonal stores its offset within a fifth of the field", "[kode_compass]")
@@ -2399,6 +2506,32 @@ TEST_CASE("a sweep whose spans settle before its readings are round keeps going 
     TEST_ASSERT_INT32_WITHIN(FIELD_TOL_MG, FIELD_OFF_Z, s_stored.offset_mg[2]);
 }
 
+TEST_CASE("a sweep that settles off one sphere asks for more turning, away from metal", "[kode_compass]")
+{
+    compass_case(SCRIPT_LATE);
+
+    TEST_ASSERT_TRUE(compass_run());
+    sheet_wait();
+    sheet_climbs();
+    sheet_ends(SAYS_DONE);
+
+    /* It asks for every direction until the spans have settled, and then for this alone. */
+    const uint32_t n     = atomic_load(&s_sheet_n);
+    uint32_t       first = 0U;
+
+    while ( (first < n) && (strcmp(SAYS_ASK, s_sheet[first].line) == 0) )
+    {
+        first++;
+    }
+    TEST_ASSERT_GREATER_THAN_UINT32(0U, first);
+    TEST_ASSERT_LESS_THAN_UINT32(n - 2U, first);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(KODE_COMPASS_SETTLE_MS, s_sheet[first].at_ms - s_sheet[0].at_ms);
+    for ( uint32_t i = first; (i + 2U) < n; i++ )
+    {
+        TEST_ASSERT_EQUAL_STRING(SAYS_KEEP, s_sheet[i].line);
+    }
+}
+
 TEST_CASE("one stray reading does not fail a sweep through a sphere", "[kode_compass]")
 {
     compass_case(SCRIPT_STRAY);
@@ -2421,8 +2554,8 @@ TEST_CASE("a calibration with no memory for its readings fails and reads nothing
     TEST_ASSERT_EQUAL_STRING("no memory for the calibration", kode_error());
     TEST_ASSERT_EQUAL_UINT32(0U, s_reads);
     TEST_ASSERT_EQUAL_UINT32(0U, s_stores);
-    TEST_ASSERT_TRUE(seen_wait(3U));
-    sheet_ends("Try again");
+    sheet_wait();
+    sheet_ends(SAYS_AGAIN);
 }
 
 TEST_CASE("a reading that fails ends the calibration with its reason", "[kode_compass]")
@@ -2443,6 +2576,8 @@ TEST_CASE("a store that fails ends the calibration with its reason", "[kode_comp
     TEST_ASSERT_FALSE(compass_run());
     TEST_ASSERT_EQUAL_STRING("magnetometer: the calibration could not be stored", kode_error());
     TEST_ASSERT_EQUAL_UINT32(1U, s_stores);
+    sheet_wait();
+    sheet_ends(SAYS_AGAIN);
 }
 
 TEST_CASE("a field too strong to correct is not stored", "[kode_compass]")
@@ -2452,6 +2587,8 @@ TEST_CASE("a field too strong to correct is not stored", "[kode_compass]")
     TEST_ASSERT_FALSE(compass_run());
     TEST_ASSERT_EQUAL_STRING("the field is too strong to calibrate", kode_error());
     TEST_ASSERT_EQUAL_UINT32(0U, s_stores);
+    sheet_wait();
+    sheet_ends(SAYS_AGAIN);
 }
 
 /* ---- The screen's brightness ---------------------------------------------------- */
