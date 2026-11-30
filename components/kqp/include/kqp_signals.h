@@ -1347,8 +1347,7 @@ enum KodeSignals {
                                  *   owns neither the filesystem nor the
                                  *   current directory.                    */
     AUDIO_PLAY_REQ_SIG,         /**< AO_Audio: play the frames in an
-                                 *   AudioBufEvt, then wake the blocked
-                                 *   waiter or answer the asking AO.        */
+                                 *   AudioBufEvt, then answer the asking AO. */
     AUDIO_DONE_SIG,             /**< Answers kode_sys_audio_play(), to the
                                  *   asking AO once the sound was heard or
                                  *   refused (AudioDoneEvt) - the only end
@@ -1356,27 +1355,40 @@ enum KodeSignals {
                                  *   for, since it may not sleep on the
                                  *   semaphore AudioBufEvt carries.         */
     AUDIO_REC_REQ_SIG,          /**< AO_Audio: fill an AudioBufEvt's buffer
-                                 *   and wake the waiter. Same contract.    */
+                                 *   and answer the asking AO.              */
     AUDIO_REC_RSP_SIG,          /**< Answers kode_sys_audio_record(), to the
                                  *   asking AO (AudioDoneEvt, @c frames
                                  *   recorded).                             */
-    AUDIO_STREAM_OPEN_REQ_SIG,  /**< AO_Audio: open the stream and wake the
-                                 *   waiter once it is playing (AudioBufEvt,
-                                 *   no buffer). Same contract.             */
+    AUDIO_STREAM_OPEN_REQ_SIG,  /**< AO_Audio: open the stream, then wake the
+                                 *   waiter or answer the asking AO once it
+                                 *   is playing (AudioBufEvt, no buffer).   */
     AUDIO_STREAM_OPEN_RSP_SIG,  /**< Answers kode_sys_audio_stream_open(), to
                                  *   the asking AO (AudioDoneEvt).          */
-    AUDIO_STREAM_CLOSE_REQ_SIG, /**< AO_Audio: end the stream and wake the
-                                 *   waiter once what it held has been
-                                 *   heard (AudioBufEvt, no buffer). Same
-                                 *   contract.                              */
+    AUDIO_STREAM_CLOSE_REQ_SIG, /**< AO_Audio: end the stream, then wake the
+                                 *   waiter or answer the asking AO once what
+                                 *   it held has been heard (AudioBufEvt, no
+                                 *   buffer).                               */
     AUDIO_STREAM_CLOSE_RSP_SIG, /**< Answers kode_sys_audio_stream_close(), to
                                  *   the asking AO (AudioDoneEvt).          */
-    AUDIO_REC_STOP_REQ_SIG,     /**< AO_Audio: end the samples recording in
-                                 *   flight at its next block, or at the
-                                 *   first one if its job is not submitted
-                                 *   yet. Ignored when none runs, and for a
-                                 *   file recording. A static event, one
-                                 *   queued at a time, no payload.          */
+    AUDIO_MIC_OPEN_REQ_SIG,     /**< AO_Audio: open the microphone's reader,
+                                 *   then wake the waiter or answer the
+                                 *   asking AO once it records (AudioBufEvt,
+                                 *   no buffer).                            */
+    AUDIO_MIC_OPEN_RSP_SIG,     /**< Answers kode_sys_audio_mic_open(), to
+                                 *   the asking AO (AudioDoneEvt).          */
+    AUDIO_MIC_CLOSE_REQ_SIG,    /**< AO_Audio: end the reader's recording, then
+                                 *   wake the waiter or answer the asking AO
+                                 *   once the codec is free (AudioBufEvt, no
+                                 *   buffer).                               */
+    AUDIO_MIC_CLOSE_RSP_SIG,    /**< Answers kode_sys_audio_mic_close(), to
+                                 *   the asking AO (AudioDoneEvt).          */
+    AUDIO_REC_STOP_REQ_SIG,     /**< AO_Audio: end the samples recording or
+                                 *   the reader's at its next block, or at
+                                 *   the first one if its job is not
+                                 *   submitted yet. Ignored when none runs,
+                                 *   and for a file recording. A static
+                                 *   event, one queued at a time, no
+                                 *   payload.                               */
     AUDIO_SETTING_REQ_SIG,      /**< AO_Audio: write the latest volume, mic
                                  *   gain or mute value (AudioSettingReqEvt).
                                  *   One queued per setting. Answered with
@@ -6587,29 +6599,26 @@ typedef struct {
  * has no size ceiling - unlike the facade's file calls, which are bounded to
  * a few kilobytes on purpose and say so.
  *
- * The waiter fields are optional. The console posts with none of them and
- * closes on the published AudioFileRspEvt; a task posts with them and sleeps.
+ * The console posts with no @c who and closes on the published
+ * AudioFileRspEvt; an Active Object is posted its own.
  */
 typedef struct {
     QEvt        super;
     char        path[KODE_PATH_MAX];
     uint32_t    ms;     /**< How long to record.                           */
-    uint32_t   *rc;     /**< Where the outcome goes. May be NULL.          */
-    uint32_t   *bytes;  /**< How long the file is. May be NULL.            */
-    khal_sem_t  done;   /**< Signalled when it is over. May be NULL.       */
-    uint32_t    gen;
-    uint32_t   *ack;
-    QActive    *who;    /**< The AO @c rsp is posted to; NULL for a waiter. */
+    QActive    *who;    /**< The AO @c rsp is posted to; NULL to publish it. */
     AudioFileRspEvt *rsp; /**< Its answer, taken with the request.        */
 } AudioFileReqEvt;
 
 /**
- * @brief How a play, a recording or the stream's open or close ended.
+ * @brief How a play, a recording, or the open or close of the stream or of
+ *        the microphone's reader ended.
  *
- * The answer kode_sys's play, recording and stream requests get, posted to
- * the asking AO under AUDIO_DONE_SIG, AUDIO_REC_RSP_SIG,
- * AUDIO_STREAM_OPEN_RSP_SIG and AUDIO_STREAM_CLOSE_RSP_SIG. Exactly one goes
- * out per request, whichever way it ended: the samples ran out, the worker
+ * The answer kode_sys's play, recording, stream and reader requests get,
+ * posted to the asking AO under AUDIO_DONE_SIG, AUDIO_REC_RSP_SIG,
+ * AUDIO_STREAM_OPEN_RSP_SIG, AUDIO_STREAM_CLOSE_RSP_SIG,
+ * AUDIO_MIC_OPEN_RSP_SIG and AUDIO_MIC_CLOSE_RSP_SIG. Exactly one goes out
+ * per request, whichever way it ended: the samples ran out, the worker
  * failed, its guard fired, or the codec was busy and the request was refused
  * before it ever started.
  */
@@ -6622,12 +6631,14 @@ typedef struct {
 /**
  * @brief Play or record a whole sound (AUDIO_PLAY_REQ_SIG, AUDIO_REC_REQ_SIG),
  *        or open or close the stream (AUDIO_STREAM_OPEN_REQ_SIG,
- *        AUDIO_STREAM_CLOSE_REQ_SIG, with no buffer and no frames).
+ *        AUDIO_STREAM_CLOSE_REQ_SIG) or the microphone's reader
+ *        (AUDIO_MIC_OPEN_REQ_SIG, AUDIO_MIC_CLOSE_REQ_SIG), with no buffer
+ *        and no frames.
  *
  * The buffer belongs to the caller and outlives the request, which is safe
  * here for the one reason a pointer in an event is ever safe in kodeOS:
  * there is exactly one writer and nothing reads it until that writer is
- * done. The facade owns the only buffer these are ever posted with.
+ * done.
  *
  * @c gen and @c ack are IrCaptureEvt's arrangement, and for its reason: a
  * binary semaphore carries one token whoever left it, so a requester woken
@@ -6638,7 +6649,7 @@ typedef struct {
     QEvt        super;
     int16_t    *buf;    /**< Mono 16-bit frames at the board's rate.       */
     uint32_t    frames; /**< To play, or the most to record.               */
-    uint32_t   *got;    /**< Recording: how many arrived. May be NULL.     */
+    uint32_t   *got;    /**< The reader's open: its recording's number. May be NULL. */
     uint32_t   *rc;     /**< Where the outcome goes, as a kode_status_t.   */
     khal_sem_t  done;   /**< Signalled once @c rc and @c got are written.  */
     uint32_t    gen;    /**< The requester's tag for this request.         */

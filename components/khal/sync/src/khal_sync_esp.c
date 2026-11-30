@@ -32,6 +32,18 @@ void khal_mutex_lock(khal_mutex_t m)
     }
 }
 
+bool khal_mutex_lock_timeout(khal_mutex_t m, uint32_t ms)
+{
+    bool got = false;
+
+    if ( NULL != m )
+    {
+        /* cppcheck-suppress [misra-c2012-11.2,misra-c2012-11.5] ; the handle khal_mutex_create() made */
+        got = (xSemaphoreTake((SemaphoreHandle_t)m, pdMS_TO_TICKS(ms)) == pdTRUE);
+    }
+    return got;
+}
+
 void khal_mutex_unlock(khal_mutex_t m)
 {
     if ( NULL != m )

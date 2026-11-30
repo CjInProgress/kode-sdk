@@ -56,14 +56,8 @@
 /** @brief The name of the recorder's task. */
 #define AUDIO_REC_TASK_NAME "kode_rec"
 
-/** @brief Times a halt asks a recording to stop, one after another. */
-#define AUDIO_STOP_TRIES 4U
-
-/** @brief How long a halt waits for the recorder after each ask, ms. */
-#define AUDIO_STOP_WAIT_MS (KODE_AUDIO_BUSY_MS / AUDIO_STOP_TRIES)
-
-/** @brief The longest recording the extended layer holds, ms. */
-#define AUDIO_REC_MAX_MS (KODE_SYS_AUDIO_BUF_SECONDS * AUDIO_MS_PER_S)
+/** @brief The longest a recording waits for a chunk of it, ms. */
+#define AUDIO_READ_MS 3000U
 
 /** @brief Bytes of a RIFF tag. */
 #define AUDIO_RIFF_TAG_BYTES 4U
@@ -97,6 +91,15 @@
 
 /** @brief Bytes of one mono 16-bit frame. */
 #define AUDIO_FRAME_BYTES ((uint32_t)sizeof(int16_t))
+
+/** @brief The requests a piece of a recording to the card is written in. */
+#define AUDIO_PIECE_PARTS 4U
+
+/** @brief Frames of a piece: with the file's header it fills its parts. */
+#define AUDIO_PIECE_FRAMES (((AUDIO_PIECE_PARTS * KODE_SYS_FILE_READ_MAX) - KWAV_HEADER_BYTES) / AUDIO_FRAME_BYTES)
+
+/** @brief The most a file can be, bytes: the board's file sizes are signed and 32 bits. */
+#define AUDIO_FILE_MAX_BYTES 2147483647ULL
 
 /** @brief Channels of a stereo file. */
 #define AUDIO_STEREO 2U
@@ -137,16 +140,42 @@
 /** @brief What a write or a close with no stream fails with. */
 #define AUDIO_STREAM_NONE_TEXT "no stream is open"
 
+/** @brief What a call that found the app's own microphone in its way fails with. */
+#define AUDIO_MIC_BUSY_TEXT "audio is busy: the microphone is open"
+
+/** @brief What a read or a close with no microphone open fails with. */
+#define AUDIO_MIC_NONE_TEXT "the microphone is not open"
+
+/** @brief What a recording read KODE_AUDIO_MIC_LATE_MS late ends with. */
+#define AUDIO_MIC_LATE_TEXT "the recording ended: the microphone was not read for 5 s"
+
+/** @brief What a recording somebody else ended reads as. */
+#define AUDIO_MIC_ENDED_TEXT "the recording was ended"
+
+/** @brief What a recording another one took the place of reads as. */
+#define AUDIO_MIC_TAKEN_TEXT "another recording took the microphone"
+
+/** @brief What a recording whose file took longer to write than it lasted ends with. */
+#define AUDIO_SLOW_TEXT "the writing did not keep up"
+
+/** @brief What a record call with no buffer or no room fails with. */
+#define AUDIO_NO_ROOM_TEXT "no room to record into"
+
 /** @brief The idle time in seconds, for its text. */
 #define AUDIO_STREAM_IDLE_S ((uint32_t)KODE_AUDIO_STREAM_IDLE_MS / AUDIO_MS_PER_S)
 
 _Static_assert(KODE_AUDIO_TONE_HZ_MIN == KTONE_HZ_MIN, "the lowest tone is the board's");
 _Static_assert(KODE_AUDIO_STREAM_IDLE_MS == KODE_SYS_AUDIO_STREAM_IDLE_MS, "the stream's idle time is AO_Audio's");
 _Static_assert(KODE_SYS_AUDIO_CHANNELS_STEREO == 2U, "a stereo stream is two channels, as kode.h says");
+_Static_assert((KODE_AUDIO_MIC_LATE_MS * AUDIO_FRAMES_PER_MS) == KODE_SYS_AUDIO_MIC_FRAMES,
+               "the microphone's reader holds what kode.h says");
+_Static_assert(KODE_AUDIO_MIC_LATE_MS == (5U * AUDIO_MS_PER_S), "AUDIO_MIC_LATE_TEXT says 5 s");
 _Static_assert(KODE_AUDIO_TONE_HZ_MAX == KTONE_HZ_MAX, "the highest tone is the board's");
 _Static_assert((KODE_SYS_FILE_READ_MAX % AUDIO_FRAME_BYTES) == 0U, "a read window holds whole frames");
 _Static_assert(KODE_SYS_AUDIO_RATE_HZ == KWAV_RATE_HZ, "the stream and the WAV reader speak one rate");
-_Static_assert(KODE_AUDIO_RECORD_MAX_MS == AUDIO_REC_MAX_MS, "the longest recording is the extended layer's");
+_Static_assert((((uint64_t)KODE_AUDIO_RECORD_MAX_MS * AUDIO_FRAMES_PER_MS * AUDIO_FRAME_BYTES) + KWAV_HEADER_BYTES)
+                   <= AUDIO_FILE_MAX_BYTES,
+               "the longest recording is a file the card holds");
 _Static_assert((AUDIO_CHUNK_FRAMES * (uint32_t)sizeof(int16_t)) <= KODE_SYS_FILE_READ_MAX,
                "a chunk fits the window");
 
@@ -197,20 +226,33 @@ static atomic_bool s_sound_stop;
 /** @brief The app's own stream is open: from kode_audio_stream_open() to its close, or to the call that finds AO_Audio closed it. */
 static atomic_bool s_stream_running;
 
+/** @brief The number of the app's own microphone, from kode_audio_mic_open() to its close; 0: none. */
+static atomic_uint_least32_t s_mic_app;
+
 /** @brief The recording in memory: a WAV image, the header and then the frames as bytes. */
 typedef struct {
     uint8_t *image;  /**< KWAV_HEADER_BYTES and cap frames; NULL: none.  */
     uint32_t cap;    /**< Frames the image holds.                        */
+    uint32_t no;     /**< The recording's number.                        */
 } rec_t;
+
+/** @brief The number of the recording that runs, in the background or not; 0: none. */
+static atomic_uint_least32_t s_rec_now;
+
+/** @brief The number of the recording that is to end. */
+static atomic_uint_least32_t s_rec_stop;
+
+/** @brief A recording a call waits for keeps the audio turn. */
+static atomic_bool s_rec_turn;
+
+/** @brief A recording has been started, in the background or not, and the last one in the background had its memory. */
+static atomic_bool s_rec_any;
 
 /** @brief The recording; the caller sets it, under the audio lock, before the task starts, and the task alone uses it after. */
 static rec_t s_rec;
 
-/** @brief The recorder's task exists, from before it starts to its last statement. */
+/** @brief The recorder's task has not finished its recording, from before it starts. */
 static atomic_bool s_rec_running;
-
-/** @brief The recording is to end; set before the stop is posted. */
-static atomic_bool s_rec_stop;
 
 /** @brief Frames the recording brought, set when it ends. */
 static atomic_uint_least32_t s_rec_got;
@@ -229,6 +271,32 @@ static bool audio_lock_make(void)
 }
 
 /**
+ * @brief Wait for the audio lock, unless another task's recording keeps it.
+ *
+ * A play keeps it for as long as it sounds, and is waited for. A recording a
+ * call waits for can keep it for hours: past KODE_AUDIO_BUSY_MS of one, the
+ * wait is given up.
+ *
+ * @return true with the lock held; false with the error set.
+ */
+static bool turn_take(void)
+{
+    bool got  = false;
+    bool busy = false;
+
+    while ( !got && !busy )
+    {
+        got  = khal_mutex_lock_timeout(s_audio_lock, KODE_AUDIO_BUSY_MS);
+        busy = !got && atomic_load(&s_rec_turn);
+    }
+    if ( busy )
+    {
+        kode_err_set("%s", AUDIO_RECORDING_BUSY_TEXT);
+    }
+    return got;
+}
+
+/**
  * @brief The prologue of a public audio call: kode_enter(), then its turn.
  * @param name The public name of the call.
  * @return true when the call has its turn; false with the error set.
@@ -243,7 +311,7 @@ static bool audio_enter(const char *name)
         ok = khal_once_try(&lock_once, &audio_lock_make);
         if ( ok )
         {
-            khal_mutex_lock(s_audio_lock);
+            ok = turn_take();
         }
         else
         {
@@ -670,6 +738,144 @@ static bool stream_held(void)
 }
 
 /**
+ * @brief Whether the app's own microphone holds the codec.
+ *
+ * One whose recording ended by itself holds nothing, though its reader still
+ * takes what it held.
+ *
+ * @return true while kode_audio_mic_open()'s recording runs.
+ */
+static bool mic_held(void)
+{
+    return kode_block_audio_mic_is_open(atomic_load(&s_mic_app));
+}
+
+/**
+ * @brief Whether the app's own stream or microphone holds the codec; the error is set if so.
+ * @return true while one of them does.
+ */
+static bool opened_busy(void)
+{
+    bool busy = true;
+
+    if ( stream_held() )
+    {
+        kode_err_set("%s", AUDIO_STREAM_BUSY_TEXT);
+    }
+    else if ( mic_held() )
+    {
+        kode_err_set("%s", AUDIO_MIC_BUSY_TEXT);
+    }
+    else
+    {
+        busy = false;
+    }
+    return busy;
+}
+
+/**
+ * @brief What a microphone that could not be opened is called.
+ * @param rc The sys answer.
+ * @return The phrase; never NULL.
+ */
+static const char *mic_why(kode_status_t rc)
+{
+    const char *why = NULL;
+
+    switch ( rc )
+    {
+    case KODE_DENIED:
+        why = AUDIO_BUSY_TEXT;
+        break;
+    case KODE_TIMEOUT:
+        why = AUDIO_MIC_DEAF_TEXT;
+        break;
+    case KODE_NO_RESOURCES:
+        why = kode_file_why(rc);
+        break;
+    default:
+        why = AUDIO_MIC_FAIL_TEXT;
+        break;
+    }
+    return why;
+}
+
+/**
+ * @brief What ended a recording that was being read.
+ * @param rc What the read answered.
+ * @return The phrase; never NULL.
+ */
+static const char *mic_end_why(kode_status_t rc)
+{
+    const char *why = NULL;
+
+    switch ( rc )
+    {
+    case KODE_DENIED:
+        why = AUDIO_MIC_ENDED_TEXT;
+        break;
+    case KODE_TIMEOUT:
+        why = AUDIO_MIC_DEAF_TEXT;
+        break;
+    case KODE_NO_RESOURCES:
+        why = AUDIO_MIC_LATE_TEXT;
+        break;
+    case KODE_ERROR:
+        why = AUDIO_MIC_TAKEN_TEXT;
+        break;
+    default:
+        why = AUDIO_MIC_FAIL_TEXT;
+        break;
+    }
+    return why;
+}
+
+/** @brief Whether the recording with this number was asked to end; 0, the number of none, never was. */
+static bool rec_stopped(uint32_t no)
+{
+    return (0U != no) && (atomic_load(&s_rec_stop) == no);
+}
+
+/** @brief What one try of opening the microphone carries. */
+typedef struct {
+    uint32_t      no;  /**< The recording it is for, whose stop ends the wait; 0: none. */
+    uint32_t      id;  /**< The microphone's number.                                    */
+    kode_status_t rc;  /**< The last answer.                                            */
+} mic_try_t;
+
+/** @brief One try of opening the microphone: true unless another task holds the codec; a stop ends the wait. */
+static bool mic_attempt(void *ctx)
+{
+    /* cppcheck-suppress misra-c2012-11.5 ; the context is the mic_try_t the caller passed */
+    mic_try_t *const t = (mic_try_t *)ctx;
+
+    t->rc = KODE_DENIED;
+    if ( !rec_stopped(t->no) )
+    {
+        t->rc = kode_block_audio_mic_open(&t->id);
+    }
+    return (KODE_DENIED != t->rc) || rec_stopped(t->no);
+}
+
+/**
+ * @brief Open the app's microphone, waiting its turn.
+ * @param id Out: its recording's number.
+ * @return true when it records; false with the error set.
+ */
+static bool mic_begin(uint32_t *id)
+{
+    mic_try_t t = { 0U, 0U, KODE_ERROR };
+
+    (void)kode_retry(&mic_attempt, &t, KODE_AUDIO_BUSY_MS);
+    *id = t.id;
+    if ( KODE_OK != t.rc )
+    {
+        kode_err_set("%s", mic_why(t.rc));
+    }
+    return KODE_OK == t.rc;
+}
+
+/**
  * @brief A sound has its stream: clear the stop and say it sounds.
  * @param running The flag of the kind of sound.
  */
@@ -715,9 +921,9 @@ bool kode_audio_play(const char *path)
         {
             kode_err_set("%s", AUDIO_RECORDING_BUSY_TEXT);
         }
-        else if ( stream_held() )
+        else if ( opened_busy() )
         {
-            kode_err_set("%s", AUDIO_STREAM_BUSY_TEXT);
+            /* The error is set. */
         }
         else
         {
@@ -758,9 +964,9 @@ bool kode_audio_play_start(const char *path)
         {
             kode_err_set("%s", AUDIO_RECORDING_BUSY_TEXT);
         }
-        else if ( stream_held() )
+        else if ( opened_busy() )
         {
-            kode_err_set("%s", AUDIO_STREAM_BUSY_TEXT);
+            /* The error is set. */
         }
         else if ( !sound_halt() )
         {
@@ -904,9 +1110,9 @@ bool kode_audio_tone(uint16_t hz, uint32_t ms)
         {
             kode_err_set("%s", AUDIO_RECORDING_BUSY_TEXT);
         }
-        else if ( stream_held() )
+        else if ( opened_busy() )
         {
-            kode_err_set("%s", AUDIO_STREAM_BUSY_TEXT);
+            /* The error is set. */
         }
         else
         {
@@ -936,9 +1142,9 @@ bool kode_audio_play_samples(const int16_t *samples, uint32_t count)
         {
             kode_err_set("%s", AUDIO_RECORDING_BUSY_TEXT);
         }
-        else if ( stream_held() )
+        else if ( opened_busy() )
         {
-            kode_err_set("%s", AUDIO_STREAM_BUSY_TEXT);
+            /* The error is set. */
         }
         else if ( stream_begin(KODE_SYS_AUDIO_CHANNELS_MONO) )
         {
@@ -1165,76 +1371,361 @@ static bool rec_length_ok(uint32_t ms)
 }
 
 /**
- * @brief What a failed recording of samples is called; the codec's answer.
- * @param rc The sys answer.
- * @return The phrase; never NULL.
+ * @brief Turn the frames in the image into little-endian bytes, in place.
+ * @param image The recording's image.
+ * @param frames How many frames follow its header.
  */
-static const char *mic_why(kode_status_t rc)
+static void rec_pack(uint8_t *image, uint32_t frames)
 {
-    const char *why = NULL;
+    /* cppcheck-suppress misra-c2012-11.3 ; the image holds 16-bit samples after its header */
+    const int16_t *const samples = (const int16_t *)&image[KWAV_HEADER_BYTES];
 
-    switch ( rc )
+    for ( uint32_t i = 0U; i < frames; i++ )
     {
-    case KODE_DENIED:
-        why = AUDIO_BUSY_TEXT;
-        break;
-    case KODE_TIMEOUT:
-        why = AUDIO_MIC_DEAF_TEXT;
-        break;
-    case KODE_NO_RESOURCES:
-        why = kode_file_why(rc);
-        break;
-    default:
-        why = AUDIO_MIC_FAIL_TEXT;
-        break;
+        const uint16_t value = (uint16_t)samples[i];
+        uint8_t *const out   = &image[KWAV_HEADER_BYTES + (i * AUDIO_FRAME_BYTES)];
+
+        out[0] = (uint8_t)(value & AUDIO_BYTE_MASK);
+        out[1] = (uint8_t)(value >> AUDIO_BYTE_BITS);
     }
-    return why;
 }
 
 /**
- * @brief What a failed recording to a file is called.
- *
- * The sys call answers KODE_DENIED for a held codec and for a medium that
- * refuses the file alike; both read as busy.
- *
- * @param rc The sys answer.
- * @return The phrase; never NULL.
+ * @brief An image for @p frames frames, from PSRAM.
+ * @param frames How many it holds.
+ * @return The header's room and the frames'; NULL with the error set if PSRAM has none to give.
  */
-static const char *rec_file_why(kode_status_t rc)
+static uint8_t *rec_image(uint32_t frames)
 {
-    const char *why = NULL;
+    const size_t bytes = (size_t)KWAV_HEADER_BYTES + ((size_t)frames * AUDIO_FRAME_BYTES);
+    uint8_t     *image = NULL;
 
-    switch ( rc )
+    /* cppcheck-suppress misra-c2012-11.5 ; the allocator returns void *; the block holds bytes */
+    image = (uint8_t *)khal_alloc_psram(sizeof(void *), bytes);
+    if ( NULL == image )
     {
-    case KODE_DENIED:
-        why = AUDIO_BUSY_TEXT;
-        break;
-    case KODE_TIMEOUT:
-        why = AUDIO_MIC_DEAF_TEXT;
-        break;
-    default:
-        why = kode_file_why(rc);
-        break;
+        kode_err_set("%s", kode_file_why(KODE_NO_RESOURCES));
     }
-    return why;
+    return image;
 }
 
-/** @brief What one try of recording to a file carries. */
+/** @brief A recording being read from the microphone. */
 typedef struct {
-    const char   *vol;    /**< The volume path.        */
-    uint32_t      ms;     /**< The length asked for.   */
-    uint32_t      bytes;  /**< The file's length.      */
-    kode_status_t rc;     /**< The last answer.        */
-} rec_file_try_t;
+    uint32_t      no;    /**< Its number, which a stop names.                                 */
+    uint32_t      id;    /**< The microphone's number; 0: it was not opened.                  */
+    bool          bg;    /**< The recorder's task reads it, and says itself when it is over.  */
+    bool          over;  /**< Nothing more of it comes.                                       */
+    kode_status_t rc;    /**< What ended it if it failed; KODE_OK: it did not, a stop included. */
+} take_t;
 
-/** @brief One try of recording to a file: true unless another task holds the codec. */
-static bool rec_file_attempt(void *ctx)
+/** @brief A recording's number: never 0, and never the last one's. The caller holds the audio lock. */
+static uint32_t rec_number(void)
 {
-    /* cppcheck-suppress misra-c2012-11.5 ; the context is the rec_file_try_t kode_audio_record_file() passed */
-    rec_file_try_t *const t = (rec_file_try_t *)ctx;
+    static uint32_t s_rec_serial;  /* the last number given */
 
-    t->rc = kode_block_audio_record_file(t->vol, t->ms, &t->bytes);
-    return KODE_DENIED != t->rc;
+    s_rec_serial++;
+    if ( 0U == s_rec_serial )
+    {
+        s_rec_serial = 1U;
+    }
+    return s_rec_serial;
+}
+
+/**
+ * @brief The recording is over: a stop does not wait for it any more.
+ * @param no Its number; the recording that runs, if it is another, is left alone.
+ */
+static void rec_over(uint32_t no)
+{
+    uint_least32_t mine = no;
+
+    (void)atomic_compare_exchange_strong(&s_rec_now, &mine, 0U);
+}
+
+/**
+ * @brief Open the recording's microphone, waiting its turn.
+ *
+ * A stop ends the wait, and the recording with it: nothing of it comes.
+ *
+ * @param t The recording, its number set.
+ * @return true unless it could not be opened, with @c rc saying why.
+ */
+static bool take_open(take_t *t)
+{
+    mic_try_t m = { t->no, 0U, KODE_ERROR };
+
+    (void)kode_retry(&mic_attempt, &m, KODE_AUDIO_BUSY_MS);
+    t->id   = m.id;
+    t->rc   = m.rc;
+    t->over = (KODE_OK != m.rc);
+    if ( (KODE_DENIED == m.rc) && rec_stopped(t->no) )
+    {
+        t->rc = KODE_OK;
+    }
+    return KODE_OK == t->rc;
+}
+
+/**
+ * @brief Close the recording's microphone; what it held can still be read. Closed already, it does nothing.
+ *
+ * With no event to ask with it records on, and the next call closes it.
+ *
+ * @param t The recording. One a call waits for is over for a stop once it is closed.
+ */
+static void take_close(const take_t *t)
+{
+    if ( (kode_block_audio_mic_close(t->id) != KODE_NO_RESOURCES) && !t->bg )
+    {
+        rec_over(t->no);
+    }
+}
+
+/**
+ * @brief Read @p want frames of the recording, a chunk at a time, until they are in or it ends.
+ *
+ * A stop closes the microphone, and the frames it held are read as the rest.
+ *
+ * @param t      The recording.
+ * @param frames Where they go.
+ * @param want   How many.
+ * @return How many came.
+ */
+static uint32_t take_frames(take_t *t, int16_t *frames, uint32_t want)
+{
+    uint32_t have = 0U;
+
+    while ( !t->over && (have < want) )
+    {
+        uint32_t      n   = want - have;
+        size_t        got = 0U;
+        kode_status_t rc  = KODE_ERROR;
+
+        if ( AUDIO_CHUNK_FRAMES < n )
+        {
+            n = AUDIO_CHUNK_FRAMES;
+        }
+        if ( rec_stopped(t->no) )
+        {
+            take_close(t);
+        }
+        rc = kode_block_audio_mic_read(t->id, &frames[have], n, AUDIO_READ_MS, &got);
+        have += (uint32_t)got;
+        t->over = (KODE_OK != rc);
+        if ( (KODE_OK != rc) && (KODE_DENIED != rc) )
+        {
+            t->rc = rc;
+        }
+    }
+    return have;
+}
+
+/**
+ * @brief End a recording a call waits for: no stop and no turn waits for it any more.
+ * @param t The recording.
+ */
+static void rec_end(const take_t *t)
+{
+    rec_over(t->no);
+    atomic_store(&s_rec_turn, false);
+}
+
+/**
+ * @brief Begin a recording a call waits for: a stop finds it from here, also while its microphone opens.
+ * @param t The recording.
+ * @return true when it began, until rec_end(); false with the error set.
+ */
+static bool rec_begin(take_t *t)
+{
+    bool ok = false;
+
+    t->no = rec_number();
+    atomic_store(&s_rec_turn, true);
+    atomic_store(&s_rec_now, t->no);
+    ok = take_open(t);
+    if ( ok )
+    {
+        atomic_store(&s_rec_any, true);
+    }
+    else
+    {
+        rec_end(t);
+        kode_err_set("%s", mic_why(t->rc));
+    }
+    return ok;
+}
+
+/** @brief A recording to a file. */
+typedef struct {
+    const char   *user;   /**< The path as typed, for the errors.              */
+    const char   *vol;    /**< The volume path.                                */
+    uint8_t      *image;  /**< The header's room and cap frames.               */
+    uint32_t      cap;    /**< Frames a piece holds.                           */
+    uint32_t      want;   /**< Frames asked for.                               */
+    uint32_t      kept;   /**< Frames the file holds and its header says.      */
+    take_t        take;   /**< The recording.                                  */
+} rec_file_t;
+
+/**
+ * @brief Say why a recording to a file ended before its time, and how much of it there is.
+ * @param r   The recording.
+ * @param why The reason.
+ */
+static void rec_file_cut(const rec_file_t *r, const char *why)
+{
+    kode_err_set("%s: %" PRIu32 " of %" PRIu32 " ms kept: %s", r->user, r->kept / AUDIO_FRAMES_PER_MS,
+                 r->want / AUDIO_FRAMES_PER_MS, why);
+}
+
+/**
+ * @brief Write the image's first @p n frames to the file, and then make its header say so.
+ *
+ * The first piece makes the file, with a header that says nothing follows; a
+ * later one goes after what is there. The header is written again once the
+ * frames are in, so it never says more than the file holds.
+ *
+ * @param r The recording.
+ * @param n How many frames, above 0.
+ * @return true when the file holds them; false with the error set.
+ */
+static bool rec_file_piece(rec_file_t *r, uint32_t n)
+{
+    const bool    first = (0U == r->kept);
+    uint32_t      from  = KWAV_HEADER_BYTES;
+    uint32_t      done  = 0U;
+    kode_status_t rc    = KODE_OK;
+
+    rec_pack(r->image, n);
+    if ( first )
+    {
+        from = 0U;
+        (void)kwav_build(0U, r->image, KWAV_HEADER_BYTES);
+    }
+    rc = kode_file_put_vol(r->user, r->vol, &r->image[from],
+                           (KWAV_HEADER_BYTES - from) + (n * AUDIO_FRAME_BYTES), !first, &done);
+    if ( (KWAV_HEADER_BYTES - from) < done )
+    {
+        const uint32_t in = (done - (KWAV_HEADER_BYTES - from)) / AUDIO_FRAME_BYTES;
+        uint8_t        head[KWAV_HEADER_BYTES];
+
+        (void)kwav_build(r->kept + in, head, sizeof(head));
+        const kode_status_t patched = kode_file_put_start(r->vol, head, sizeof(head));
+
+        if ( KODE_OK == patched )
+        {
+            r->kept += in;
+        }
+        else if ( KODE_OK == rc )
+        {
+            rc = patched;
+            kode_err_set("%s: %s", r->user, kode_file_why(rc));
+        }
+        else
+        {
+            /* What stopped the frames is the reason. */
+        }
+    }
+    if ( (KODE_OK != rc) && (0U < r->kept) )
+    {
+        rec_file_cut(r, kode_file_why(rc));
+    }
+    return KODE_OK == rc;
+}
+
+/**
+ * @brief Record into the file until it holds what was asked, the recording ends or it is stopped.
+ *
+ * The microphone is closed before the last piece is written: the codec is
+ * free while the volume works.
+ *
+ * @param r The recording, its microphone open.
+ * @return true when the file holds what was recorded; false with the error set.
+ */
+static bool rec_file_run(rec_file_t *r)
+{
+    /* cppcheck-suppress misra-c2012-11.3 ; the image holds 16-bit samples after its header */
+    int16_t *const samples = (int16_t *)&r->image[KWAV_HEADER_BYTES];
+    uint32_t       taken   = 0U;
+    bool           last    = false;
+    bool           ok      = true;
+
+    while ( ok && !last )
+    {
+        uint32_t n = r->want - taken;
+
+        if ( r->cap < n )
+        {
+            n = r->cap;
+        }
+        const uint32_t got = take_frames(&r->take, samples, n);
+
+        taken += got;
+        last = r->take.over || (taken >= r->want);
+        if ( last )
+        {
+            take_close(&r->take);
+        }
+        ok = (0U == got) || rec_file_piece(r, got);
+    }
+    take_close(&r->take);
+    if ( ok && (KODE_OK != r->take.rc) )
+    {
+        const char *why = mic_end_why(r->take.rc);
+
+        if ( 0U == r->kept )
+        {
+            kode_err_set("%s", why);
+        }
+        else
+        {
+            if ( (KODE_NO_RESOURCES == r->take.rc) && (r->cap < r->want) )
+            {
+                why = AUDIO_SLOW_TEXT;
+            }
+            rec_file_cut(r, why);
+        }
+        ok = false;
+    }
+    else if ( ok && (0U == r->kept) )
+    {
+        kode_err_set("%s", AUDIO_NOTHING_TEXT);
+        ok = false;
+    }
+    else
+    {
+        /* All of it is there, or the error is set. */
+    }
+    return ok;
+}
+
+/**
+ * @brief Record @p ms into the file at @p vol.
+ *
+ * To the card, a piece at a time. To the flash, all of it in memory first: a
+ * write there loses sound of a recording.
+ *
+ * @param user The path as typed.
+ * @param vol  Its volume path.
+ * @param ms   The length, valid.
+ * @return true when the file holds what was recorded; false with the error set.
+ */
+static bool rec_file(const char *user, const char *vol, uint32_t ms)
+{
+    rec_file_t r  = { user, vol, NULL, AUDIO_PIECE_FRAMES, ms * AUDIO_FRAMES_PER_MS, 0U,
+                      { 0U, 0U, false, false, KODE_OK } };
+    bool       ok = false;
+
+    if ( kode_file_on_flash(vol) || (r.want < r.cap) )
+    {
+        r.cap = r.want;
+    }
+    r.image = rec_image(r.cap);
+    if ( (NULL != r.image) && rec_begin(&r.take) )
+    {
+        ok = rec_file_run(&r);
+        rec_end(&r.take);
+    }
+    khal_free(r.image);
+    return ok;
 }
 
 bool kode_audio_record_file(const char *path, uint32_t ms)
@@ -1257,27 +1748,13 @@ bool kode_audio_record_file(const char *path, uint32_t ms)
         {
             kode_err_set("%s", AUDIO_PLAYING_TEXT);
         }
-        else if ( stream_held() )
+        else if ( opened_busy() )
         {
-            kode_err_set("%s", AUDIO_STREAM_BUSY_TEXT);
+            /* The error is set. */
         }
         else if ( kode_file_path(path, vol, sizeof(vol)) )
         {
-            rec_file_try_t t = { vol, ms, 0U, KODE_ERROR };
-
-            (void)kode_retry(&rec_file_attempt, &t, KODE_AUDIO_BUSY_MS);
-            if ( KODE_OK == t.rc )
-            {
-                saved = true;
-            }
-            else if ( (KODE_DENIED == t.rc) || (KODE_TIMEOUT == t.rc) )
-            {
-                kode_err_set("%s", rec_file_why(t.rc));
-            }
-            else
-            {
-                kode_err_set("%s: %s", path, rec_file_why(t.rc));
-            }
+            saved = rec_file(path, vol, ms);
         }
         else
         {
@@ -1288,37 +1765,42 @@ bool kode_audio_record_file(const char *path, uint32_t ms)
     return saved;
 }
 
-/** @brief What a record call with no buffer or no room fails with. */
-#define AUDIO_NO_ROOM_TEXT "no room to record into"
-
-/** @brief What one try of recording into the caller's buffer carries. */
-typedef struct {
-    int16_t      *buf;  /**< Where the frames go.        */
-    uint32_t      cap;  /**< Its room, in frames.        */
-    uint32_t      ms;   /**< The length asked for.       */
-    size_t        got;  /**< Frames the try brought.     */
-    kode_status_t rc;   /**< The last answer.            */
-} rec_samples_try_t;
-
-/** @brief One try of recording into the caller's buffer: true unless another task holds the codec. */
-static bool rec_samples_attempt(void *ctx)
+/**
+ * @brief Record @p want frames into the caller's buffer.
+ * @param buf    Where they go.
+ * @param want   How many.
+ * @param frames Out: how many came; left alone on a failure.
+ * @return true when the recording did not fail; false with the error set.
+ */
+static bool rec_samples(int16_t *buf, uint32_t want, uint32_t *frames)
 {
-    /* cppcheck-suppress misra-c2012-11.5 ; the context is the rec_samples_try_t kode_audio_record_samples() passed */
-    rec_samples_try_t *const t = (rec_samples_try_t *)ctx;
+    take_t t  = { 0U, 0U, false, false, KODE_OK };
+    bool   ok = false;
 
-    t->got = 0U;
-    t->rc  = kode_block_audio_record_samples(t->buf, (size_t)t->cap, &t->got, t->ms);
-    return KODE_DENIED != t->rc;
+    if ( rec_begin(&t) )
+    {
+        const uint32_t got = take_frames(&t, buf, want);
+
+        take_close(&t);
+        if ( KODE_OK == t.rc )
+        {
+            *frames = got;
+            ok      = true;
+        }
+        else
+        {
+            kode_err_set("%s", mic_end_why(t.rc));
+        }
+        rec_end(&t);
+    }
+    return ok;
 }
 
 bool kode_audio_record_samples(int16_t *buf, uint32_t cap, uint32_t ms, uint32_t *frames)
 {
-    bool recorded = false;
+    bool     recorded = false;
+    uint32_t got      = 0U;
 
-    if ( NULL != frames )
-    {
-        *frames = 0U;
-    }
     if ( audio_enter("kode_audio_record_samples") )
     {
         if ( (NULL == buf) || (0U == cap) )
@@ -1337,73 +1819,27 @@ bool kode_audio_record_samples(int16_t *buf, uint32_t cap, uint32_t ms, uint32_t
         {
             kode_err_set("%s", AUDIO_PLAYING_TEXT);
         }
-        else if ( stream_held() )
+        else if ( opened_busy() )
         {
-            kode_err_set("%s", AUDIO_STREAM_BUSY_TEXT);
+            /* The error is set. */
         }
         else
         {
-            rec_samples_try_t t = { buf, cap, ms, 0U, KODE_ERROR };
+            uint32_t want = ms * AUDIO_FRAMES_PER_MS;
 
-            (void)kode_retry(&rec_samples_attempt, &t, KODE_AUDIO_BUSY_MS);
-            if ( KODE_OK == t.rc )
+            if ( cap < want )
             {
-                recorded = true;
-                if ( NULL != frames )
-                {
-                    *frames = (uint32_t)t.got;
-                }
+                want = cap;
             }
-            else
-            {
-                kode_err_set("%s", mic_why(t.rc));
-            }
+            recorded = rec_samples(buf, want, &got);
         }
         audio_leave();
     }
+    if ( NULL != frames )
+    {
+        *frames = got;
+    }
     return recorded;
-}
-
-/**
- * @brief Turn the frames in the image into little-endian bytes, in place.
- * @param image The recording's image.
- * @param frames How many frames follow its header.
- */
-static void rec_pack(uint8_t *image, uint32_t frames)
-{
-    /* cppcheck-suppress misra-c2012-11.3 ; the image holds 16-bit samples after its header */
-    const int16_t *const samples = (const int16_t *)&image[KWAV_HEADER_BYTES];
-
-    for ( uint32_t i = 0U; i < frames; i++ )
-    {
-        const uint16_t value = (uint16_t)samples[i];
-        uint8_t *const out   = &image[KWAV_HEADER_BYTES + (i * AUDIO_FRAME_BYTES)];
-
-        out[0] = (uint8_t)(value & AUDIO_BYTE_MASK);
-        out[1] = (uint8_t)(value >> AUDIO_BYTE_BITS);
-    }
-}
-
-/** @brief What one try of the recorder carries. */
-typedef struct {
-    int16_t      *samples;  /**< Where the frames go.        */
-    size_t        got;      /**< Frames the try brought.     */
-    kode_status_t rc;       /**< The last answer.            */
-} rec_try_t;
-
-/** @brief One try of recording: done unless another task holds the codec; a stop ends the wait. */
-static bool rec_attempt(void *ctx)
-{
-    /* cppcheck-suppress misra-c2012-11.5 ; the context is the rec_try_t rec_task() passed */
-    rec_try_t *const t = (rec_try_t *)ctx;
-
-    if ( atomic_load(&s_rec_stop) )
-    {
-        t->rc = KODE_DENIED;
-        return true;
-    }
-    t->rc = kode_block_audio_record_samples(t->samples, s_rec.cap, &t->got, atomic_load(&s_rec_max_ms));
-    return (KODE_DENIED != t->rc) || atomic_load(&s_rec_stop);
 }
 
 /** @brief The recorder's task: record into the image, make it a WAV, say it is over. */
@@ -1411,65 +1847,60 @@ static void rec_task(void *arg)
 {
     /* cppcheck-suppress misra-c2012-11.3 ; the image holds 16-bit samples after its header */
     int16_t *const samples = (int16_t *)&s_rec.image[KWAV_HEADER_BYTES];
-    rec_try_t      t       = { samples, 0U, KODE_OK };
-    size_t         got     = 0U;
+    take_t         t       = { s_rec.no, 0U, true, false, KODE_OK };
+    uint32_t       got     = 0U;
 
     (void)arg;
-    if ( !atomic_load(&s_rec_stop) )
+    if ( !take_open(&t) )
     {
-        (void)kode_retry(&rec_attempt, &t, KODE_AUDIO_BUSY_MS);
-        got = t.got;
+        KLOG_W(TAG, "the recording ended early: %s", mic_why(t.rc));
+    }
+    else
+    {
+        got = take_frames(&t, samples, s_rec.cap);
+        take_close(&t);
         if ( KODE_OK != t.rc )
         {
-            got = 0U;
-            /* A stop ends the wait for a held codec; that is no failure. */
-            if ( (KODE_DENIED != t.rc) || !atomic_load(&s_rec_stop) )
-            {
-                KLOG_W(TAG, "the recording ended early: %s", mic_why(t.rc));
-            }
+            KLOG_W(TAG, "the recording ended early: %s", mic_end_why(t.rc));
         }
-    }
-    if ( got > s_rec.cap )
-    {
-        got = s_rec.cap;
     }
     if ( 0U < got )
     {
-        (void)kwav_build((uint32_t)got, s_rec.image, KWAV_HEADER_BYTES);
-        rec_pack(s_rec.image, (uint32_t)got);
+        (void)kwav_build(got, s_rec.image, KWAV_HEADER_BYTES);
+        rec_pack(s_rec.image, got);
     }
-    atomic_store(&s_rec_got, (uint32_t)got);
+    atomic_store(&s_rec_got, got);
     atomic_store(&s_rec_running, false);
+    rec_over(t.no);
 }
 
-/** @brief Whether the recorder's task has ended. */
+/** @brief Whether the recording with the number in @p ctx is over; it is asked to end if not. */
+/* cppcheck-suppress constParameterCallback ; the signature is the one kode_retry() takes */
 static bool rec_ended(void *ctx)
 {
-    (void)ctx;
-    return !atomic_load(&s_rec_running);
+    /* cppcheck-suppress misra-c2012-11.5 ; the context is the number rec_halt() passed */
+    const uint32_t no    = *(const uint32_t *)ctx;
+    const bool     ended = (atomic_load(&s_rec_now) != no);
+
+    if ( !ended )
+    {
+        atomic_store(&s_rec_stop, no);
+    }
+    return ended;
 }
 
 /**
- * @brief Ask the recording to end, and wait for its task to.
- *
- * Asks up to AUDIO_STOP_TRIES times, AUDIO_STOP_WAIT_MS apart: a stop that
- * lands before the sys call has posted its request is lost to AO_Audio, and
- * the door lets a new one through once the lost one is taken.
- *
- * @return true when no recorder runs; false if it did not end within KODE_AUDIO_BUSY_MS.
+ * @brief Ask the recording that runs to end, and wait for it to. Takes no lock.
+ * @return true when it is over or none ran; false if it did not end within KODE_AUDIO_BUSY_MS.
  */
 static bool rec_halt(void)
 {
-    bool idle = rec_ended(NULL);
+    uint32_t no   = (uint32_t)atomic_load(&s_rec_now);
+    bool     idle = (0U == no);
 
     if ( !idle )
     {
-        atomic_store(&s_rec_stop, true);
-        for ( uint32_t i = 0U; !idle && (AUDIO_STOP_TRIES > i); i++ )
-        {
-            kode_sys_audio_record_stop();
-            idle = kode_retry(&rec_ended, NULL, AUDIO_STOP_WAIT_MS);
-        }
+        idle = kode_retry(&rec_ended, &no, KODE_AUDIO_BUSY_MS);
     }
     return idle;
 }
@@ -1481,27 +1912,21 @@ static bool rec_halt(void)
  */
 static bool rec_launch(uint32_t max_ms)
 {
-    const uint32_t cap   = max_ms * AUDIO_FRAMES_PER_MS;
-    const size_t   bytes = (size_t)KWAV_HEADER_BYTES + ((size_t)cap * AUDIO_FRAME_BYTES);
-    bool           ok    = false;
+    const uint32_t cap = max_ms * AUDIO_FRAMES_PER_MS;
+    bool           ok  = false;
 
     khal_free(s_rec.image);
-    s_rec.image = NULL;
-    s_rec.cap   = 0U;
+    s_rec.cap = 0U;
     atomic_store(&s_rec_got, 0U);
-    /* cppcheck-suppress misra-c2012-11.5 ; the allocator returns void *; the block holds bytes */
-    s_rec.image = (uint8_t *)khal_alloc_psram(sizeof(void *), bytes);
-    if ( NULL == s_rec.image )
-    {
-        kode_err_set("%s", kode_file_why(KODE_NO_RESOURCES));
-    }
-    else
+    s_rec.image = rec_image(cap);
+    if ( NULL != s_rec.image )
     {
         s_rec.cap = cap;
+        s_rec.no  = rec_number();
         atomic_store(&s_rec_max_ms, max_ms);
         atomic_store(&s_rec_t0, kode_sys_time_ms());
-        atomic_store(&s_rec_stop, false);
         atomic_store(&s_rec_running, true);
+        atomic_store(&s_rec_now, s_rec.no);
         if ( khal_task_start(&rec_task, AUDIO_REC_TASK_NAME, AUDIO_TASK_STACK_BYTES, AUDIO_TASK_PRIO,
                             NULL) == KODE_OK )
         {
@@ -1509,6 +1934,7 @@ static bool rec_launch(uint32_t max_ms)
         }
         else
         {
+            rec_over(s_rec.no);
             atomic_store(&s_rec_running, false);
             khal_free(s_rec.image);
             s_rec.image = NULL;
@@ -1516,6 +1942,7 @@ static bool rec_launch(uint32_t max_ms)
             kode_err_set("no memory for the recording's task");
         }
     }
+    atomic_store(&s_rec_any, ok);
     return ok;
 }
 
@@ -1533,9 +1960,9 @@ bool kode_audio_record_start(uint32_t max_ms)
         {
             kode_err_set("%s", AUDIO_PLAYING_TEXT);
         }
-        else if ( stream_held() )
+        else if ( opened_busy() )
         {
-            kode_err_set("%s", AUDIO_STREAM_BUSY_TEXT);
+            /* The error is set. */
         }
         else if ( !rec_halt() )
         {
@@ -1581,9 +2008,9 @@ bool kode_audio_record_stop(void)
 {
     bool idle = false;
 
-    if ( audio_enter("kode_audio_record_stop") )
+    if ( kode_enter("kode_audio_record_stop") )
     {
-        if ( NULL == s_rec.image )
+        if ( (0U == atomic_load(&s_rec_now)) && !atomic_load(&s_rec_any) )
         {
             kode_err_set("%s", AUDIO_NOTHING_TEXT);
         }
@@ -1595,7 +2022,6 @@ bool kode_audio_record_stop(void)
                 kode_err_set("%s", AUDIO_BUSY_TEXT);
             }
         }
-        audio_leave();
     }
     return idle;
 }
@@ -1606,9 +2032,11 @@ bool kode_audio_record_save(const char *path)
 
     if ( audio_enter("kode_audio_record_save") )
     {
-        const uint32_t got = atomic_load(&s_rec_got);
+        /* Whether it runs is read first: what it brought is set before that. */
+        const bool     running = atomic_load(&s_rec_running);
+        const uint32_t got     = atomic_load(&s_rec_got);
 
-        if ( atomic_load(&s_rec_running) )
+        if ( running )
         {
             kode_err_set("%s", AUDIO_RECORDING_TEXT);
         }
@@ -1646,9 +2074,9 @@ bool kode_audio_stream_open(uint8_t channels)
         {
             kode_err_set("%s", AUDIO_RECORDING_BUSY_TEXT);
         }
-        else if ( stream_held() )
+        else if ( opened_busy() )
         {
-            kode_err_set("%s", AUDIO_STREAM_BUSY_TEXT);
+            /* The error is set. */
         }
         else if ( stream_begin(channels) )
         {
@@ -1746,6 +2174,123 @@ bool kode_audio_stream_close(void)
             }
         }
         audio_leave();
+    }
+    return closed;
+}
+
+/* ---- The microphone a task reads itself ------------------------------------- */
+
+/* cppcheck-suppress misra-c2012-8.7 ; a facade call: the apps outside this tree call it */
+bool kode_audio_mic_open(void)
+{
+    bool opened = false;
+
+    if ( audio_enter("kode_audio_mic_open") )
+    {
+        uint32_t id = 0U;
+
+        if ( atomic_load(&s_bg_running) )
+        {
+            kode_err_set("%s", AUDIO_PLAYING_TEXT);
+        }
+        else if ( atomic_load(&s_rec_running) )
+        {
+            kode_err_set("%s", AUDIO_RECORDING_BUSY_TEXT);
+        }
+        else if ( opened_busy() )
+        {
+            /* The error is set. */
+        }
+        else if ( mic_begin(&id) )
+        {
+            atomic_store(&s_mic_app, id);
+            opened = true;
+        }
+        else
+        {
+            /* mic_begin() said why */
+        }
+        audio_leave();
+    }
+    return opened;
+}
+
+/* cppcheck-suppress misra-c2012-8.7 ; a facade call: the apps outside this tree call it */
+bool kode_audio_mic_read(int16_t *frames, uint32_t count, uint32_t ms, uint32_t *got)
+{
+    bool   whole = false;
+    size_t some  = 0U;
+
+    /* No turn is taken, as in kode_audio_stream_write(). */
+    if ( kode_enter("kode_audio_mic_read") )
+    {
+        const uint32_t id = atomic_load(&s_mic_app);
+
+        if ( 0U == id )
+        {
+            kode_err_set("%s", AUDIO_MIC_NONE_TEXT);
+        }
+        else if ( (NULL == frames) || (0U == count) )
+        {
+            kode_err_set("%s", AUDIO_NO_ROOM_TEXT);
+        }
+        else
+        {
+            const kode_status_t rc = kode_block_audio_mic_read(id, frames, (size_t)count, ms, &some);
+
+            if ( KODE_OK == rc )
+            {
+                whole = true;
+            }
+            else if ( KODE_TIMEOUT == rc )
+            {
+                kode_err_set("%" PRIu32 " of %" PRIu32 " frames have arrived", (uint32_t)some, count);
+            }
+            else
+            {
+                kode_err_set("%s", mic_end_why(rc));
+            }
+        }
+    }
+    if ( NULL != got )
+    {
+        *got = (uint32_t)some;
+    }
+    return whole;
+}
+
+/* cppcheck-suppress misra-c2012-8.7 ; a facade call: the apps outside this tree call it */
+bool kode_audio_mic_close(void)
+{
+    bool closed = false;
+
+    /* No turn is taken: another task's recording may keep it, over a
+     * microphone that ended by itself. */
+    if ( kode_enter("kode_audio_mic_close") )
+    {
+        const uint32_t id = atomic_exchange(&s_mic_app, 0U);
+
+        if ( 0U == id )
+        {
+            kode_err_set("%s", AUDIO_MIC_NONE_TEXT);
+        }
+        else
+        {
+            const kode_status_t rc = kode_block_audio_mic_close(id);
+
+            closed = (KODE_OK == rc);
+            if ( KODE_NO_RESOURCES == rc )
+            {
+                /* It still records: it can be closed again. */
+                uint_least32_t none = 0U;
+
+                (void)atomic_compare_exchange_strong(&s_mic_app, &none, id);
+            }
+            if ( !closed )
+            {
+                kode_err_set("%s", mic_why(rc));
+            }
+        }
     }
     return closed;
 }

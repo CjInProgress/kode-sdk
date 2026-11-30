@@ -110,6 +110,39 @@ static void count_stream_end(int ncalls)
     s_stream_ends += 1U;
 }
 
+/** @brief How many times the reader's ring was emptied, and its recording ended. */
+static unsigned s_mic_resets;
+static unsigned s_mic_ends;
+
+/** @brief The number the driver gives the reader's recording. */
+#define MIC_NUMBER 41U
+
+/** @brief What kdrv_es8311_mic_id() answers: the case may change it. */
+static uint32_t s_mic_number;
+
+/** @brief The driver saying which recording was opened last. */
+static uint32_t say_mic_id(int ncalls)
+{
+    (void)ncalls;
+    return s_mic_number;
+}
+
+/** @brief What kdrv_es8311_mic_reset() answers: the case sets it. */
+static kode_status_t s_mic_reset_rc;
+
+static kode_status_t count_mic_reset(int ncalls)
+{
+    (void)ncalls;
+    s_mic_resets += 1U;
+    return s_mic_reset_rc;
+}
+
+static void count_mic_end(int ncalls)
+{
+    (void)ncalls;
+    s_mic_ends += 1U;
+}
+
 /** @brief How many times a recording was told to stop, and how many times
  *         its stop was cleared. */
 static uint32_t s_rec_ends;
@@ -221,6 +254,10 @@ static void audio_up_raw(void)
     kdrv_es8311_stream_reset_StubWithCallback(&count_stream_reset);
     kdrv_es8311_stream_end_StubWithCallback(&count_stream_end);
     kdrv_es8311_stream_idle_ms_StubWithCallback(&say_stream_idle);
+    kdrv_es8311_mic_reset_StubWithCallback(&count_mic_reset);
+    kdrv_es8311_mic_end_StubWithCallback(&count_mic_end);
+    s_mic_number = MIC_NUMBER;
+    kdrv_es8311_mic_id_StubWithCallback(&say_mic_id);
     kdrv_es8311_record_end_StubWithCallback(&count_record_end);
     kdrv_es8311_record_reset_StubWithCallback(&count_record_reset);
 
@@ -231,6 +268,9 @@ static void audio_up_raw(void)
     s_stream_resets = 0U;
     s_stream_ends   = 0U;
     s_stream_idle_ms = 0U;
+    s_mic_reset_rc  = KODE_OK;
+    s_mic_resets    = 0U;
+    s_mic_ends      = 0U;
     s_hush      = 0U;
     s_nsub      = 0U;
     s_run_rc    = KODE_OK;
@@ -512,6 +552,16 @@ static AudioFileRspEvt const *file_rsp(void)
             return (AudioFileRspEvt const *)e;
         }
     }
+}
+
+/** @brief The next answer the spy holds, which must be @p sig. */
+static const void *sys_take(enum_t sig)
+{
+    const QEvt *e = ao_spy_take();
+
+    TEST_ASSERT_NOT_NULL_MESSAGE(e, "every accepted request is answered");
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)sig, (int)e->sig, "the wrong answer");
+    return (const void *)e;
 }
 
 /** @brief How many captured lines contain @p word. */
@@ -895,9 +945,6 @@ TEST_CASE("busy is the AO's: a job with the worker, from submit to its answer",
 TEST_CASE("a refused recording leaves the play in flight alone", "[audio_ao]")
 {
     static int16_t         frames[8];
-    uint32_t               frc   = 0xA5A5A5A5U;
-    uint32_t               fack  = 0xA5A5A5A5U;
-    uint32_t               bytes = 0xA5A5A5A5U;
     AudioFileRspEvt const *r;
     AudioDoneEvt const    *d;
 
@@ -914,18 +961,13 @@ TEST_CASE("a refused recording leaves the play in flight alone", "[audio_ao]")
      * whether the codec was free, and then end the activity it had just
      * overwritten - leaving a real job in the worker with no guard and an
      * AO that believed it was idle. */
-    audio_record_file_request("/storage/x.wav", 2000U, &frc, &bytes, NULL,
-                              3U, &fack);
+    audio_record_file_request("/storage/x.wav", 2000U);
     (void)run();
     TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_nsub,
                                    "the codec is busy; nothing was queued");
 
-    /* It is answered through its own fields, and on the bus, because the
-     * console is holding a command open on the published outcome. */
-    TEST_ASSERT_EQUAL_HEX32_MESSAGE((uint32_t)KODE_DENIED, frc,
-                                    "the refusal reached whoever asked for it");
-    TEST_ASSERT_EQUAL_UINT32(3U, fack);
-    TEST_ASSERT_EQUAL_UINT32(0U, bytes);
+    /* It is answered on the bus, because the console is holding a command
+     * open on the published outcome. */
     r = file_rsp();
     TEST_ASSERT_NOT_NULL_MESSAGE(r, "and the console was never answered");
     TEST_ASSERT_EQUAL_UINT_MESSAGE((unsigned)KODE_DENIED, (unsigned)r->rc,
@@ -967,8 +1009,7 @@ TEST_CASE("a refused recording leaves the guard on the job in flight armed",
     (void)run();
     TEST_ASSERT_EQUAL_UINT(1U, s_nsub);
 
-    audio_record_file_request("/storage/x.wav", 2000U, NULL, NULL, NULL,
-                              0U, NULL);
+    audio_record_file_request("/storage/x.wav", 2000U);
     (void)run();
     TEST_ASSERT_EQUAL_UINT(1U, s_nsub);
     TEST_ASSERT_NOT_NULL(file_rsp());
@@ -1600,6 +1641,8 @@ static void stream_ready(void)
     codec_at_rest();
     s_stream_resets = 0U;
     s_stream_ends   = 0U;
+    s_mic_resets    = 0U;
+    s_mic_ends      = 0U;
 }
 
 TEST_CASE("a stream opens the codec, starts its job and answers once it plays",
@@ -1640,10 +1683,11 @@ TEST_CASE("a stream opens the codec, starts its job and answers once it plays",
 
 TEST_CASE("while a stream is open every other sound is refused", "[audio_ao]")
 {
-    static int16_t frames[8];
-    khal_sem_t     sem = khal_sem_create();
-    uint32_t       rc  = 0U;
-    uint32_t       ack = 0U;
+    static int16_t      frames[8];
+    khal_sem_t          sem = khal_sem_create();
+    uint32_t            rc  = 0U;
+    uint32_t            ack = 0U;
+    AudioDoneEvt const *a;
 
     stream_ready();
     audio_stream_open_request(NULL, NULL, 0U, NULL);
@@ -1653,12 +1697,12 @@ TEST_CASE("while a stream is open every other sound is refused", "[audio_ao]")
 
     audio_tone_request(1020U, 100U, 25U);
     (void)run();
-    fake_sem_reset();
-    audio_record_request(frames, 8U, NULL, &rc, sem, 7U, &ack);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, audio_record_ask(ao_spy(), frames, 8U));
     (void)run();
     TEST_ASSERT_EQUAL_UINT_MESSAGE(2U, s_nsub, "nothing else reached the worker");
-    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_DENIED, rc);
-    TEST_ASSERT_TRUE(khal_sem_wait_timeout(sem, 0U));
+    a = (AudioDoneEvt const *)sys_take(AUDIO_REC_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_DENIED, a->rc);
+    ao_spy_release();
 
     audio_stream_open_request(&rc, sem, 8U, &ack);
     (void)run();
@@ -1867,6 +1911,319 @@ TEST_CASE("an idle reading left over from an ended stream closes nothing",
     finish(KDRV_ES8311_JOB_STREAM, KODE_OK);
 }
 
+/* ---- The microphone's reader ------------------------------------------------ */
+
+/** @brief Open the waiting path's reader with nobody waiting, up to its job. */
+static void mic_open_plain(void)
+{
+    stream_ready();
+    audio_mic_open_request(NULL, NULL, NULL, 0U, NULL);
+    (void)run();
+    finish(KDRV_ES8311_JOB_OPEN, KODE_OK);
+    TEST_ASSERT_EQUAL_INT(KDRV_ES8311_JOB_MIC, sub_type(1U));
+}
+
+/** @brief A tone is taken and plays: the codec is free. */
+static void codec_is_free(void)
+{
+    audio_tone_request(1020U, 10U, 25U);
+    (void)run();
+    TEST_ASSERT_EQUAL_INT(KDRV_ES8311_JOB_TONE, sub_type(s_nsub - 1U));
+    finish(KDRV_ES8311_JOB_TONE, KODE_OK);
+}
+
+TEST_CASE("a reader opens the codec, starts its job and answers once it records", "[audio_ao]")
+{
+    khal_sem_t sem = khal_sem_create();
+    uint32_t   id  = 0U;
+    uint32_t   rc  = 0xA5A5A5A5U;
+    uint32_t   ack = 0U;
+
+    stream_ready();
+    fake_sem_reset();
+    audio_mic_open_request(&id, &rc, sem, 5U, &ack);
+    (void)run();
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_mic_resets, "the ring is emptied before the job starts");
+    TEST_ASSERT_EQUAL_INT(KDRV_ES8311_JOB_OPEN, sub_type(0U));
+    TEST_ASSERT_FALSE_MESSAGE(khal_sem_wait_timeout(sem, 0U),
+                              "not answered before the microphone records");
+
+    finish(KDRV_ES8311_JOB_OPEN, KODE_OK);
+    TEST_ASSERT_EQUAL_INT(KDRV_ES8311_JOB_MIC, sub_type(1U));
+    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_OK, rc);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(MIC_NUMBER, id, "and says which recording it is");
+    TEST_ASSERT_EQUAL_HEX32(5U, ack);
+    TEST_ASSERT_TRUE(khal_sem_wait_timeout(sem, 0U));
+
+    /* A reader records for as long as it is read: no guard runs out on it. */
+    (void)qf_support_tick(AO_Audio, GUARD_TICKS + 10U);
+    TEST_ASSERT_EQUAL_UINT(2U, s_nsub);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, s_mic_ends, "a recording is not ended by time");
+
+    audio_mic_close_request(NULL, NULL, 0U, NULL);
+    (void)run();
+    finish(KDRV_ES8311_JOB_MIC, KODE_OK);
+}
+
+TEST_CASE("a reader on an open codec answers inside the step that takes it", "[audio_ao]")
+{
+    khal_sem_t sem = khal_sem_create();
+    uint32_t   rc  = 0xA5A5A5A5U;
+    uint32_t   ack = 0U;
+
+    mic_open_plain();
+    audio_mic_close_request(NULL, NULL, 0U, NULL);
+    (void)run();
+    finish(KDRV_ES8311_JOB_MIC, KODE_OK);
+
+    fake_sem_reset();
+    audio_mic_open_request(NULL, &rc, sem, 6U, &ack);
+    (void)run();
+    TEST_ASSERT_EQUAL_INT(KDRV_ES8311_JOB_MIC, sub_type(2U));
+    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_OK, rc);
+    TEST_ASSERT_TRUE(khal_sem_wait_timeout(sem, 0U));
+
+    audio_mic_close_request(NULL, NULL, 0U, NULL);
+    (void)run();
+    finish(KDRV_ES8311_JOB_MIC, KODE_OK);
+}
+
+TEST_CASE("while a reader records every other sound is refused", "[audio_ao]")
+{
+    khal_sem_t sem = khal_sem_create();
+    uint32_t   rc  = 0U;
+    uint32_t   ack = 0U;
+
+    mic_open_plain();
+    audio_tone_request(1020U, 100U, 25U);
+    (void)run();
+    fake_sem_reset();
+    audio_stream_open_request(&rc, sem, 7U, &ack);
+    (void)run();
+    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_DENIED, rc);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, s_stream_resets, "a refused stream touches no ring");
+    rc = 0U;
+    audio_mic_open_request(NULL, &rc, sem, 8U, &ack);
+    (void)run();
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE((uint32_t)KODE_DENIED, rc, "and so is a second reader");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_mic_resets,
+        "a refused open leaves the recording's ring alone");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(2U, s_nsub, "nothing else reached the worker");
+    TEST_ASSERT_EQUAL_UINT(0U, s_mic_ends);
+
+    audio_mic_close_request(NULL, NULL, 0U, NULL);
+    (void)run();
+    finish(KDRV_ES8311_JOB_MIC, KODE_OK);
+}
+
+TEST_CASE("a reader with no PSRAM for its ring, or one still being read, is refused untouched",
+          "[audio_ao]")
+{
+    uint32_t rc = 0U;
+
+    stream_ready();
+    s_mic_reset_rc = KODE_NO_RESOURCES;
+    audio_mic_open_request(NULL, &rc, NULL, 1U, NULL);
+    (void)run();
+    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_NO_RESOURCES, rc);
+    s_mic_reset_rc = KODE_DENIED;
+    audio_mic_open_request(NULL, &rc, NULL, 2U, NULL);
+    (void)run();
+    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_DENIED, rc);
+    TEST_ASSERT_EQUAL_UINT(0U, s_nsub);
+}
+
+TEST_CASE("a codec that will not open answers the reader and ends its recording", "[audio_ao]")
+{
+    uint32_t rc = 0U;
+
+    stream_ready();
+    audio_mic_open_request(NULL, &rc, NULL, 1U, NULL);
+    (void)run();
+    finish(KDRV_ES8311_JOB_OPEN, KODE_IO_ERROR);
+    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_IO_ERROR, rc);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_mic_ends, "a read would wait for a job that never ran");
+}
+
+TEST_CASE("a reader the worker has no room for is refused and its recording ended", "[audio_ao]")
+{
+    uint32_t rc = 0U;
+
+    stream_ready();
+    fake_khal_worker_refuse_for(WORKER_NAME, true);
+    audio_mic_open_request(NULL, &rc, NULL, 1U, NULL);
+    (void)run();
+    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_DENIED, rc);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_mic_ends, "a read would wait for a job that never ran");
+
+    fake_khal_worker_refuse_for(WORKER_NAME, false);
+    audio_tone_request(1020U, 10U, 25U);
+    (void)run();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KDRV_ES8311_JOB_OPEN, sub_type(s_nsub - 1U), "the codec is anybody's");
+    finish(KDRV_ES8311_JOB_OPEN, KODE_OK);
+    finish(KDRV_ES8311_JOB_TONE, KODE_OK);
+}
+
+TEST_CASE("closing a reader ends its recording and answers once the codec is free", "[audio_ao]")
+{
+    khal_sem_t sem = khal_sem_create();
+    uint32_t   rc  = 0xA5A5A5A5U;
+    uint32_t   ack = 0U;
+
+    mic_open_plain();
+    fake_sem_reset();
+    audio_mic_close_request(&rc, sem, 6U, &ack);
+    (void)run();
+    TEST_ASSERT_EQUAL_UINT(1U, s_mic_ends);
+    TEST_ASSERT_FALSE_MESSAGE(khal_sem_wait_timeout(sem, 0U),
+                              "not answered while the job still reads the microphone");
+
+    finish(KDRV_ES8311_JOB_MIC, KODE_OK);
+    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_OK, rc);
+    TEST_ASSERT_EQUAL_HEX32(6U, ack);
+    TEST_ASSERT_TRUE(khal_sem_wait_timeout(sem, 0U));
+    codec_is_free();
+}
+
+/* A close asked while the job already has another answer to give is answered
+ * as well as the close can be: the codec is free. What ended the recording is
+ * the read's to say. */
+TEST_CASE("a close that meets a recording ending by itself is answered as a close", "[audio_ao]")
+{
+    uint32_t rc = 0xA5A5A5A5U;
+
+    mic_open_plain();
+    audio_mic_close_request(&rc, NULL, 6U, NULL);
+    (void)run();
+    finish(KDRV_ES8311_JOB_MIC, KODE_NO_RESOURCES);
+    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_OK, rc);
+}
+
+TEST_CASE("closing when no reader records is refused", "[audio_ao]")
+{
+    khal_sem_t sem = khal_sem_create();
+    uint32_t   rc  = 0U;
+    uint32_t   ack = 0U;
+
+    stream_ready();
+    fake_sem_reset();
+    audio_mic_close_request(&rc, sem, 3U, &ack);
+    (void)run();
+    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_DENIED, rc);
+    TEST_ASSERT_EQUAL_HEX32(3U, ack);
+    TEST_ASSERT_TRUE(khal_sem_wait_timeout(sem, 0U));
+    TEST_ASSERT_EQUAL_UINT(0U, s_mic_ends);
+}
+
+TEST_CASE("a close before the reader records is refused, and the open answers", "[audio_ao]")
+{
+    uint32_t orc = 0xA5A5A5A5U;
+    uint32_t crc = 0U;
+
+    stream_ready();
+    audio_mic_open_request(NULL, &orc, NULL, 1U, NULL);
+    (void)run();
+    audio_mic_close_request(&crc, NULL, 2U, NULL);
+    (void)run();
+    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_DENIED, crc);
+    TEST_ASSERT_EQUAL_UINT(0U, s_mic_ends);
+    finish(KDRV_ES8311_JOB_OPEN, KODE_OK);
+    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_OK, orc);
+
+    audio_mic_close_request(NULL, NULL, 0U, NULL);
+    (void)run();
+    finish(KDRV_ES8311_JOB_MIC, KODE_OK);
+}
+
+/* Whoever asked for the open gave up waiting and queued this close: nobody
+ * would read the recording. */
+TEST_CASE("a close with nobody to answer, before the reader records, ends it as it starts", "[audio_ao]")
+{
+    uint32_t rc = 0xA5A5A5A5U;
+
+    stream_ready();
+    audio_mic_open_request(NULL, &rc, NULL, 1U, NULL);
+    (void)run();
+    audio_mic_close_request(NULL, NULL, 0U, NULL);
+    (void)run();
+    TEST_ASSERT_EQUAL_UINT(1U, s_mic_ends);
+    finish(KDRV_ES8311_JOB_OPEN, KODE_OK);
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE((uint32_t)KODE_OK, rc, "the open's answer is still its own");
+    finish(KDRV_ES8311_JOB_MIC, KODE_OK);
+    codec_is_free();
+}
+
+/* The ring ran full, or the codec failed: nobody asked for the end, so nobody
+ * is answered, and the codec is anybody's. */
+TEST_CASE("a recording that ends by itself frees the codec", "[audio_ao]")
+{
+    uint32_t rc = 0U;
+
+    mic_open_plain();
+    finish(KDRV_ES8311_JOB_MIC, KODE_NO_RESOURCES);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, said("the microphone's recording ended: nobody read it"),
+                                   "and the log says why");
+    codec_is_free();
+
+    audio_mic_close_request(&rc, NULL, 4U, NULL);
+    (void)run();
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE((uint32_t)KODE_DENIED, rc, "nothing records any more");
+}
+
+TEST_CASE("a worker that never ends a closed reader is the guard's", "[audio_ao]")
+{
+    uint32_t rc = 0xA5A5A5A5U;
+
+    mic_open_plain();
+    audio_mic_close_request(&rc, NULL, 6U, NULL);
+    (void)run();
+    (void)qf_support_tick(AO_Audio, GUARD_TICKS + 1U);
+    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_TIMEOUT, rc);
+    deliver(KODE_OK);                   /* the late answer, so the worker is free */
+    (void)run();
+}
+
+TEST_CASE("a stop request ends the reader's recording and answers nobody", "[audio_ao]")
+{
+    mic_open_plain();
+    audio_rec_stop_request();
+    (void)run();
+    TEST_ASSERT_EQUAL_UINT(1U, s_mic_ends);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, s_rec_ends, "no samples recording runs");
+
+    finish(KDRV_ES8311_JOB_MIC, KODE_OK);
+    codec_is_free();
+}
+
+TEST_CASE("a stop while the codec is still opening ends the reader's recording as it starts",
+          "[audio_ao]")
+{
+    uint32_t rc = 0xA5A5A5A5U;
+
+    stream_ready();
+    audio_mic_open_request(NULL, &rc, NULL, 1U, NULL);
+    (void)run();
+    audio_rec_stop_request();
+    (void)run();
+    TEST_ASSERT_EQUAL_UINT(1U, s_mic_ends);
+    finish(KDRV_ES8311_JOB_OPEN, KODE_OK);
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE((uint32_t)KODE_OK, rc, "the opener reads that it has ended");
+    finish(KDRV_ES8311_JOB_MIC, KODE_OK);
+    codec_is_free();
+}
+
+TEST_CASE("a worker that never ends a stopped reader is the guard's", "[audio_ao]")
+{
+    mic_open_plain();
+    audio_rec_stop_request();
+    (void)run();
+    fake_klog_reset();
+    (void)qf_support_tick(AO_Audio, GUARD_TICKS + 1U);
+    TEST_ASSERT_EQUAL_UINT(1U, said("did not answer inside its guard"));
+    deliver(KODE_OK);
+    (void)run();
+}
+
 /* ---- Ending a recording early ---------------------------------------------- */
 
 /** @brief Frames a recording of the cases below asks for: well past any stop. */
@@ -1876,19 +2233,22 @@ TEST_CASE("an idle reading left over from an ended stream closes nothing",
 /** @brief Room the shared recording buffer reports in the file cases. */
 #define REC_FILE_CAP     8000U
 
+/** @brief An Active Object asks to record REC_FRAMES into @p frames. */
+static void rec_ask(int16_t *frames)
+{
+    ao_spy_drain();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, audio_record_ask(ao_spy(), frames, REC_FRAMES));
+    (void)run();
+}
+
 TEST_CASE("a stop request ends a samples recording and the answer carries "
           "what was captured", "[audio_ao]")
 {
-    static int16_t frames[8];
-    khal_sem_t     sem  = khal_sem_create();
-    uint32_t       rc   = 0xA5A5A5A5U;
-    uint32_t       got  = 0xA5A5A5A5U;
-    uint32_t       ack  = 0U;
+    static int16_t      frames[8];
+    AudioDoneEvt const *a;
 
     stream_ready();
-    fake_sem_reset();
-    audio_record_request(frames, REC_FRAMES, &got, &rc, sem, 4U, &ack);
-    (void)run();
+    rec_ask(frames);
     finish(KDRV_ES8311_JOB_OPEN, KODE_OK);
     TEST_ASSERT_EQUAL_INT(KDRV_ES8311_JOB_RECORD, sub_type(1U));
     TEST_ASSERT_EQUAL_UINT32(REC_FRAMES, s_sub[1].frames);
@@ -1898,17 +2258,17 @@ TEST_CASE("a stop request ends a samples recording and the answer carries "
     (void)run();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1U, s_rec_ends,
         "the stop reached the driver while the recording ran");
-    TEST_ASSERT_FALSE_MESSAGE(khal_sem_wait_timeout(sem, 0U),
-        "the caller waits for the job's own answer, not for the stop");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, ao_spy_count(),
+        "the asker waits for the job's own answer, not for the stop");
 
     (void)memset(&s_res, 0, sizeof(s_res));
     s_res.frames = REC_CAPTURED;
     finish(KDRV_ES8311_JOB_RECORD, KODE_OK);
-    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_OK, rc);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(REC_CAPTURED, got,
-        "the frames so far are what the facade is told");
-    TEST_ASSERT_EQUAL_UINT32(4U, ack);
-    TEST_ASSERT_TRUE(khal_sem_wait_timeout(sem, 0U));
+    a = (AudioDoneEvt const *)sys_take(AUDIO_REC_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_OK, a->rc);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(REC_CAPTURED, a->frames,
+        "the frames so far are what the asker is told");
+    ao_spy_drain();
 }
 
 TEST_CASE("the early end is cleared before a recording is submitted and a "
@@ -1917,8 +2277,7 @@ TEST_CASE("the early end is cleared before a recording is submitted and a "
     static int16_t frames[8];
 
     stream_ready();
-    audio_record_request(frames, REC_FRAMES, NULL, NULL, NULL, 0U, NULL);
-    (void)run();
+    rec_ask(frames);
     finish(KDRV_ES8311_JOB_OPEN, KODE_OK);
     TEST_ASSERT_EQUAL_INT(KDRV_ES8311_JOB_RECORD, sub_type(1U));
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1U, s_rec_resets,
@@ -1939,13 +2298,11 @@ TEST_CASE("the early end is cleared before a recording is submitted and a "
 TEST_CASE("a stop while the codec is still opening is applied right after the recording is submitted",
           "[audio_ao]")
 {
-    static int16_t frames[8];
-    uint32_t       rc  = 0xA5A5A5A5U;
-    uint32_t       got = 0xA5A5A5A5U;
+    static int16_t      frames[8];
+    AudioDoneEvt const *a;
 
     stream_ready();
-    audio_record_request(frames, REC_FRAMES, &got, &rc, NULL, 0U, NULL);
-    (void)run();
+    rec_ask(frames);
     TEST_ASSERT_EQUAL_INT(KDRV_ES8311_JOB_OPEN, sub_type(0U));
 
     audio_rec_stop_request();
@@ -1961,12 +2318,12 @@ TEST_CASE("a stop while the codec is still opening is applied right after the re
 
     (void)memset(&s_res, 0, sizeof(s_res));
     finish(KDRV_ES8311_JOB_RECORD, KODE_OK);
-    TEST_ASSERT_EQUAL_HEX32((uint32_t)KODE_OK, rc);
-    TEST_ASSERT_EQUAL_UINT32(0U, got);
+    a = (AudioDoneEvt const *)sys_take(AUDIO_REC_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_OK, a->rc);
+    TEST_ASSERT_EQUAL_UINT32(0U, a->frames);
 
     /* The held stop ended with the recording: the next one runs its length. */
-    audio_record_request(frames, REC_FRAMES, NULL, NULL, NULL, 0U, NULL);
-    (void)run();
+    rec_ask(frames);
     TEST_ASSERT_EQUAL_INT(KDRV_ES8311_JOB_RECORD, sub_type(2U));
     TEST_ASSERT_EQUAL_UINT32(1U, s_rec_ends);
     finish(KDRV_ES8311_JOB_RECORD, KODE_OK);
@@ -1981,8 +2338,7 @@ TEST_CASE("64 stops posted while the AO does not run queue one, and after it dis
     static int16_t frames[8];
 
     stream_ready();
-    audio_record_request(frames, REC_FRAMES, NULL, NULL, NULL, 0U, NULL);
-    (void)run();
+    rec_ask(frames);
     finish(KDRV_ES8311_JOB_OPEN, KODE_OK);
     TEST_ASSERT_EQUAL_INT(KDRV_ES8311_JOB_RECORD, sub_type(1U));
 
@@ -2023,10 +2379,8 @@ TEST_CASE("a stop with nothing recording is ignored", "[audio_ao]")
     /* Nor does it leave anything behind for the next recording. */
     {
         static int16_t frames[8];
-        uint32_t       got = 0U;
 
-        audio_record_request(frames, REC_FRAMES, &got, NULL, NULL, 0U, NULL);
-        (void)run();
+        rec_ask(frames);
         finish(KDRV_ES8311_JOB_OPEN, KODE_OK);
         TEST_ASSERT_EQUAL_UINT32_MESSAGE(REC_FRAMES, s_sub[1].frames,
             "an earlier stop does not shorten the recording that follows");
@@ -2041,17 +2395,14 @@ TEST_CASE("a stop with nothing recording is ignored", "[audio_ao]")
 
 TEST_CASE("a stop during a recording to a file does not cut it", "[audio_ao]")
 {
-    static int16_t fbuf[8];
+    static int16_t  fbuf[8];
     static uint32_t fcap = REC_FILE_CAP;
-    uint32_t       rc    = 0xA5A5A5A5U;
-    uint32_t       bytes = 0U;
 
     stream_ready();
     kdrv_es8311_buf_ExpectAndReturn(NULL, fbuf);
     kdrv_es8311_buf_IgnoreArg_frames();
     kdrv_es8311_buf_ReturnThruPtr_frames(&fcap);
-    audio_record_file_request("/storage/x.wav", 500U, &rc, &bytes, NULL, 2U,
-                              NULL);
+    audio_record_file_request("/storage/x.wav", 500U);
     (void)run();
     finish(KDRV_ES8311_JOB_OPEN, KODE_OK);
     TEST_ASSERT_EQUAL_INT(KDRV_ES8311_JOB_RECORD, sub_type(1U));
@@ -2192,16 +2543,6 @@ static void sys_ready(void)
     stream_ready();
     qf_support_margin_queue(AO_Audio);
     ao_spy_drain();
-}
-
-/** @brief The next answer the spy holds, which must be @p sig. */
-static const void *sys_take(enum_t sig)
-{
-    const QEvt *e = ao_spy_take();
-
-    TEST_ASSERT_NOT_NULL_MESSAGE(e, "every accepted request is answered");
-    TEST_ASSERT_EQUAL_INT_MESSAGE((int)sig, (int)e->sig, "the wrong answer");
-    return (const void *)e;
 }
 
 /** @brief Whether any job the driver was handed carried @p buf. */
@@ -2468,6 +2809,8 @@ TEST_CASE("a plain task's audio request is refused at once and posts nothing",
     TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_audio_record_file(NULL, "/storage/x.wav", SYS_REC_MS));
     TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_audio_stream_open(NULL));
     TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_audio_stream_close(NULL));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_audio_mic_open(NULL));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_audio_mic_close(NULL));
     TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_audio_play(ao_spy(), NULL, SYS_FRAMES));
     TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_audio_play(ao_spy(), frames, 0U));
     TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_audio_record(ao_spy(), frames, SYS_FRAMES, 0U));
@@ -2631,6 +2974,194 @@ TEST_CASE("an Active Object's stream closed for silence is no longer its opener'
     ao_spy_drain();
 }
 
+/** @brief The spy's AO opens the reader and is told that it records. */
+static void sys_mic_opened(void)
+{
+    const kode_sys_audio_answer_t *a;
+
+    sys_ready();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_mic_open(ao_spy()));
+    (void)run();
+    TEST_ASSERT_EQUAL_UINT(0U, ao_spy_count());
+    finish(KDRV_ES8311_JOB_OPEN, KODE_OK);
+    a = (const kode_sys_audio_answer_t *)sys_take(AUDIO_MIC_OPEN_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_OK, a->rc);
+    ao_spy_release();
+}
+
+/** @brief The spy's AO closes the reader that records and is told so. */
+static void sys_mic_closed(void)
+{
+    const kode_sys_audio_answer_t *a;
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_mic_close(ao_spy()));
+    (void)run();
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, ao_spy_count(), "not before the codec is free");
+    finish(KDRV_ES8311_JOB_MIC, KODE_OK);
+    a = (const kode_sys_audio_answer_t *)sys_take(AUDIO_MIC_CLOSE_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_OK, a->rc);
+    ao_spy_release();
+}
+
+TEST_CASE("kode_sys's reader opens and closes with an answer each; its read never waits",
+          "[audio_ao]")
+{
+    static int16_t                 frames[SYS_FRAMES];
+    size_t                         got = 0U;
+    const kode_sys_audio_answer_t *a;
+
+    sys_mic_opened();
+
+    kdrv_es8311_mic_read_ExpectAndReturn(MIC_NUMBER, frames, SYS_FRAMES, 0U, &got, KODE_OK);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_mic_read(ao_spy(), frames, SYS_FRAMES, &got));
+
+    sys_mic_closed();
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_mic_close(ao_spy()));
+    (void)run();
+    a = (const kode_sys_audio_answer_t *)sys_take(AUDIO_MIC_CLOSE_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((uint32_t)KODE_DENIED, a->rc, "no reader to close");
+    TEST_ASSERT_EQUAL_UINT(0U, ao_spy_count());
+    ao_spy_drain();
+}
+
+TEST_CASE("only the AO that opened the reader reads and closes it", "[audio_ao]")
+{
+    static int16_t frames[SYS_FRAMES];
+    size_t         got = 1U;
+    const QEvt    *o;
+
+    sys_mic_opened();
+    ao_spy_other_drain();
+
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_audio_mic_read(ao_spy_other(), frames, SYS_FRAMES, &got));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, got, "a refused read hands out nothing");
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_audio_mic_read(NULL, frames, SYS_FRAMES, NULL));
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_mic_close(ao_spy_other()));
+    (void)run();
+    o = ao_spy_other_take();
+    TEST_ASSERT_NOT_NULL(o);
+    TEST_ASSERT_EQUAL_INT((int)AUDIO_MIC_CLOSE_RSP_SIG, (int)o->sig);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((uint32_t)KODE_DENIED,
+                                   ((const kode_sys_audio_answer_t *)(const void *)o)->rc,
+                                   "another asker's close is refused");
+    QF_gc(o);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, s_mic_ends, "and the reader records on");
+
+    sys_mic_closed();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_DENIED, kode_sys_audio_mic_read(ao_spy(), frames, SYS_FRAMES, NULL),
+                                  "a closed reader has nobody to read it");
+    ao_spy_drain();
+}
+
+TEST_CASE("an Active Object reads what its recording left behind, until it closes it",
+          "[audio_ao]")
+{
+    static int16_t                 frames[SYS_FRAMES];
+    const kode_sys_audio_answer_t *a;
+
+    sys_mic_opened();
+    finish(KDRV_ES8311_JOB_MIC, KODE_NO_RESOURCES);
+
+    kdrv_es8311_mic_read_ExpectAndReturn(MIC_NUMBER, frames, SYS_FRAMES, 0U, NULL, KODE_NO_RESOURCES);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_NO_RESOURCES,
+        kode_sys_audio_mic_read(ao_spy(), frames, SYS_FRAMES, NULL),
+        "the driver says what is left and why it ended");
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_mic_close(ao_spy()));
+    (void)run();
+    a = (const kode_sys_audio_answer_t *)sys_take(AUDIO_MIC_CLOSE_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_DENIED, a->rc);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_DENIED,
+        kode_sys_audio_mic_read(ao_spy(), frames, SYS_FRAMES, NULL), "it gave the reader up");
+    ao_spy_drain();
+}
+
+TEST_CASE("a reader another opens inside an Active Object's read is not its own", "[audio_ao]")
+{
+    static int16_t frames[SYS_FRAMES];
+
+    sys_mic_opened();
+    kdrv_es8311_mic_read_ExpectAndReturn(MIC_NUMBER, frames, SYS_FRAMES, 0U, NULL, KODE_ERROR);
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_audio_mic_read(ao_spy(), frames, SYS_FRAMES, NULL));
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_mic_close(ao_spy()));
+    (void)run();
+    finish(KDRV_ES8311_JOB_MIC, KODE_OK);
+    ao_spy_drain();
+}
+
+TEST_CASE("an Active Object gives up its ended reader while another's sound is waited for", "[audio_ao]")
+{
+    static int16_t                 frames[SYS_FRAMES];
+    const kode_sys_audio_answer_t *a;
+
+    sys_mic_opened();
+    finish(KDRV_ES8311_JOB_MIC, KODE_NO_RESOURCES);
+    ao_spy_other_drain();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_play(ao_spy_other(), frames, SYS_FRAMES));
+    (void)run();
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_mic_close(ao_spy()));
+    (void)run();
+    a = (const kode_sys_audio_answer_t *)sys_take(AUDIO_MIC_CLOSE_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_DENIED, a->rc);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_DENIED,
+        kode_sys_audio_mic_read(ao_spy(), frames, SYS_FRAMES, NULL), "it gave the reader up");
+
+    finish(KDRV_ES8311_JOB_PLAY, KODE_OK);
+    ao_spy_other_drain();
+    ao_spy_drain();
+}
+
+TEST_CASE("a close with nobody to answer leaves another's recording alone", "[audio_ao]")
+{
+    static int16_t frames[SYS_FRAMES];
+
+    /* An Active Object's reader, its open not answered yet. */
+    stream_ready();
+    ao_spy_drain();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_mic_open(ao_spy()));
+    (void)run();
+    audio_mic_close_request(NULL, NULL, 0U, NULL);
+    (void)run();
+    TEST_ASSERT_EQUAL_UINT(0U, s_mic_ends);
+    finish(KDRV_ES8311_JOB_OPEN, KODE_OK);
+    finish(KDRV_ES8311_JOB_MIC, KODE_NO_RESOURCES);
+
+    /* Its recording into memory. */
+    ao_spy_drain();
+    s_mic_ends = 0U;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_record(ao_spy(), frames, SYS_FRAMES, SYS_REC_MS));
+    (void)run();
+    audio_mic_close_request(NULL, NULL, 0U, NULL);
+    (void)run();
+    TEST_ASSERT_EQUAL_UINT(0U, s_mic_ends);
+
+    finish(KDRV_ES8311_JOB_RECORD, KODE_OK);
+    ao_spy_drain();
+}
+
+TEST_CASE("a reader another opens is not the one an Active Object opened before", "[audio_ao]")
+{
+    static int16_t frames[SYS_FRAMES];
+
+    sys_mic_opened();
+    finish(KDRV_ES8311_JOB_MIC, KODE_NO_RESOURCES);
+    audio_mic_open_request(NULL, NULL, NULL, 0U, NULL);
+    (void)run();
+    TEST_ASSERT_EQUAL_INT(KDRV_ES8311_JOB_MIC, sub_type(s_nsub - 1U));
+
+    s_mic_number = MIC_NUMBER + 1U;
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_audio_mic_read(ao_spy(), frames, SYS_FRAMES, NULL));
+
+    audio_mic_close_request(NULL, NULL, 0U, NULL);
+    (void)run();
+    finish(KDRV_ES8311_JOB_MIC, KODE_OK);
+    ao_spy_drain();
+}
+
 /** @brief The body of the full-queue case, run in a child: the asker's queue is full, then AO_Audio answers into it. */
 static void full_asker_body(void *arg)
 {
@@ -2744,6 +3275,21 @@ TEST_CASE("a sound playing refuses the round and is not cut", "[audio_ao][lowpow
     finish(KDRV_ES8311_JOB_TONE, KODE_OK);
 }
 
+TEST_CASE("a reader that records refuses the round and is not cut", "[audio_ao][lowpower]")
+{
+    mic_open_plain();
+
+    lp_round(AO_Audio, KODE_LP_ASLEEP);
+    (void)run();
+    lp_expect_answer(true, "audio recording");
+    lp_expect_no_more();
+    TEST_ASSERT_EQUAL_UINT(0U, s_mic_ends);
+
+    audio_mic_close_request(NULL, NULL, 0U, NULL);
+    (void)run();
+    finish(KDRV_ES8311_JOB_MIC, KODE_OK);
+}
+
 TEST_CASE("the production row refuses the round", "[audio_ao][lowpower]")
 {
     audio_up();
@@ -2829,6 +3375,8 @@ TEST_CASE("with no codec every kode_sys audio request is answered with the statu
     TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_record(ao_spy(), frames, SYS_FRAMES, SYS_REC_MS));
     TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_record_file(ao_spy(), "/storage/x.wav", SYS_REC_MS));
     TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_stream_open(ao_spy()));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_mic_open(ao_spy()));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_mic_close(ao_spy()));
     kdrv_es8311_info_StubWithCallback(&fill_info);
     TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_audio_info_read(ao_spy()));
     (void)qf_support_settle(AO_Audio);
@@ -2840,6 +3388,10 @@ TEST_CASE("with no codec every kode_sys audio request is answered with the statu
     f = (const kode_sys_audio_file_answer_t *)sys_take(AUDIO_FILE_RSP_SIG);
     TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_DENIED, f->rc);
     a = (const kode_sys_audio_answer_t *)sys_take(AUDIO_STREAM_OPEN_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_DENIED, a->rc);
+    a = (const kode_sys_audio_answer_t *)sys_take(AUDIO_MIC_OPEN_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_DENIED, a->rc);
+    a = (const kode_sys_audio_answer_t *)sys_take(AUDIO_MIC_CLOSE_RSP_SIG);
     TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_DENIED, a->rc);
     i = (const kode_sys_audio_info_answer_t *)sys_take(AUDIO_INFO_RSP_SIG);
     TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_OK, i->rc);

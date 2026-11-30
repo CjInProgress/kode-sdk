@@ -53,6 +53,9 @@ static unsigned s_psram_refusals;
  * start: 0 unless a case asked for a refusal partway through. */
 static unsigned s_psram_grants;
 
+/* How many of the next khal_task_start() calls find no memory. */
+static unsigned s_task_refusals;
+
 /* What khal_task_stack_in_psram() answers: a host stack is never in PSRAM
  * unless a case says so. */
 static bool s_stack_in_psram;
@@ -107,6 +110,7 @@ void fake_system_reset(void)
     s_rng                  = RNG_SEED;
     s_image_verify_result  = ESP_OK;
     s_psram_refusals       = 0U;
+    s_task_refusals        = 0U;
     s_psram_grants         = 0U;
     s_stack_in_psram       = false;
     s_in_isr               = false;
@@ -399,6 +403,11 @@ typedef struct {
 
 static void fake_slot_ends(void);
 
+void fake_task_refuse(unsigned n)
+{
+    s_task_refusals = n;
+}
+
 /** @brief Body of every started task: take the context, run the function, end. */
 static void fake_task_main(void *ctx_ptr)
 {
@@ -418,6 +427,11 @@ kode_status_t khal_task_start(khal_task_fn_t fn, const char *name,
     if ( (NULL == fn) || (NULL == name) || (0U == stack_bytes) )
     {
         return KODE_DENIED;
+    }
+    if ( 0U < s_task_refusals )
+    {
+        --s_task_refusals;
+        return KODE_NO_RESOURCES;
     }
     fake_task_ctx_t *const ctx = malloc(sizeof(*ctx));
     if ( NULL == ctx )

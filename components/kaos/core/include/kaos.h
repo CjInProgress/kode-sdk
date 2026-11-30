@@ -322,38 +322,12 @@ void audio_info_request(void *out, khal_sem_t done, uint32_t gen,
  *
  * @p path arrives already resolved: AO_Audio does not know the current directory.
  * The bytes go out through AO_Storage's whole-buffer write, with no size ceiling.
- * The waiter is optional; the outcome is published as well (AudioFileRspEvt).
+ * The outcome is published (AudioFileRspEvt).
  *
- * @param path  Absolute, already resolved.
- * @param ms    How long to record.
- * @param rc    Where the outcome goes. May be NULL.
- * @param bytes How long the file is. May be NULL.
- * @param done  Signalled when it is over. May be NULL.
- * @param gen   The caller's tag for this request.
- * @param ack   Where @p gen is written back, just before @p done.
+ * @param path Absolute, already resolved.
+ * @param ms   How long to record.
  */
-void audio_record_file_request(const char *path, uint32_t ms, uint32_t *rc,
-                               uint32_t *bytes, khal_sem_t done, uint32_t gen,
-                               uint32_t *ack);
-
-/**
- * @brief Record a whole sound and wake the caller (AUDIO_REC_REQ_SIG).
- *
- * From a task, never from an Active Object: the caller sleeps on @p done until
- * the recording ends. @p buf must outlive the request; it has one writer, and
- * nothing reads it until that writer is done.
- *
- * @param buf    Where the frames go.
- * @param frames The most to record.
- * @param got    How many arrived. May be NULL.
- * @param rc     Where the outcome goes, as a kode_status_t.
- * @param done   Signalled when it is over, either way.
- * @param gen    The caller's tag for this request.
- * @param ack    Where @p gen is written back, just before @p done.
- */
-void audio_record_request(int16_t *buf, uint32_t frames, uint32_t *got,
-                          uint32_t *rc, khal_sem_t done, uint32_t gen,
-                          uint32_t *ack);
+void audio_record_file_request(const char *path, uint32_t ms);
 
 /**
  * @brief Open the stream, and wake the caller once it is playing
@@ -384,6 +358,39 @@ void audio_stream_open_request(uint32_t *rc, khal_sem_t done, uint32_t gen,
  */
 void audio_stream_close_request(uint32_t *rc, khal_sem_t done, uint32_t gen,
                                 uint32_t *ack);
+
+/**
+ * @brief Open the microphone's reader, and wake the caller once it records
+ *        (AUDIO_MIC_OPEN_REQ_SIG).
+ *
+ * The same contract as audio_stream_open_request(). Frames are then taken
+ * straight from the driver's ring with kdrv_es8311_mic_read(). The reader
+ * holds the codec until it is closed or its recording ends, and every other
+ * sound is refused meanwhile.
+ *
+ * @param id   Where the recording's number goes; meant only with KODE_OK. May be NULL.
+ * @param rc   Where the outcome goes, as a kode_status_t.
+ * @param done Signalled once the microphone records, or refused.
+ * @param gen  The caller's tag for this request.
+ * @param ack  Where @p gen is written back, just before @p done.
+ */
+void audio_mic_open_request(uint32_t *id, uint32_t *rc, khal_sem_t done, uint32_t gen,
+                            uint32_t *ack);
+
+/**
+ * @brief End the reader's recording, and wake the caller once the codec is
+ *        free (AUDIO_MIC_CLOSE_REQ_SIG).
+ *
+ * The same contract as audio_stream_open_request(). What the ring still holds
+ * stays readable until the next reader opens.
+ *
+ * @param rc   Where the outcome goes: KODE_DENIED when none is recording.
+ * @param done Signalled once the recording has ended, or when there is none.
+ * @param gen  The caller's tag for this request.
+ * @param ack  Where @p gen is written back, just before @p done.
+ */
+void audio_mic_close_request(uint32_t *rc, khal_sem_t done, uint32_t gen,
+                             uint32_t *ack);
 
 /*
  * ---- The asks: kode_sys's requests, answered to the asking AO ----
@@ -451,8 +458,32 @@ kode_status_t audio_stream_close_ask(QActive *who);
 bool audio_stream_writer_is(QActive const *who);
 
 /**
- * @brief End the samples recording early; its caller gets the frames so far
- *        (AUDIO_REC_STOP_REQ_SIG).
+ * @brief Open the microphone's reader; answered with AUDIO_MIC_OPEN_RSP_SIG once it records, or refused.
+ * @param who The asking AO.
+ * @return As the asks above.
+ */
+kode_status_t audio_mic_open_ask(QActive *who);
+
+/**
+ * @brief Close the reader @p who opened; answered with AUDIO_MIC_CLOSE_RSP_SIG once the codec is free.
+ * @param who The asking AO.
+ * @return As the asks above.
+ */
+kode_status_t audio_mic_close_ask(QActive *who);
+
+/**
+ * @brief Whether @p who is the AO whose ask opened the reader last opened.
+ * @note Reads one atomic AO_Audio publishes; safe from any task. A number read
+ *       with kdrv_es8311_mic_id() BEFORE this says true is @p who's recording.
+ * @param who An AO.
+ * @return true from its open's answer until it closes it or another opens,
+ *         past the end of its recording.
+ */
+bool audio_mic_reader_is(QActive const *who);
+
+/**
+ * @brief End the samples recording, or the reader's, early; what was captured
+ *        is kept (AUDIO_REC_STOP_REQ_SIG).
  *
  * One stop is queued at a time. Ignored when none runs, and for a file recording.
  */

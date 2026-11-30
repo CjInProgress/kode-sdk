@@ -958,23 +958,32 @@ bool kode_haptic_add_profile(const char *name, const uint16_t *pattern_ms, uint3
 /* ---- Audio ---- */
 
 /* 48 kHz, 16-bit, mono WAV or samples only; a stream may also be written as
- * left-right pairs. Audio calls take turns, and a play or a
- * recording to a file or a buffer keeps its turn to the end. A call that finds the speaker
- * or microphone held waits up to KODE_AUDIO_BUSY_MS, then fails with "audio is
- * busy"; a background recording waits the same, then ends with no frames.
- * kode_audio_set(), kode_audio_get(), kode_audio_play_stop(), kode_audio_is_playing(),
- * kode_audio_record_status() and kode_audio_stream_write() take no turn. A
- * setting lasts this boot. A sound is refused while a recording runs, and a
- * recording while a sound plays in the background. The stream
- * (kode_audio_stream_open()) is opened and closed apart from its writes, and
- * while it is open every other sound and recording is refused at once. */
+ * left-right pairs. Audio calls take turns, and a play or a recording to a file
+ * or a buffer keeps its turn to the end. A call waits for a play's turn until it
+ * is over; for a recording's, which can be hours, up to KODE_AUDIO_BUSY_MS, and
+ * then it fails with "audio is busy: a recording is running". A call that finds
+ * the speaker or microphone held by something else waits as long, then fails
+ * with "audio is busy"; a background recording waits the same, then ends with
+ * no frames. kode_audio_set(), kode_audio_get(), kode_audio_play_stop(),
+ * kode_audio_is_playing(), kode_audio_record_status(), kode_audio_record_stop(),
+ * kode_audio_stream_write(), kode_audio_mic_read() and kode_audio_mic_close()
+ * take no turn. A setting lasts this boot. A sound is refused while a recording
+ * runs, and a recording while a sound plays in the background. The stream
+ * (kode_audio_stream_open()) is opened and closed apart from its writes, the
+ * microphone (kode_audio_mic_open()) apart from its reads, and while one of them
+ * is open every other sound and recording is refused at once.
+ *
+ * A write to the internal flash stops the codec while it lasts: a file written
+ * on "flash/..." while something records takes sound from it, and nothing says
+ * so. The card's writes take none. */
 
 #define KODE_AUDIO_BUSY_MS       5000U   /**< How long a call waits for the audio path.  */
 #define KODE_AUDIO_TONE_MAX_MS   65535U  /**< The longest tone, ms.                      */
 #define KODE_AUDIO_TONE_HZ_MIN   400U    /**< The lowest tone, Hz.                       */
 #define KODE_AUDIO_TONE_HZ_MAX   3400U   /**< The highest tone, Hz.                      */
-#define KODE_AUDIO_RECORD_MAX_MS 30000U  /**< The longest recording, ms.                 */
+#define KODE_AUDIO_RECORD_MAX_MS 7200000U /**< The longest recording, ms: two hours.      */
 #define KODE_AUDIO_STREAM_IDLE_MS 10000U /**< A stream left this long without a write is closed. */
+#define KODE_AUDIO_MIC_LATE_MS   5000U   /**< A microphone read this late ends its recording. */
 
 /** @brief What a recording in the background has done. */
 typedef struct {
@@ -1120,13 +1129,24 @@ uint32_t kode_audio_get(const char *setting);
 /**
  * @brief Record the microphone into a WAV file and wait until it is written.
  *
- * Blocks. Refused while a recording or a sound runs in the background. AO_Storage
- * writes the file outside the file calls' turn. A medium that refuses the file
- * as denied reads "audio is busy", like a held microphone.
+ * Blocks. Refused while a recording or a sound runs in the background.
+ * kode_audio_record_stop() from another task ends it early, and the file holds
+ * what was recorded.
+ *
+ * To the card it is written as it is recorded, a piece of 1.4 seconds at a
+ * time, and the file is a whole WAV after each one. To the flash it is recorded
+ * in PSRAM, 96 KB a second, and written at the end. A file of that name is
+ * replaced at the first write, so a microphone that cannot be opened leaves it.
+ * A failure after that, such as a card that is full, keeps what the file holds,
+ * and kode_error() says how much of the time it is. So does the writing falling
+ * KODE_AUDIO_MIC_LATE_MS behind the sound: a slow card, or another task's file
+ * call that takes that long. Until the call returns another task may read the
+ * file, and must not write, move or remove it.
  *
  * @param path "sd/..." or "flash/...", whose folder exists.
  * @param ms   1 to KODE_AUDIO_RECORD_MAX_MS.
- * @return true when the file is written; false with kode_error() saying why.
+ * @return true when the file holds the recording, one ended early included;
+ *         false with kode_error() saying why.
  */
 bool kode_audio_record_file(const char *path, uint32_t ms);
 
@@ -1141,10 +1161,9 @@ bool kode_audio_record_file(const char *path, uint32_t ms);
  *
  * The frames are 48 kHz mono 16-bit samples. The recording lasts @p ms or
  * until @p cap frames are in, whichever is first, so a buffer smaller than the
- * time asked ends it early. @p frames can also be below that: the codec hands
- * over what it has when the recording ends, down to none. Frames past
- * @p frames are not written. The SDK records into memory of its own that it
- * keeps after the first call, and the frames are copied out at the end.
+ * time asked ends it early. kode_audio_record_stop() from another task ends it
+ * too: it is true, and @p frames says how many are in. Frames past @p frames
+ * are not written.
  *
  * @param buf    Where the frames go; what it holds after a failure is unspecified.
  * @param cap    Its room, in frames, above 0.
@@ -1157,8 +1176,10 @@ bool kode_audio_record_samples(int16_t *buf, uint32_t cap, uint32_t ms, uint32_t
 /**
  * @brief Record the microphone into memory in the background; the previous recording is dropped.
  *
- * Returns once the recording has started. A recording that fails to run ends
- * with no frames and a warning is logged.
+ * Returns once the recording has started. It takes the PSRAM for all of
+ * @p max_ms, 96 KB a second, and fails if there is not that much. A recording
+ * that fails later keeps the frames it has, down to none, and a warning is
+ * logged.
  *
  * @param max_ms 1 to KODE_AUDIO_RECORD_MAX_MS: the longest it records.
  * @return true when it started; false with kode_error() saying why.
@@ -1172,9 +1193,16 @@ bool kode_audio_record_start(uint32_t max_ms);
 kode_audio_record_status_t kode_audio_record_status(void);
 
 /**
- * @brief End the recording early and keep what it has.
+ * @brief End the recording early and keep what it has, also one of
+ *        kode_audio_record_file() or kode_audio_record_samples() another task waits for.
+ *
+ * Takes no turn, so it works while another task's call blocks. It returns once
+ * the microphone is closed: what it held is still being read and written then,
+ * and the file is whole when the call that records it returns.
+ *
  * @return true when no recording runs any more; false when none was ever
- *         started or it did not end in time, with kode_error() saying why.
+ *         started, the last kode_audio_record_start() failed and none has
+ *         begun since, or it did not end in time, with kode_error() saying why.
  */
 bool kode_audio_record_stop(void);
 
@@ -1189,6 +1217,54 @@ bool kode_audio_record_stop(void);
  * @return true when the file is written; false with kode_error() saying why.
  */
 bool kode_audio_record_save(const char *path);
+
+/**
+ * @brief Open the microphone for sound read a piece at a time.
+ *
+ * Blocks until the microphone records. Waits its turn for it like
+ * kode_audio_record_file(); refused at once while a sound plays or a recording
+ * runs in the background, the stream is open or the microphone is open
+ * already. The app has one. It records with no limit of time until it is
+ * closed, and while it does every other sound and recording is refused at once
+ * with "audio is busy: the microphone is open". What is read has no holes but
+ * those of a write to the internal flash: a task that falls
+ * KODE_AUDIO_MIC_LATE_MS behind ends the recording, what it held until then is
+ * still read unless another recording opens, and the read after it says so.
+ * The other calls have the codec again from that end.
+ *
+ * @return true when the microphone records; false with kode_error() saying why.
+ */
+bool kode_audio_mic_open(void);
+
+/**
+ * @brief Read frames from the microphone kode_audio_mic_open() opened.
+ *
+ * Blocks until @p count have arrived, @p ms at most. Takes no turn, so the
+ * settings and the other calls are not kept waiting behind a reader. One task
+ * reads at a time. Like every call of this layer it is for tasks, never for an
+ * Active Object.
+ *
+ * @param frames Where the 48 kHz mono 16-bit frames go: room for @p count.
+ * @param count  How many, above 0.
+ * @param ms     The longest to wait for them; 0 takes what there is and returns.
+ * @param got    Out, may be NULL: the frames that arrived, also on failure.
+ * @return true when all @p count arrived. false with kode_error() saying why:
+ *         fewer have arrived (@p got says how many, and the microphone stays
+ *         open), it is not open, or its recording ended because nobody read
+ *         it, the microphone failed, something else ended it or another
+ *         recording opened before the rest of it was read.
+ */
+bool kode_audio_mic_read(int16_t *frames, uint32_t count, uint32_t ms, uint32_t *got);
+
+/**
+ * @brief Close the microphone.
+ *
+ * Blocks, and takes no turn. What was not read is lost.
+ *
+ * @return true when the codec is free again, its recording ended before
+ *         included; false with kode_error() saying why.
+ */
+bool kode_audio_mic_close(void);
 
 /* ---- Wi-Fi ---- */
 

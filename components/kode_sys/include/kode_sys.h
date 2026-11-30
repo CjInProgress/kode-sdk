@@ -200,10 +200,13 @@ kode_status_t kode_sys_audio_mic_gain(uint8_t db);
 kode_status_t kode_sys_audio_mute(bool on);
 
 /**
- * @brief End a recording into memory early, whoever asked for it (the stops' rule above).
- * @note That recording answers KODE_OK with the frames so far. One stop waits
- *       at most; another call meanwhile adds nothing. Ignored while nothing
- *       records, and for a recording into a file.
+ * @brief End a recording into memory or the microphone's reader early, whoever
+ *        asked for it (the stops' rule above).
+ * @note A recording answers KODE_OK with the frames so far; a reader hands out
+ *       what it holds and is then KODE_DENIED. One stop waits at most; another
+ *       call meanwhile adds nothing. Ignored while nothing records, and for
+ *       one of kode_sys_audio_record_file(). The standard layer's recordings,
+ *       to a file too, read the microphone's reader: they end.
  */
 void kode_sys_audio_record_stop(void);
 
@@ -943,8 +946,9 @@ kode_status_t kode_sys_ir_capture(QActive *me, kode_sys_ir_symbol_t *out, size_t
  */
 kode_status_t kode_sys_ir_last(QActive *me);
 
-/* ---- Audio, AO_Audio: six kinds, the info, a play, a recording, a recording
- *      into a file, the stream's open and its close ---- */
+/* ---- Audio, AO_Audio: eight kinds, the info, a play, a recording, a recording
+ *      into a file, the stream's open and its close, and the microphone's
+ *      reader's open and its close ---- */
 
 /** @brief The one sample rate: everything is 48 kHz, 16-bit, mono; resample before calling. */
 #define KODE_SYS_AUDIO_RATE_HZ     48000U
@@ -970,6 +974,9 @@ kode_status_t kode_sys_ir_last(QActive *me);
 #define KODE_SYS_AUDIO_STREAM_IDLE_MS  10000U
 #endif
 
+/** @brief The frames the microphone's reader holds (5 s): how far behind an app may fall. */
+#define KODE_SYS_AUDIO_MIC_FRAMES  240000U
+
 /** @brief The longest path a recording into a file names, NUL included. */
 #define KODE_SYS_AUDIO_PATH_MAX  96U
 
@@ -986,8 +993,9 @@ typedef AudioInfoRspEvt kode_sys_audio_info_answer_t;
 /* cppcheck-suppress misra-c2012-2.3 ; an answer's name for the apps that read it, never used inside the SDK */
 /**
  * @brief Answers a play (AUDIO_DONE_SIG), a recording (AUDIO_REC_RSP_SIG, with
- *        @c frames written) and the stream's open and close
- *        (AUDIO_STREAM_OPEN_RSP_SIG, AUDIO_STREAM_CLOSE_RSP_SIG): @c rc.
+ *        @c frames written), the stream's open and close
+ *        (AUDIO_STREAM_OPEN_RSP_SIG, AUDIO_STREAM_CLOSE_RSP_SIG) and the
+ *        reader's (AUDIO_MIC_OPEN_RSP_SIG, AUDIO_MIC_CLOSE_RSP_SIG): @c rc.
  */
 typedef AudioDoneEvt kode_sys_audio_answer_t;
 
@@ -1058,6 +1066,27 @@ kode_status_t kode_sys_audio_stream_open(QActive *me);
  * @return As the requests' rules above.
  */
 kode_status_t kode_sys_audio_stream_close(QActive *me);
+
+/**
+ * @brief Open the microphone's reader; it holds the codec until it ends.
+ * @note Only @p me reads (kode_sys_audio_mic_read()) and closes the reader it opened.
+ * @note The recording ends by itself once KODE_SYS_AUDIO_MIC_FRAMES wait to be
+ *       read: what is read has no holes but those of a write to the internal
+ *       flash, which stops the codec. Nobody is answered: the read after the
+ *       last of them is KODE_NO_RESOURCES.
+ * @param me The asking AO; AUDIO_MIC_OPEN_RSP_SIG answers it once the microphone records.
+ * @return As the requests' rules above.
+ */
+kode_status_t kode_sys_audio_mic_open(QActive *me);
+
+/**
+ * @brief Close the reader and give the codec back; what was not read is lost.
+ * @param me The asking AO; AUDIO_MIC_CLOSE_RSP_SIG answers it, with KODE_DENIED
+ *           when its recording has ended, another opened the reader, or its
+ *           open is not answered yet.
+ * @return As the requests' rules above.
+ */
+kode_status_t kode_sys_audio_mic_close(QActive *me);
 
 /* ---- Motion, AO_Imu (the QMI8658A and the QMC5883P): three kinds, an IMU
  *      sample, a magnetometer sample and the calibration (get, set and clear) ---- */
@@ -1974,6 +2003,23 @@ uint32_t kode_sys_button_read_presses(uint8_t id);
  */
 kode_status_t kode_sys_audio_stream_write(QActive const *me, const int16_t *frames, size_t n,
                                           uint8_t channels, size_t *taken);
+
+/**
+ * @brief Take the frames the reader @p me opened has for it. Never waits.
+ * @note A recording that has ended still hands out what it holds, until @p me
+ *       closes it or another reader opens.
+ * @param me     The AO that opened it.
+ * @param frames Where they go: room for @p n.
+ * @param n      The most to take.
+ * @param got    Out: how many arrived; may be NULL.
+ * @return KODE_OK when @p n arrived, KODE_TIMEOUT when fewer have so far;
+ *         once the recording has ended and what it held is read,
+ *         KODE_NO_RESOURCES when @p me fell KODE_SYS_AUDIO_MIC_FRAMES behind,
+ *         KODE_IO_ERROR when the codec failed, KODE_DENIED when it was
+ *         stopped. KODE_DENIED too when @p me has no reader or @p frames is
+ *         NULL.
+ */
+kode_status_t kode_sys_audio_mic_read(QActive const *me, int16_t *frames, size_t n, size_t *got);
 
 /**
  * @brief Whether a hold is on, whoever started it.

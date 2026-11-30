@@ -12,6 +12,8 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#define FAKE_LOCK_CUT 100U   /**< How many times shorter a bounded wait for a real lock is. */
+
 /* Distinct real addresses: a create() is never NULL, and a mutex cannot pass for a semaphore. */
 static int s_mutex_token;
 static int s_sem_token;
@@ -144,6 +146,18 @@ void khal_mutex_lock(khal_mutex_t m)
     {
         (void)xSemaphoreTake((SemaphoreHandle_t)m, portMAX_DELAY);
     }
+}
+
+bool khal_mutex_lock_timeout(khal_mutex_t m, uint32_t ms)
+{
+    bool got = true;
+
+    if ( (NULL != m) && (m != &s_mutex_token) )
+    {
+        /* A real wait, cut short: the lock's holder is a task of the case's own. */
+        got = (xSemaphoreTake((SemaphoreHandle_t)m, pdMS_TO_TICKS(ms / FAKE_LOCK_CUT)) == pdTRUE);
+    }
+    return got;
 }
 
 void khal_mutex_unlock(khal_mutex_t m)

@@ -9,13 +9,11 @@
 
 #include "kaos.h"
 #include "khal_sync.h"
-#include "khal_system.h"
 #include "kdrv_es8311.h"
 #include "kes_fields.h"
 #include "ktone.h"
 
 #include <stddef.h>
-#include <string.h>
 
 _Static_assert(KODE_SYS_AUDIO_RATE_HZ == KDRV_ES8311_RATE_HZ,
                "the facade's sample rate is the codec's");
@@ -23,6 +21,8 @@ _Static_assert(KODE_SYS_AUDIO_BUF_SECONDS == KDRV_ES8311_BUF_SECONDS,
                "the facade's longest sound is the codec buffer's");
 _Static_assert(KODE_SYS_AUDIO_STREAM_FRAMES == KDRV_ES8311_STREAM_FRAMES,
                "the facade's stream window is the codec ring's");
+_Static_assert(KODE_SYS_AUDIO_MIC_FRAMES == KDRV_ES8311_MIC_FRAMES,
+               "the facade's reader window is the codec ring's");
 _Static_assert(KODE_SYS_AUDIO_HZ_MIN == KTONE_HZ_MIN, "the facade's lowest tone is the detector's");
 _Static_assert(KODE_SYS_AUDIO_HZ_MAX == KTONE_HZ_MAX, "the facade's highest tone is the detector's");
 
@@ -44,30 +44,27 @@ _Static_assert(offsetof(kode_sys_audio_info_t, mute) == offsetof(kdrv_es8311_inf
                "mute where the driver's is");
 _Static_assert(KODE_SYS_AUDIO_PATH_MAX == KODE_PATH_MAX, "the facade's path is AO_Audio's");
 
-/* ---- Audio state: one claim for the waiting calls, frames staged in this file's own buffer ---- */
+/* ---- Audio state: one claim for the waiting calls ---- */
 static khal_mutex_t s_audio_lock;             /**< Guards the busy flags and the generation. */
 static khal_sem_t   s_audio_sem;              /**< The waiting calls sleep here.      */
 static bool         s_audio_busy;             /**< A waiting audio call holds the claim. */
 static uint32_t     s_audio_gen;              /**< Never 0.                           */
-static uint32_t     s_audio_frames;           /**< What a recording brought back.     */
 static uint32_t     s_audio_rc;               /**< The activity's kode_status_t.      */
 static uint32_t     s_audio_ack;              /**< Whose answer that is.              */
 static khal_sem_t   s_audio_info_sem;         /**< kode_block_audio_info() sleeps here. */
 static bool         s_audio_info_busy;        /**< An info call holds its claim.      */
 static uint32_t     s_audio_info_ack;         /**< Whose info answer that is.         */
 static kdrv_es8311_info_t s_audio_info;       /**< What AO_Audio answers an info call into. */
-static uint32_t     s_audio_bytes;            /**< The length kode_block_audio_record_file() is told. */
-static int16_t     *s_audio_stage;            /**< See audio_stage().                 */
 static bool         s_stream_on;              /**< The claim is an open stream's. Guarded by s_audio_lock. */
 static uint32_t     s_stream_id;              /**< The driver's number of that stream. Guarded by s_audio_lock. */
 static uint8_t      s_stream_channels;        /**< What its writer said it writes. Guarded by s_audio_lock. */
+static uint32_t     s_mic_id;                 /**< The claim is this reader's; 0: no reader's. Guarded by s_audio_lock. */
+static uint32_t     s_audio_mic_open;         /**< The number AO_Audio answers a reader's open with. */
 
 /** @brief How long kode_block_audio_info() waits for AO_Audio: a liveness bound. */
 #define KODE_AUDIO_INFO_WAIT_MS  100U
 /** @brief On top of a sound's own length: opening the codec and the settling either side of it. */
 #define KODE_AUDIO_WAIT_MARGIN_MS  3000U
-/** @brief On top of that again when the sound goes to a medium: one chunked whole-buffer write onto FAT. */
-#define KODE_AUDIO_FILE_MARGIN_MS 30000U
 
 void kode_sys_audio_init(void)
 {
@@ -78,17 +75,13 @@ void kode_sys_audio_init(void)
     s_audio_info_sem  = khal_sem_create();
     s_audio_info_busy = false;
     s_audio_info_ack  = 0U;
+    s_mic_id          = 0U;
 }
 
 /*
  * ---- Audio ----
- * The calls that wait share one claim, one semaphore and one generation counter,
- * and move their frames through a buffer of this file's: the driver's buffer
- * belongs to AO_Audio and its worker alone.
+ * The calls that wait share one claim, one semaphore and one generation counter.
  */
-
-/** @brief Alignment of the staging buffer. */
-#define KODE_AUDIO_STAGE_ALIGN  64U
 
 /** @brief Frames per millisecond at the one sample rate. */
 #define KODE_AUDIO_FRAMES_PER_MS  (KODE_SYS_AUDIO_RATE_HZ / KODE_SYS_MS_PER_S)
@@ -134,7 +127,8 @@ static bool stream_alive(void)
  * a claim whose stream is no longer the one the driver has open is nobody's,
  * and this call takes it. kode_block_audio_stream_close() gives up the
  * stream's mark before it shuts the ring, so a close that is draining is
- * never read that way.
+ * never read that way. A reader's claim goes the same way once its recording
+ * has ended by itself.
  *
  * @param[out] gen This call's own tag.
  * @return true when this caller took it, and must release it again.
@@ -147,6 +141,11 @@ static bool audio_claim(uint32_t *gen)
     if ( s_audio_busy && s_stream_on && !stream_alive() )
     {
         s_stream_on  = false;
+        s_audio_busy = false;
+    }
+    if ( s_audio_busy && (0U != s_mic_id) && !kdrv_es8311_mic_on(s_mic_id) )
+    {
+        s_mic_id     = 0U;
         s_audio_busy = false;
     }
     if ( !s_audio_busy )
@@ -203,20 +202,6 @@ static void audio_info_release(void)
 static uint32_t audio_wait_ms(uint32_t frames)
 {
     return (frames / KODE_AUDIO_FRAMES_PER_MS) + KODE_AUDIO_WAIT_MARGIN_MS;
-}
-
-/**
- * @brief The staging buffer the waiting calls move frames through: PSRAM, taken on first use, never freed.
- * @return The buffer, KODE_SYS_AUDIO_MAX_FRAMES long, or NULL.
- */
-static int16_t *audio_stage(void)
-{
-    if ( NULL == s_audio_stage )
-    {
-        s_audio_stage = (int16_t *)khal_alloc_psram(
-            KODE_AUDIO_STAGE_ALIGN, (size_t)KODE_SYS_AUDIO_MAX_FRAMES * sizeof(int16_t));
-    }
-    return s_audio_stage;
 }
 
 kode_status_t kode_sys_audio_tone(uint16_t hz, uint16_t ms, uint8_t amp_pct)
@@ -278,6 +263,7 @@ kode_status_t kode_sys_audio_mute(bool on)
     return audio_setting_rc(audio_setting_request((uint16_t)KDRV_ES_OUT_MUTE, value));
 }
 
+/* cppcheck-suppress misra-c2012-8.7 ; a facade call: the apps outside this tree call it */
 void kode_sys_audio_record_stop(void)
 {
     audio_rec_stop_request();
@@ -304,41 +290,6 @@ kode_status_t kode_block_audio_info(kdrv_es8311_info_t *out)
         rc   = KODE_OK;
     }
     audio_info_release();
-    return rc;
-}
-
-kode_status_t kode_block_audio_record_file(const char *path, uint32_t ms,
-                                     uint32_t *bytes)
-{
-    kode_status_t rc  = KODE_TIMEOUT;
-    uint32_t      gen = 0U;
-
-    if ( (NULL == path) || (0U == ms) )
-    {
-        return KODE_DENIED;
-    }
-    if ( !audio_claim(&gen) )
-    {
-        return KODE_DENIED;
-    }
-    /* The length is lent from this file's storage: AO_Audio writes it once the file is out. */
-    s_audio_rc    = (uint32_t)KODE_ERROR;
-    s_audio_bytes = 0U;
-    audio_record_file_request(path, ms, &s_audio_rc, &s_audio_bytes,
-                              s_audio_sem, gen, &s_audio_ack);
-
-    /* The recording's length, the codec's open, and a write that can be a megabyte onto FAT. */
-    if ( kode_sys_answer_await(s_audio_sem, &s_audio_ack, gen,
-                              audio_wait_ms(ms * KODE_AUDIO_FRAMES_PER_MS)
-                              + KODE_AUDIO_FILE_MARGIN_MS) )
-    {
-        rc = (kode_status_t)s_audio_rc;
-        if ( NULL != bytes )
-        {
-            *bytes = s_audio_bytes;
-        }
-    }
-    audio_release();
     return rc;
 }
 
@@ -455,6 +406,112 @@ bool kode_block_audio_stream_is_open(void)
     return on;
 }
 
+/* ---- The microphone's reader: the open takes the audio claim, the close or the recording's end gives it back ---- */
+
+kode_status_t kode_block_audio_mic_open(uint32_t *id)
+{
+    kode_status_t rc  = KODE_TIMEOUT;
+    uint32_t      gen = 0U;
+
+    if ( NULL == id )
+    {
+        return KODE_DENIED;
+    }
+    *id = 0U;
+    if ( !audio_claim(&gen) )
+    {
+        return KODE_DENIED;
+    }
+    /* The number is lent from this file's storage: the wait is bounded and can end first. */
+    s_audio_rc       = (uint32_t)KODE_ERROR;
+    s_audio_mic_open = 0U;
+    audio_mic_open_request(&s_audio_mic_open, &s_audio_rc, s_audio_sem, gen, &s_audio_ack);
+    if ( kode_sys_answer_await(s_audio_sem, &s_audio_ack, gen, KODE_AUDIO_WAIT_MARGIN_MS) )
+    {
+        rc = (kode_status_t)s_audio_rc;
+    }
+    else
+    {
+        /* A recording that starts after this gives up has nobody to read it: the queued close ends it. */
+        audio_mic_close_request(NULL, NULL, 0U, NULL);
+    }
+    if ( KODE_OK == rc )
+    {
+        *id = s_audio_mic_open;
+        khal_mutex_lock(s_audio_lock);
+        s_mic_id = s_audio_mic_open;
+        khal_mutex_unlock(s_audio_lock);
+    }
+    else
+    {
+        audio_release();
+    }
+    return rc;
+}
+
+kode_status_t kode_block_audio_mic_read(uint32_t id, int16_t *frames, size_t n,
+                                        uint32_t ms, size_t *got)
+{
+    /* The driver asks for the number again at every take. */
+    return kdrv_es8311_mic_read(id, frames, n, ms, got);
+}
+
+kode_status_t kode_block_audio_mic_close(uint32_t id)
+{
+    kode_status_t rc  = KODE_TIMEOUT;
+    uint32_t      gen = 0U;
+    bool          on;
+
+    if ( 0U == id )
+    {
+        return KODE_DENIED;
+    }
+    /* The number goes first: from here the claim is this call's until it
+     * returns, whatever the driver says of the recording (audio_claim()). */
+    khal_mutex_lock(s_audio_lock);
+    on = (s_mic_id == id);
+    if ( on )
+    {
+        s_mic_id = 0U;
+        gen      = audio_gen_bump();
+    }
+    khal_mutex_unlock(s_audio_lock);
+    if ( !on )
+    {
+        /* Its recording had ended and the next call took the claim over. */
+        return KODE_OK;
+    }
+
+    s_audio_rc = (uint32_t)KODE_ERROR;
+    audio_mic_close_request(&s_audio_rc, s_audio_sem, gen, &s_audio_ack);
+    if ( kode_sys_answer_await(s_audio_sem, &s_audio_ack, gen, KODE_AUDIO_WAIT_MARGIN_MS) )
+    {
+        rc = (kode_status_t)s_audio_rc;
+        if ( KODE_DENIED == rc )
+        {
+            /* It had ended by itself: there is nothing to close, and the codec is free. */
+            rc = KODE_OK;
+        }
+    }
+    if ( KODE_NO_RESOURCES == rc )
+    {
+        /* Nothing was asked: it still records, and the claim is its own again. */
+        khal_mutex_lock(s_audio_lock);
+        s_mic_id = id;
+        khal_mutex_unlock(s_audio_lock);
+    }
+    else
+    {
+        audio_release();
+    }
+    return rc;
+}
+
+bool kode_block_audio_mic_is_open(uint32_t id)
+{
+    return kdrv_es8311_mic_on(id);
+}
+
 /* ---- kode_sys's requests: AO_Audio answers the asking AO; frames are lent ---- */
 
 kode_status_t kode_sys_audio_info_read(QActive *me)
@@ -538,61 +595,38 @@ kode_status_t kode_sys_audio_stream_close(QActive *me)
     return audio_stream_close_ask(me);
 }
 
-kode_status_t kode_block_audio_record_samples(int16_t *out, size_t cap, size_t *n,
-                                uint32_t ms)
+/* cppcheck-suppress misra-c2012-8.7 ; a facade call: the apps outside this tree call it */
+kode_status_t kode_sys_audio_mic_open(QActive *me)
 {
-    kode_status_t rc  = KODE_TIMEOUT;
-    uint32_t      gen = 0U;
-    uint32_t      want;
-    int16_t      *stage;
+    return audio_mic_open_ask(me);
+}
 
-    if ( (NULL == out) || (0U == cap) || (0U == ms) )
-    {
-        return KODE_DENIED;
-    }
-    want = ms * KODE_AUDIO_FRAMES_PER_MS;
-    if ( (uint32_t)cap < want )
-    {
-        want = (uint32_t)cap;
-    }
-    if ( (uint32_t)KODE_SYS_AUDIO_MAX_FRAMES < want )
-    {
-        want = (uint32_t)KODE_SYS_AUDIO_MAX_FRAMES;
-    }
-    if ( !audio_claim(&gen) )
-    {
-        return KODE_DENIED;
-    }
-    stage = audio_stage();
-    if ( NULL == stage )
-    {
-        audio_release();
-        return KODE_NO_RESOURCES;
-    }
-    /* Recorded into this file's buffer: a file recording accepted meanwhile owns the driver's. */
-    s_audio_rc     = (uint32_t)KODE_ERROR;
-    s_audio_frames = 0U;
-    audio_record_request(stage, want, &s_audio_frames, &s_audio_rc,
-                         s_audio_sem, gen, &s_audio_ack);
+/* cppcheck-suppress misra-c2012-8.7 ; a facade call: the apps outside this tree call it */
+kode_status_t kode_sys_audio_mic_read(QActive const *me, int16_t *frames, size_t n, size_t *got)
+{
+    /* The number first: a reader opened after it is another's, and the opener
+     * is asked after the number is in hand. */
+    uint32_t const id = kdrv_es8311_mic_id();
+    kode_status_t  rc = KODE_DENIED;
 
-    if ( kode_sys_answer_await(s_audio_sem, &s_audio_ack, gen, audio_wait_ms(want)) )
+    if ( NULL != got )
     {
-        /* The count came from another AO: clamp it to what was asked for. */
-        uint32_t got = s_audio_frames;
-        if ( got > want )
-        {
-            got = want;
-        }
-        if ( 0U < got )
-        {
-            (void)memcpy(out, stage, (size_t)got * sizeof(int16_t));
-        }
-        if ( NULL != n )
-        {
-            *n = (size_t)got;
-        }
-        rc = (kode_status_t)s_audio_rc;
+        *got = 0U;
     }
-    audio_release();
+    if ( audio_mic_reader_is(me) )
+    {
+        rc = kdrv_es8311_mic_read(id, frames, n, 0U, got);
+        if ( KODE_ERROR == rc )
+        {
+            /* Another reader opened inside this call. */
+            rc = KODE_DENIED;
+        }
+    }
     return rc;
+}
+
+/* cppcheck-suppress misra-c2012-8.7 ; a facade call: the apps outside this tree call it */
+kode_status_t kode_sys_audio_mic_close(QActive *me)
+{
+    return audio_mic_close_ask(me);
 }
