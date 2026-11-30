@@ -465,12 +465,29 @@ static kode_status_t supply_to_trace(uint8_t pin, bool level, int calls)
     return KODE_OK;
 }
 
+/** @brief The slot's lines let go since this was last cleared, a bit per pin. */
+static uint64_t s_lines_let_go;
+
+/** @brief A line of the slot let go: kept as a bit, so their order is free. */
+static void line_to_mask(uint8_t pin, int calls)
+{
+    (void)calls;
+    s_lines_let_go |= (uint64_t)1U << pin;
+}
+
+/** @brief The six lines of the card's slot. */
+#define CARD_LINES  (((uint64_t)1U << KBSP_PIN_SD_CLK) | ((uint64_t)1U << KBSP_PIN_SD_CMD) \
+                     | ((uint64_t)1U << KBSP_PIN_SD_D0) | ((uint64_t)1U << KBSP_PIN_SD_D1) \
+                     | ((uint64_t)1U << KBSP_PIN_SD_D2) | ((uint64_t)1U << KBSP_PIN_SD_D3))
+
 /** @brief Watch SD_PWR: from here on every drive of it shows in the trace. */
 static void watch_supply(void)
 {
     Mockkhal_gpio_Init();
     khal_gpio_output_StubWithCallback(&supply_to_trace);
     khal_gpio_driven_low_IgnoreAndReturn(false);
+    khal_gpio_release_StubWithCallback(&line_to_mask);
+    s_lines_let_go = 0U;
 }
 
 /** @brief Stop watching SD_PWR. */
@@ -485,6 +502,8 @@ static void unwatch_supply(void)
 static void ready_one_mount(void)
 {
     kdrv_sd_unmount();
+    (void)kdrv_sd_park();
+    khal_delay_ms(KDRV_SD_POWER_OFF_MS);
     fake_sdmmc_fresh_card();
     fake_sdmmc_trace_reset();
     fake_psram_reset();
@@ -576,7 +595,7 @@ TEST_CASE("a write-back that fails ends in an unmount, a supply cycle and a "
     trace_is_n(7U, "mount", 1U);
     trace_is_n(8U, "read", last);    /* the check again, on one line */
     trace_is_n(9U, "write", last);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(KDRV_SD_POWER_OFF_MS + KDRV_SD_POWER_SETTLE_MS,
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(KDRV_SD_POWER_SETTLE_MS + KDRV_SD_CYCLE_MS,
                                      khal_time_ms() - t0,
                                      "the supply is off for its time and settles");
 
@@ -647,7 +666,7 @@ TEST_CASE("a one-line mount that fails is tried once more after another cycle",
     trace_is_n(10U, "mount", 1U);
     trace_is_n(11U, "read", last);
     trace_is_n(12U, "write", last);
-    TEST_ASSERT_EQUAL_UINT32(2U * (KDRV_SD_POWER_OFF_MS + KDRV_SD_POWER_SETTLE_MS),
+    TEST_ASSERT_EQUAL_UINT32(KDRV_SD_POWER_SETTLE_MS + (2U * KDRV_SD_CYCLE_MS),
                              khal_time_ms() - t0);
 
     TEST_ASSERT_EQUAL_INT32(1, field(KDRV_SD_BUS_WIDTH));
@@ -1714,4 +1733,111 @@ TEST_CASE("the dump of a card that is not mounted says why", "[kdrv_sd]")
     fake_klog_reset();
     kdrv_sd_dump();
     TEST_ASSERT_EQUAL_UINT(1U, lines_saying('N', "the slot is empty"));
+}
+
+/* ---- The supply after an unmount ------------------------------------------- */
+
+TEST_CASE("an unmount lets the card's lines go and cuts its supply", "[kdrv_sd]")
+{
+    watch_supply();
+    ready_one_mount();
+    TEST_ASSERT_NOT_NULL(kdrv_sd_mount());
+    fake_sdmmc_trace_reset();
+    s_lines_let_go = 0U;
+
+    kdrv_sd_unmount();
+
+    TEST_ASSERT_EQUAL_UINT(2U, fake_sdmmc_trace_count());
+    trace_is(0U, "unmount");
+    trace_is(1U, "supply off");
+    TEST_ASSERT_TRUE_MESSAGE(CARD_LINES == s_lines_let_go,
+                             "a line still driven feeds a card with no supply");
+    TEST_ASSERT_EQUAL_UINT(0U, loud_lines());
+    unwatch_supply();
+}
+
+TEST_CASE("with nothing mounted an unmount leaves the supply as it is", "[kdrv_sd]")
+{
+    watch_supply();
+    ready_one_mount();
+
+    kdrv_sd_unmount();
+
+    TEST_ASSERT_EQUAL_UINT(0U, fake_sdmmc_trace_count());
+    unwatch_supply();
+}
+
+/* A card that kept some of its charge would come up as it was, half way
+ * through whatever it was doing. */
+TEST_CASE("a mount right after an unmount waits out the supply's off time", "[kdrv_sd]")
+{
+    uint32_t t0;
+
+    watch_supply();
+    ready_one_mount();
+    TEST_ASSERT_NOT_NULL(kdrv_sd_mount());
+    kdrv_sd_unmount();
+    t0 = khal_time_ms();
+
+    TEST_ASSERT_NOT_NULL(kdrv_sd_mount());
+
+    TEST_ASSERT_EQUAL_UINT32(KDRV_SD_POWER_OFF_MS + KDRV_SD_POWER_SETTLE_MS, khal_time_ms() - t0);
+    unwatch_supply();
+}
+
+TEST_CASE("a mount waits only for what is left of the supply's off time", "[kdrv_sd]")
+{
+    uint32_t t0;
+
+    watch_supply();
+    ready_one_mount();
+    TEST_ASSERT_NOT_NULL(kdrv_sd_mount());
+    kdrv_sd_unmount();
+    khal_delay_ms(KDRV_SD_POWER_OFF_MS - 1U);
+    t0 = khal_time_ms();
+    TEST_ASSERT_NOT_NULL(kdrv_sd_mount());
+    TEST_ASSERT_EQUAL_UINT32(1U + KDRV_SD_POWER_SETTLE_MS, khal_time_ms() - t0);
+
+    kdrv_sd_unmount();
+    khal_delay_ms(KDRV_SD_POWER_OFF_MS);
+    t0 = khal_time_ms();
+    TEST_ASSERT_NOT_NULL(kdrv_sd_mount());
+    TEST_ASSERT_EQUAL_UINT32(KDRV_SD_POWER_SETTLE_MS, khal_time_ms() - t0);
+    unwatch_supply();
+}
+
+TEST_CASE("a cycle between two one-line tries lets the lines go too", "[kdrv_sd]")
+{
+    fake_sdmmc_fail_wide_writes(true);
+    watch_supply();
+    ready_one_mount();
+    s_lines_let_go = 0U;
+
+    TEST_ASSERT_NOT_NULL(kdrv_sd_mount());
+
+    TEST_ASSERT_TRUE(CARD_LINES == s_lines_let_go);
+    unwatch_supply();
+    fake_sdmmc_fail_wide_writes(false);
+}
+
+static kode_status_t supply_refuses(uint8_t pin, bool level, int calls)
+{
+    (void)pin;
+    (void)calls;
+    return level ? KODE_ERROR : KODE_OK;
+}
+
+TEST_CASE("a supply that will not go is said at the unmount", "[kdrv_sd]")
+{
+    watch_supply();
+    ready_one_mount();
+    TEST_ASSERT_NOT_NULL(kdrv_sd_mount());
+    khal_gpio_output_StubWithCallback(&supply_refuses);
+    fake_klog_reset();
+
+    kdrv_sd_unmount();
+
+    TEST_ASSERT_EQUAL_UINT(1U, lines_saying('W', "supply"));
+    TEST_ASSERT_FALSE(kdrv_sd_mounted());
+    unwatch_supply();
 }

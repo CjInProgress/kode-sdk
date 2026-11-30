@@ -42,6 +42,7 @@ void fakes_reset(void)
      * unaffected. */
     khal_gpio_output_IgnoreAndReturn(KODE_OK);
     khal_gpio_driven_low_IgnoreAndReturn(false);
+    khal_gpio_release_Ignore();
     /* Before the log's, and that ordering is load-bearing: kdrv_sd is real in
      * this binary, so putting the card back means mounting it, and a mount
      * logs a line. Reset the log afterwards and every case starts with a

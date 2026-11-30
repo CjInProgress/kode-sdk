@@ -26,6 +26,10 @@ static khal_sdmmc_card_t s_snap;
 /** @brief Whether SD_PWR has been driven and waited out since boot. */
 static bool s_powered;
 
+/** @brief Whether the card's supply has been cut and nothing has powered it since. */
+static bool     s_cut;
+static uint32_t s_cut_ms;   /**< When it was, khal_time_ms(). */
+
 /* What the next mount asks for. Not the card's, ours. */
 
 static uint8_t  s_width_req = (uint8_t)KDRV_SD_WIDTH_USE;
@@ -444,12 +448,14 @@ bool kdrv_sd_mounted_everyday(void)
 }
 
 /**
- * @brief Drive SD_PWR low, the card's supply, and wait out the rail once per boot.
+ * @brief Drive SD_PWR low, the card's supply, and wait out the rail after it
+ *        was off.
  *
  * Driven at the first bring-up of a boot, and again whenever it is not low,
  * which removes the question of who left it how. A software reset leaves the
  * pin as it was: already low, the rail has been up since the last firmware
- * and there is nothing to wait for.
+ * and there is nothing to wait for. A supply cut this boot stays off for its
+ * time first, so the card comes up from nothing.
  */
 static void card_power(void)
 {
@@ -458,6 +464,16 @@ static void card_power(void)
     if ( s_powered && already )
     {
         return;   /* driven low this boot and still low: nothing to write */
+    }
+    if ( s_cut )
+    {
+        uint32_t const off_ms = khal_time_ms() - s_cut_ms;
+
+        if ( KDRV_SD_POWER_OFF_MS > off_ms )
+        {
+            khal_delay_ms(KDRV_SD_POWER_OFF_MS - off_ms);
+        }
+        s_cut = false;
     }
     if ( khal_gpio_output((uint8_t)KBSP_PIN_SD_PWR, false) != KODE_OK )
     {
@@ -490,7 +506,6 @@ static void card_cycle(void)
         KLOG_W(TAG, "SD_PWR (GPIO%u) could not be driven; the card's supply "
                     "is not cycled", (unsigned)KBSP_PIN_SD_PWR);
     }
-    khal_delay_ms(KDRV_SD_POWER_OFF_MS);
     card_power();
 }
 
@@ -992,8 +1007,21 @@ kdrv_sd_why_t kdrv_sd_why(void)
 
 kode_status_t kdrv_sd_park(void)
 {
-    /* SD_PWR low turns Q1 on, so high is the card unpowered. */
+    static const uint8_t lines[] = {
+        (uint8_t)KBSP_PIN_SD_CLK, (uint8_t)KBSP_PIN_SD_CMD, (uint8_t)KBSP_PIN_SD_D0,
+        (uint8_t)KBSP_PIN_SD_D1,  (uint8_t)KBSP_PIN_SD_D2,  (uint8_t)KBSP_PIN_SD_D3
+    };
+
+    /* A line still driven would feed the card through its pin: on one line
+     * ESP-IDF drives D3 high and leaves it so when the slot goes. */
+    for ( size_t i = 0U; (sizeof(lines) / sizeof(lines[0])) > i; ++i )
+    {
+        khal_gpio_release(lines[i]);
+    }
     s_powered = false;
+    s_cut     = true;
+    s_cut_ms  = khal_time_ms();
+    /* SD_PWR low turns Q1 on, so high is the card unpowered. */
     return khal_gpio_output((uint8_t)KBSP_PIN_SD_PWR, true);
 }
 
@@ -1006,6 +1034,11 @@ void kdrv_sd_unmount(void)
     khal_sdmmc_unmount();
     (void)memset(&s_snap, 0, sizeof(s_snap));
     s_everyday = false;
+    if ( kdrv_sd_park() != KODE_OK )
+    {
+        KLOG_W(TAG, "SD_PWR (GPIO%u) could not be driven; the card keeps its "
+                    "supply", (unsigned)KBSP_PIN_SD_PWR);
+    }
     KLOG_I(TAG, "card unmounted");
 }
 

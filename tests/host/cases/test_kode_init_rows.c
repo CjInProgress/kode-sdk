@@ -592,6 +592,7 @@ TEST_CASE("an absent AO_Storage's park switches the card's supply off", "[kode_i
     bool const fatfs = owners_lend(KBSP_RES_FATFS, AO_Storage);
 
     Mockkhal_gpio_Init();
+    khal_gpio_release_Ignore();
     khal_gpio_output_ExpectAndReturn(KBSP_PIN_SD_PWR, true, KODE_OK);
 
     kaos_park_storage();
