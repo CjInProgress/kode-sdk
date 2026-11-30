@@ -116,13 +116,6 @@ typedef enum {
  *         KMIRROR_PAY_BYTES, which is base64 arithmetic. */
 #define KMIRROR_BLE_PAY_BYTES 214U
 
-/** @brief The highest quality mirror_start() hands the codec.
- *
- * The verb accepts q=1..100, but a full panel measured 19.7 KB at q70; much
- * higher qualities would overflow KMIRROR_JPEG_CAP and drop every frame.
- */
-#define KMIRROR_QUALITY_MAX   70U
-
 /* The copied-out frame's ceiling: margin over the 19.7 KB a full panel measured
  * at quality 70 (KMIRROR_QUALITY_MAX), for screens busier than that one. A
  * frame that does not fit is dropped and logged (mirror_try_start()). */

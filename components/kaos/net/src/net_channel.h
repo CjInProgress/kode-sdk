@@ -11,7 +11,8 @@
 #include <stdint.h>
 
 #include "kdrv_net.h"
-#include "sdkconfig.h"   /* CONFIG_KODEOS_DUMP_HTTP: whether a session keeps `dumps` */
+#include "sdkconfig.h"   /* CONFIG_KODEOS_DUMP_HTTP and CONFIG_KODEOS_MIRROR_HTTP:
+                          * whether a session keeps `dumps` and `mirror` */
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,8 +27,8 @@ extern "C" {
 /** @brief The longest wait before a retry, in milliseconds (before jitter). */
 #define KCHAN_BACKOFF_MAX_MS   600000U
 
-/** @brief The longest upload prefix kept (`shots`, `dumps`), without its
- *         terminator. */
+/** @brief The longest upload prefix kept (`shots`, `dumps`, `mirror`), without
+ *         its terminator. */
 #define KSHOT_PREFIX_MAX   128U
 
 /** @brief What the api's connect answer describes: one MQTT session. */
@@ -45,6 +46,11 @@ typedef struct {
                                            *   when the api named none.      */
 #if CONFIG_KODEOS_DUMP_HTTP
     char dumps[KSHOT_PREFIX_MAX + 1U];    /**< Where core dumps are uploaded
+                                           *   (`https://…/`); empty when the
+                                           *   api named none.               */
+#endif
+#if CONFIG_KODEOS_MIRROR_HTTP
+    char mirror[KSHOT_PREFIX_MAX + 1U];   /**< Where the glass is streamed
                                            *   (`https://…/`); empty when the
                                            *   api named none.               */
 #endif
@@ -97,8 +103,9 @@ bool kchan_json_u32(const char *json, size_t len, const char *key,
  * All eight fields (`serial`, `brokerUrl`, `username`, `clientId`, `token`,
  * `in`, `out`, `status`) must be present, non-empty and fit. The broker must be
  * `mqtts://`, the serial this unit's when @p own is known, and no topic may hold
- * a wildcard. Anything else is refused whole. `shots`, and `dumps` in a
- * build with CONFIG_KODEOS_DUMP_HTTP, are optional: each is kept when
+ * a wildcard. Anything else is refused whole. `shots`, `dumps` in a build
+ * with CONFIG_KODEOS_DUMP_HTTP and `mirror` in one with
+ * CONFIG_KODEOS_MIRROR_HTTP are optional: each is kept when
  * kchan_upload_valid() accepts it, left empty otherwise.
  *
  * @param json The answer's body, not necessarily NUL-terminated.
@@ -111,7 +118,7 @@ bool kchan_parse_connect(const char *json, size_t len, const char *own,
                          kchan_session_t *out);
 
 /**
- * @brief Whether an upload prefix (`shots`, `dumps`) may be uploaded to.
+ * @brief Whether an upload prefix (`shots`, `dumps`, `mirror`) may be uploaded to.
  *
  * It must be TLS (`https://`) with a host after the scheme (a byte other
  * than `/`), end in `/` so a file name can follow, fit `KSHOT_PREFIX_MAX`

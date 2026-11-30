@@ -402,6 +402,18 @@ bool kchan_upload_valid(const char *prefix)
     return ok;
 }
 
+/**
+ * @brief Read an optional upload prefix: absent, too long or unfit, @p out is
+ *        left empty and nothing is uploaded there.
+ */
+static void chan_link(const char *json, size_t len, const char *key, char *out, size_t cap)
+{
+    if ( !kchan_json_str(json, len, key, out, cap) || !kchan_upload_valid(out) )
+    {
+        (void)memset(out, 0, cap);
+    }
+}
+
 bool kchan_parse_connect(const char *json, size_t len, const char *own,
                          kchan_session_t *out)
 {
@@ -438,18 +450,12 @@ bool kchan_parse_connect(const char *json, size_t len, const char *own,
         }
         if ( ok )
         {
-            /* Optional: absent, too long or unfit leaves it empty, no uploads. */
-            if ( !kchan_json_str(json, len, "shots", out->shots, sizeof(out->shots))
-                || !kchan_upload_valid(out->shots) )
-            {
-                (void)memset(out->shots, 0, sizeof(out->shots));
-            }
+            chan_link(json, len, "shots", out->shots, sizeof(out->shots));
 #if CONFIG_KODEOS_DUMP_HTTP
-            if ( !kchan_json_str(json, len, "dumps", out->dumps, sizeof(out->dumps))
-                || !kchan_upload_valid(out->dumps) )
-            {
-                (void)memset(out->dumps, 0, sizeof(out->dumps));
-            }
+            chan_link(json, len, "dumps", out->dumps, sizeof(out->dumps));
+#endif
+#if CONFIG_KODEOS_MIRROR_HTTP
+            chan_link(json, len, "mirror", out->mirror, sizeof(out->mirror));
 #endif
         }
         if ( !ok )

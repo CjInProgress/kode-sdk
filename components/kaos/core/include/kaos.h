@@ -1705,6 +1705,13 @@ kode_status_t display_compose_run(display_compose_ask_t *ask, display_compose_t 
  * symbols and display_frame_request(), their two claims and ~530 KB of buffers do not exist.
  */
 
+/** @brief The highest JPEG quality a mirror hands the codec.
+ *
+ * The verb accepts q=1..100, but a full panel measured 19.7 KB at q70; much
+ * higher qualities would overflow the console mirror's 32 KB and drop every frame.
+ */
+#define KMIRROR_QUALITY_MAX   70U
+
 /**
  * @brief Start streaming the panel.
  *
@@ -3546,6 +3553,40 @@ bool kdump_name(char *out, size_t cap, const char *sha, uint32_t crc);
  */
 bool net_dump_request(QActive *who);
 #endif /* CONFIG_KODEOS_DUMP_HTTP */
+
+/* ---- The mirror, over the Kode channel's session -------------------------
+ * The connect answer may name an HTTPS prefix, `mirror`; an order names a
+ * token. AO_Net streams the glass as JPEG parts to `mirror` + token
+ * (CONFIG_KODEOS_MIRROR_HTTP).
+ */
+#define KMIRROR_HTTP_SECS_MAX      3600U /**< The longest a stream is ordered for, in seconds. */
+#define KMIRROR_HTTP_SECS_DEFAULT  300U  /**< How long one runs when the order says nothing.   */
+#define KMIRROR_HTTP_FPS_MAX       15U   /**< The most frames a second asked of AO_Display.    */
+#define KMIRROR_HTTP_IDLE_MS       2000U /**< With no part sent for this long, the next frame
+                                          *   is sent whether the glass changed or not.        */
+#define KMIRROR_HTTP_SCALE_DEFAULT 1U    /**< The scale when the order says nothing.           */
+
+/** @brief Why a mirror over HTTP ended. */
+typedef enum {
+    KMIRROR_W_NONE = 0,   /**< It did not end.                              */
+    KMIRROR_W_STOPPED,    /**< `mirror_stop`.                               */
+    KMIRROR_W_TIME,       /**< The time it was ordered for ran out.         */
+    KMIRROR_W_EXPIRED,    /**< The service ended the stream.                */
+    KMIRROR_W_REFUSED,    /**< The service refused the order.               */
+    KMIRROR_W_NETWORK,    /**< The connection or a write failed.            */
+    KMIRROR_W_CHANNEL,    /**< The channel left.                            */
+    KMIRROR_W_REPLACED,   /**< Another mirror was started.                  */
+    KMIRROR_W_DISPLAY,    /**< AO_Display gave no frame.                    */
+    KMIRROR_W_RESTING     /**< The board went to rest.                      */
+} kmirror_why_t;
+
+/**
+ * @brief The word the console and the log say for a reason.
+ *
+ * @param why A kmirror_why_t.
+ * @return The word; `-` for KMIRROR_W_NONE and for a value that is none.
+ */
+const char *kmirror_why_word(uint8_t why);
 
 /* ---- AO_Storage: owner of the microSD and the internal FAT --------------
  * The only code in kodeOS that opens a file. Listing is published on the bus
