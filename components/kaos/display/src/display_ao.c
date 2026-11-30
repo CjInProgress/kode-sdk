@@ -36,6 +36,7 @@
 #include "display_clock.h"
 #endif
 #include "display_compose.h"
+#include "display_jpeg.h"
 
 #if CONFIG_KODEOS_MIRROR
 /* Everything below is the mirror's and is compiled only with KODEOS_MIRROR:
@@ -223,32 +224,6 @@ void display_shot_release(void)
 {
     static const QEvt req = QEVT_INITIALIZER(DISPLAY_SHOT_END_SIG);
     QACTIVE_POST(AO_Display, &req, (void *)0);
-}
-
-/* cppcheck-suppress misra-c2012-8.7 ; kaos.h's display interface: the encode's callers are workers, outside this unit */
-void display_jpeg_request(display_jpeg_t const *job, uint32_t *len, uint32_t *rc, khal_sem_t done,
-                          uint32_t gen, uint32_t const *cur, uint32_t *ack)
-{
-    DisplayJpegReqEvt *e = Q_NEW_X(DisplayJpegReqEvt, 0U, DISPLAY_JPEG_REQ_SIG);
-
-    if ( NULL == e )
-    {
-        /* A dry pool must not leave the caller asleep on a request that was
-         * never made: answered here. */
-        *len = 0U;
-        *rc  = (uint32_t)KODE_NO_RESOURCES;
-        __atomic_store_n(ack, gen, __ATOMIC_RELEASE);
-        khal_sem_signal(done);
-        return;
-    }
-    e->job  = *job;
-    e->len  = len;
-    e->rc   = rc;
-    e->done = done;
-    e->gen  = gen;
-    e->cur  = cur;
-    e->ack  = ack;
-    QACTIVE_POST(AO_Display, &e->super, (void *)0);
 }
 
 #if CONFIG_KODEOS_MIRROR
@@ -1764,8 +1739,8 @@ static QState Display_initial(Display * const me, void const * const par)
     /* The accelerator scales the mirror and composes for a renderer. */
     kaos_claim(KBSP_RES_PPA, me, "AO_Display");
 #endif
-#if CONFIG_KODEOS_MIRROR
-    /* The codec is claimed only with the mirror: nothing else touches it. */
+#if defined(CONFIG_KODE_JPEG)
+    /* The codec compresses the mirror and the pictures it is asked. */
     kaos_claim(KBSP_RES_JPEG, me, "AO_Display");
 #endif
 
@@ -2022,6 +1997,14 @@ static QState Display_powering(Display * const me, QEvt const * const e)
             /* The accelerator does not wait for the panel: answered now, and
              * a pass that reads the glass is told there is no frame yet. */
             display_compose_answer(Q_EVT_CAST(DisplayComposeReqEvt));
+            status = Q_HANDLED();
+            break;
+        }
+#endif
+#if defined(CONFIG_KODE_JPEG)
+        case DISPLAY_JPEG_REQ_SIG: {
+            /* Nor does the codec. */
+            display_jpeg_answer(Q_EVT_CAST(DisplayJpegReqEvt));
             status = Q_HANDLED();
             break;
         }
@@ -3227,64 +3210,6 @@ static void frame_answer(Display * const me, DisplayFrameReqEvt const * const re
 #endif /* CONFIG_KODEOS_MIRROR */
 
 /**
- * @brief Encode a worker's RGB565 into its own buffer: display_jpeg_request().
- *
- * In this step, so nothing else reaches the engine between the encode and the
- * copy. A request whose caller stopped waiting (its generation moved on) is
- * dropped unanswered: the answer would land in a newer request's storage. The
- * generation is stamped before the semaphore, whose release orders the copy
- * before the caller's read on the other core.
- *
- * @param me The AO.
- * @param q  The request.
- */
-static void jpeg_answer(const Display * const me, DisplayJpegReqEvt const * const q)
-{
-    kode_status_t st      = KODE_NO_RESOURCES;
-    uint32_t      out_len = 0U;
-#if CONFIG_KODEOS_MIRROR
-    uint8_t      *jpg     = NULL;
-    uint32_t      jlen    = 0U;
-#endif
-
-    if ( __atomic_load_n(q->cur, __ATOMIC_ACQUIRE) != q->gen )
-    {
-        KLOG_W(TAG, "an encode its caller stopped waiting for is dropped");
-        return;
-    }
-#if CONFIG_KODEOS_MIRROR
-    if ( !me->codec )
-    {
-        st = KODE_NO_RESOURCES;
-    }
-    else if ( (NULL == q->job.src) || (NULL == q->job.dst) )
-    {
-        st = KODE_DENIED;
-    }
-    else
-    {
-        st = kdrv_jpeg_encode(q->job.src, (uint32_t)q->job.w, (uint32_t)q->job.h, (uint32_t)q->job.quality, &jpg,
-                              &jlen);
-        if ( (KODE_OK == st) && (jlen > q->job.cap) )
-        {
-            st = KODE_NO_RESOURCES;
-        }
-        if ( KODE_OK == st )
-        {
-            (void)memcpy(q->job.dst, jpg, (size_t)jlen);
-            out_len = jlen;
-        }
-    }
-#else
-    (void)me;
-#endif
-    *q->len = out_len;
-    *q->rc  = (uint32_t)st;
-    __atomic_store_n(q->ack, q->gen, __ATOMIC_RELEASE);
-    khal_sem_signal(q->done);
-}
-
-/**
  * @brief The panel served, up or not: flushes, brightness, captures, the mirror and the tests.
  *
  * @param me The AO.
@@ -3436,11 +3361,13 @@ static QState Display_active(Display * const me, QEvt const * const e)
             status = Q_HANDLED();
             break;
         }
+#if defined(CONFIG_KODE_JPEG)
         case DISPLAY_JPEG_REQ_SIG: {
-            jpeg_answer(me, Q_EVT_CAST(DisplayJpegReqEvt));
+            display_jpeg_answer(Q_EVT_CAST(DisplayJpegReqEvt));
             status = Q_HANDLED();
             break;
         }
+#endif
 #if defined(CONFIG_KODE_COMPOSE)
         case DISPLAY_COMPOSE_REQ_SIG: {
             display_compose_answer(Q_EVT_CAST(DisplayComposeReqEvt));

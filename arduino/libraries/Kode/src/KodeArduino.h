@@ -2737,6 +2737,56 @@ public:
     }
 };
 
+/** @brief Kode.jpeg: the kode_jpeg_*() calls. */
+class Kode_jpeg
+{
+public:
+    /**
+     * @brief kode_jpeg_encode(): Compress a picture into a JPEG.
+     *
+     * The file needs its room in one block, and how large it is depends on the
+     * picture: at quality 80, a photo takes about a quarter of a byte a pixel, and
+     * noise three quarters of one.
+     *
+     * @param rgb565  The pixels, @p w * @p h of them.
+     * @param w       Its width, 1 to KODE_JPEG_SIDE_MAX.
+     * @param h       Its height, likewise.
+     * @param quality 1 to KODE_JPEG_QUALITY_MAX.
+     * @param jpeg    Receives the file; what it held is lost even when the call fails.
+     * @param cap     Its room, KODE_JPEG_BYTES_MIN bytes or more.
+     * @return The file's bytes; 0 with Kode.error() saying why: it does not fit in
+     *         @p cap, the codec is busy or not built.
+     */
+    size_t encode(const uint16_t *rgb565, uint32_t w, uint32_t h, uint32_t quality, uint8_t *jpeg, size_t cap) const
+    {
+        return kode_jpeg_encode(rgb565, w, h, quality, jpeg, cap);
+    }
+
+    /**
+     * @brief kode_jpeg_decode(): Decompress a JPEG into a picture.
+     *
+     * Takes memory for the picture and the file once more while it lasts. The chip
+     * decodes a whole baseline JPEG, gray or with its colours at 4:4:4, 4:2:2 or
+     * 4:2:0, and no progressive one; a picture under 32 x 32 pixels may be refused.
+     * A gray one comes out gray, in RGB565.
+     *
+     * @param jpeg   The file.
+     * @param len    Its bytes.
+     * @param rgb565 Receives the pixels; NULL with @p cap 0 to ask for the size alone.
+     * @param cap    Its room, in pixels.
+     * @param w      Receives the width, also when the picture does not fit; 0 when
+     *               the file is not a JPEG. May be NULL.
+     * @param h      Receives the height, likewise.
+     * @return true when @p rgb565 holds the picture; false with Kode.error() saying
+     *         why: it does not fit in @p cap, it is not a JPEG the chip decodes, no
+     *         memory, the codec is busy or not built.
+     */
+    bool decode(const uint8_t *jpeg, size_t len, uint16_t *rgb565, size_t cap, uint32_t *w, uint32_t *h) const
+    {
+        return kode_jpeg_decode(jpeg, len, rgb565, cap, w, h);
+    }
+};
+
 /* ---- Kode ---- */
 
 /** @brief The Kode SDK: a member for each group of kode.h, and the calls of no group. */
@@ -2770,6 +2820,7 @@ public:
     Kode_display display; /**< The kode_display_*() calls. */
     Kode_touch touch;     /**< The kode_touch_*() calls. */
     Kode_screen screen;   /**< The kode_screen_*() calls. */
+    Kode_jpeg jpeg;       /**< The kode_jpeg_*() calls. */
 
     /**
      * @brief kode_error(): Why this task's last kode.h call failed.

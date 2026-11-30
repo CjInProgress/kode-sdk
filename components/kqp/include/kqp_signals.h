@@ -10,6 +10,7 @@
 #include "sdkconfig.h" /* CONFIG_KODE_LOWPOWER, CONFIG_KODEOS_DUMP_HTTP */
 #include "kqp_config.h"   /* KODE_CONSOLE_LINE_MAX, KODE_APP_FILE_MAX */
 #include "khal_sync.h"    /* khal_sem_t: the `done` of every blocking request */
+#include "kode_defs.h"    /* kode_status_t: what a codec request's run answers */
 
 #ifdef __cplusplus
 extern "C" {
@@ -2005,10 +2006,10 @@ enum KodeSignals {
                                  *   only when the glass changed
                                  *   (DisplayFrameReqEvt).                    */
     DISPLAY_FRAME_RSP_SIG,      /**< To the requester (DisplayFrameRspEvt).   */
-    DISPLAY_JPEG_REQ_SIG,       /**< AO_Display: encode the requester's
-                                 *   RGB565 and copy the JPEG into its buffer
-                                 *   (DisplayJpegReqEvt),
-                                 *   display_jpeg_request().                  */
+    DISPLAY_JPEG_REQ_SIG,       /**< AO_Display: run the requester's picture
+                                 *   through the JPEG codec
+                                 *   (DisplayJpegReqEvt), display_jpeg_encode(),
+                                 *   display_jpeg_decode().                   */
     DISPLAY_COMPOSE_REQ_SIG,    /**< AO_Display: run one pass of the pixel
                                  *   accelerator on the requester's pictures
                                  *   (DisplayComposeReqEvt),
@@ -6178,39 +6179,65 @@ typedef struct {
     bool     always;   /**< Make it even of a glass that did not change.     */
 } DisplayFrameReqEvt;
 
-/** @brief What display_jpeg_request() encodes, and where the JPEG goes. */
+/**
+ * @brief An asker's own state for a blocking request of AO_Display: a compose
+ *        pass or a picture through the JPEG codec. One per asking thread.
+ *
+ * Static storage, zeroed, for the life of the image: AO_Display may still
+ * read and write it for a request the asker stopped waiting for, and the
+ * semaphore made on the first request is kept.
+ *
+ * AO_Display marks @c gen as it takes the request, so its asker cannot give up
+ * on work that is running. It answers with @c rc and @c out, then @c gen
+ * stamped into @c ack, then @c done signalled - and nothing at all for a
+ * request whose tag @c gen no longer is.
+ */
 typedef struct {
-    const uint8_t *src;      /**< RGB565, w*h*2 bytes, row-major: the requester's,
-                              *   read until the answer.                    */
+    khal_sem_t done;  /**< AO_Display's signal, made on the first request and kept. */
+    uint32_t   gen;   /**< The tag of the request waited on now.                    */
+    uint32_t   ack;   /**< The tag AO_Display answered last.                        */
+    uint32_t   rc;    /**< The answer's kode_status_t.                              */
+    uint32_t   out;   /**< What the answer carries: a pass's microseconds, a
+                       *   JPEG's bytes.                                            */
+} display_ask_t;
+
+/** @brief What display_jpeg_encode() and display_jpeg_decode() hand the codec's owner. */
+typedef struct {
+    const uint8_t *src;      /**< What is read: RGB565, w*h*2 bytes, row-major, or
+                              *   a JPEG. The requester's, until the answer. */
+    uint32_t       src_len;  /**< Its bytes; unused by an encode.            */
     uint16_t       w;        /**< Width in pixels.                           */
     uint16_t       h;        /**< Height in pixels.                          */
-    uint8_t        quality;  /**< 1..100.                                    */
-    uint8_t       *dst;      /**< The requester's buffer for the JPEG.       */
+    uint8_t        quality;  /**< 1..100; unused by a decode.                */
+    bool           gray;     /**< A decode makes a byte a pixel, not two.    */
+    uint8_t       *dst;      /**< The requester's buffer for what is made.   */
     uint32_t       cap;      /**< Its room, bytes.                           */
 } display_jpeg_t;
 
+#if defined(CONFIG_KODE_JPEG)
 /**
- * @brief Encode the requester's RGB565 into its own buffer (DISPLAY_JPEG_REQ_SIG).
+ * @brief What AO_Display runs for a request of the codec.
+ * @param job What to work on.
+ * @param len Receives the bytes made.
+ * @return The answer's status.
+ */
+typedef kode_status_t (*display_jpeg_run_t)(display_jpeg_t const *job, uint32_t *len);
+
+/**
+ * @brief Run a picture through the JPEG codec (DISPLAY_JPEG_REQ_SIG).
  *
- * The blocking request of a worker that has pixels of its own (AO_TestDot's
- * photos): AO_Display owns the one engine, encodes in its step and copies the
- * JPEG into @c job.dst before it answers, so nothing the requester keeps
- * points into the engine's buffer. The answer is the imu_read_request()
- * shape: @c len and @c rc written, @c gen stamped into @c ack, then @c done
- * signalled - and nothing at all for a request whose @c gen no longer
- * matches @c cur, because its caller stopped waiting.
+ * The blocking request of a task that has a picture or a JPEG of its own:
+ * AO_Display owns the one codec and runs it in its step. @c run comes with the
+ * request, so an image that only encodes does not link the decoder.
  */
 typedef struct {
-    QEvt            super;
-    display_jpeg_t  job;   /**< The pixels and where the JPEG goes.        */
-    uint32_t       *len;   /**< Receives the JPEG's length.                */
-    uint32_t       *rc;    /**< Receives the kode_status_t.                */
-    khal_sem_t      done;  /**< Signalled once @c len and @c rc are written. */
-    uint32_t        gen;   /**< The requester's tag for this request.      */
-    uint32_t const *cur;   /**< The requester's current tag.               */
-    uint32_t       *ack;   /**< Where @c gen is written back, just before
-                            *   @c done.                                   */
+    QEvt               super;
+    display_jpeg_t     job;  /**< The picture, and where what is made goes.  */
+    display_jpeg_run_t run;  /**< The encode or the decode.                  */
+    display_ask_t     *ask;  /**< The requester: where the answer lands.     */
+    uint32_t           gen;  /**< The requester's tag for this request.      */
 } DisplayJpegReqEvt;
+#endif
 
 #define DISPLAY_COMPOSE_FILL   0U  /**< Paint a block of @c dst one colour.          */
 #define DISPLAY_COMPOSE_SCALE  1U  /**< Copy a block of @c src into @c dst, scaled.  */
@@ -6251,23 +6278,13 @@ typedef struct {
  * @brief Run one pass of the pixel accelerator (DISPLAY_COMPOSE_REQ_SIG).
  *
  * The blocking request of a renderer inside its own pass, or of a worker:
- * AO_Display owns the accelerator and runs the pass in its step. The answer
- * is display_jpeg_request()'s shape: @c rc and @c us written, @c gen stamped
- * into @c ack, then @c done signalled - and nothing at all for a request
- * whose @c gen no longer matches @c cur. AO_Display marks @c cur as it takes
- * the request, so its asker cannot give up on a pass that is running.
+ * AO_Display owns the accelerator and runs the pass in its step.
  */
 typedef struct {
     QEvt              super;
-    display_compose_t job;   /**< The pass.                                  */
-    uint32_t         *rc;    /**< Receives the kode_status_t.                */
-    uint32_t         *us;    /**< Receives the microseconds the pass took.   */
-    khal_sem_t        done;  /**< Signalled once @c rc and @c us are written. */
-    uint32_t          gen;   /**< The requester's tag for this request.      */
-    uint32_t         *cur;   /**< The requester's current tag; marked while
-                              *   this request's pass runs.                  */
-    uint32_t         *ack;   /**< Where @c gen is written back, just before
-                              *   @c done.                                   */
+    display_compose_t job;  /**< The pass.                                   */
+    display_ask_t    *ask;  /**< The requester: where the answer lands.      */
+    uint32_t          gen;  /**< The requester's tag for this request.       */
 } DisplayComposeReqEvt;
 #endif
 

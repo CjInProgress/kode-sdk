@@ -130,16 +130,23 @@ if(CONFIG_KODEOS_MIRROR OR CONFIG_KODE_COMPOSE)
     )
 endif()
 
-# kdrv_mirror/ - the three files the mirror is made of, compiled with the
-# feature that is their only caller. The codec and the scaler's buffer are not
-# free to carry: between them they hold about 530 KB of PSRAM from boot (128 KB
-# of encoder output, a full panel of RGB565 for the scaler), and a build that
-# has said no to KODEOS_MIRROR has said no to paying it. kmirror_proto.c holds no
-# memory at all and goes with them anyway, because a wire format nobody can
-# speak is dead weight in the same sense.
+# kdrv_jpeg/ - the JPEG codec, for the mirror and for a picture of an app's. It
+# lends the mirror 128 KB of PSRAM from boot, and takes them only with it.
+if(CONFIG_KODE_JPEG)
+    list(APPEND srcs
+        "jpeg/src/kdrv_jpeg.c"
+        "jpeg/src/kdrv_jpeg_head.c"
+    )
+endif()
+
+# kdrv_mirror/ - the two files the mirror is made of, compiled with the
+# feature that is their only caller. The scaler's buffer is not free to carry:
+# it holds a full panel of RGB565 of PSRAM from boot, and a build that has said
+# no to KODEOS_MIRROR has said no to paying it. kmirror_proto.c holds no memory
+# at all and goes with it anyway, because a wire format nobody can speak is
+# dead weight in the same sense.
 if(CONFIG_KODEOS_MIRROR)
     list(APPEND srcs
-        "mirror/src/kdrv_jpeg.c"
         "mirror/src/kdrv_ppa.c"
         "mirror/src/kmirror_proto.c"
     )
@@ -240,6 +247,7 @@ idf_component_register(
         "display/include"
         "exp_bus/include"
         "ir/include"
+        "jpeg/include"
         "led/include"
         "mirror/include"
         "motion/include"

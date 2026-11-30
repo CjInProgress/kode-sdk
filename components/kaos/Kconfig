@@ -61,6 +61,7 @@ menu "kodeOS active objects"
             bool "Stream the panel"
             depends on KODEOS_SCREENSHOT
             default y if KODEOS_BOOT_ROLE_OS
+            select KODE_JPEG
             help
                 Streams the panel to a host as JPEG, driven by the mirror_*
                 verbs, with its own BLE characteristic. Off saves about 530 KB
@@ -76,6 +77,16 @@ menu "kodeOS active objects"
                 The passes a renderer composes with (kscreen_pic_*), run by
                 AO_Display, and the `compose` self-test row. Off, a pass is
                 refused as not built.
+
+                If unsure, say N.
+
+        config KODE_JPEG
+            bool "The JPEG codec"
+            default n
+            help
+                kode_jpeg_encode() and kode_jpeg_decode(), run by AO_Display on
+                the chip's codec. Off, both are refused as not built. On, it
+                costs PSRAM only for the time of a decode.
 
                 If unsure, say N.
 

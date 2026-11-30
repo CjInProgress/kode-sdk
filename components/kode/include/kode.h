@@ -3197,6 +3197,59 @@ bool kode_draw_png(kode_canvas_t c, int32_t x, int32_t y, const char *path);
  */
 kode_widget_t kode_screen_add_image(const char *path);
 
+/* ---- JPEG ---- */
+
+/* The chip's codec: a picture the size of the glass takes some 3 ms to compress
+ * and 15 ms to decompress. Built with CONFIG_KODE_JPEG, which an app sets in its
+ * sdkconfig.defaults. Pixels are RGB565, row after row, as kode_draw_pixels()
+ * takes them, and neither they nor the JPEG need any alignment. Both calls
+ * block; a second task waits its turn. */
+
+#define KODE_JPEG_SIDE_MAX    16383U  /**< The longest side of a picture, pixels.       */
+#define KODE_JPEG_QUALITY_MAX 100U    /**< The best quality, and the largest file.      */
+#define KODE_JPEG_BYTES_MIN   1280U   /**< The least room an encode takes, bytes.       */
+
+/**
+ * @brief Compress a picture into a JPEG.
+ *
+ * The file needs its room in one block, and how large it is depends on the
+ * picture: at quality 80, a photo takes about a quarter of a byte a pixel, and
+ * noise three quarters of one.
+ *
+ * @param rgb565  The pixels, @p w * @p h of them.
+ * @param w       Its width, 1 to KODE_JPEG_SIDE_MAX.
+ * @param h       Its height, likewise.
+ * @param quality 1 to KODE_JPEG_QUALITY_MAX.
+ * @param jpeg    Receives the file; what it held is lost even when the call fails.
+ * @param cap     Its room, KODE_JPEG_BYTES_MIN bytes or more.
+ * @return The file's bytes; 0 with kode_error() saying why: it does not fit in
+ *         @p cap, the codec is busy or not built.
+ */
+size_t kode_jpeg_encode(const uint16_t *rgb565, uint32_t w, uint32_t h, uint32_t quality, uint8_t *jpeg,
+                        size_t cap);
+
+/**
+ * @brief Decompress a JPEG into a picture.
+ *
+ * Takes memory for the picture and the file once more while it lasts. The chip
+ * decodes a whole baseline JPEG, gray or with its colours at 4:4:4, 4:2:2 or
+ * 4:2:0, and no progressive one; a picture under 32 x 32 pixels may be refused.
+ * A gray one comes out gray, in RGB565.
+ *
+ * @param jpeg   The file.
+ * @param len    Its bytes.
+ * @param rgb565 Receives the pixels; NULL with @p cap 0 to ask for the size alone.
+ * @param cap    Its room, in pixels.
+ * @param w      Receives the width, also when the picture does not fit; 0 when
+ *               the file is not a JPEG. May be NULL.
+ * @param h      Receives the height, likewise.
+ * @return true when @p rgb565 holds the picture; false with kode_error() saying
+ *         why: it does not fit in @p cap, it is not a JPEG the chip decodes, no
+ *         memory, the codec is busy or not built.
+ */
+bool kode_jpeg_decode(const uint8_t *jpeg, size_t len, uint16_t *rgb565, size_t cap, uint32_t *w,
+                      uint32_t *h);
+
 #ifdef __cplusplus
 }
 #endif

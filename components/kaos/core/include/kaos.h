@@ -1663,40 +1663,59 @@ const uint8_t *display_shot_buf(void);
  *         no longer lent, and display_shot_buf() answers NULL again. */
 void display_shot_release(void);
 
-/**
- * @brief Ask AO_Display to encode the caller's own RGB565 into the caller's
- *        own buffer. A blocking request: for a worker task, never an AO.
- *
- * AO_Display owns the JPEG engine. The JPEG is copied into @p job's @c dst in its
- * step. Answer in @p len and @p rc (KODE_OK; KODE_DENIED busy or malformed;
- * KODE_NO_RESOURCES no engine or larger than @c cap; KODE_ERROR engine refused),
- * then @p ack and @p done. A stale @p gen (not @p *cur) is skipped entirely.
- *
- * @param job  The pixels and the buffer; copied into the request.
- * @param len  Receives the JPEG's length.
- * @param rc   Receives the kode_status_t; KODE_NO_RESOURCES here for a dry pool.
- * @param done Signalled once the answer is written.
- * @param gen  The caller's tag for this request.
- * @param cur  The caller's current tag.
- * @param ack  Receives @p gen, just before @p done.
+/* ---- JPEG: the codec, behind its owner -----------------------------------
+ * Blocking requests: for a worker task, never an AO but one whose step may
+ * wait. A request is either given up before AO_Display takes it (KODE_TIMEOUT:
+ * nothing runs for it, then or later) or waited for until it is over, three
+ * seconds more at most. Only KODE_IO_ERROR leaves the codec maybe still writing
+ * its destination: the buffers of that request are not freed. Built with
+ * CONFIG_KODE_JPEG; without it both are refused, logged.
  */
-void display_jpeg_request(display_jpeg_t const *job, uint32_t *len, uint32_t *rc, khal_sem_t done,
-                          uint32_t gen, uint32_t const *cur, uint32_t *ack);
 
 /**
- * @brief An asker's own state for display_compose_run(): one per asking thread.
+ * @brief Compress a picture of the caller's into a buffer of the caller's.
  *
- * Static storage, zeroed, for the life of the image: AO_Display may still
- * read and write it for a request the asker stopped waiting for, and the
- * semaphore made on the first request is kept.
+ * AO_Display owns the codec and encodes in its step. Nothing is kept between
+ * two calls.
+ *
+ * @param ask        The caller's state, in static storage; never shared
+ *                   between threads.
+ * @param job        The picture (@c src, @c w, @c h, @c quality) and the room
+ *                   (@c dst, @c cap); copied into the request.
+ * @param timeout_ms How long to wait for AO_Display to take it.
+ * @param len        Receives the JPEG's length; 0 unless KODE_OK.
+ * @return KODE_OK; KODE_DENIED busy, malformed or a build without
+ *         CONFIG_KODE_JPEG; KODE_NO_RESOURCES when the JPEG does not fit its
+ *         room; KODE_TIMEOUT when AO_Display did not take the request;
+ *         KODE_ERROR when the codec did not start or refused the picture;
+ *         KODE_IO_ERROR when it never ended.
  */
-typedef struct {
-    khal_sem_t done;  /**< AO_Display's signal, made on the first request and kept. */
-    uint32_t   gen;   /**< The tag of the request waited on now.                    */
-    uint32_t   ack;   /**< The tag AO_Display answered last.                        */
-    uint32_t   rc;    /**< The answer's kode_status_t.                              */
-    uint32_t   us;    /**< The microseconds the pass took.                          */
-} display_compose_ask_t;
+kode_status_t display_jpeg_encode(display_ask_t *ask, display_jpeg_t const *job, uint32_t timeout_ms,
+                                  uint32_t *len);
+
+/**
+ * @brief Decompress a JPEG of the caller's into RGB565, rows packed.
+ *
+ * AO_Display decodes in its step, into a block this call takes from PSRAM and
+ * gives back: the codec makes whole blocks of 8 or 16 pixels, and the rows are
+ * copied out of it here, in the caller's thread. A gray JPEG is made RGB565
+ * likewise.
+ *
+ * @param ask        As for display_jpeg_encode().
+ * @param jpeg       The file.
+ * @param len        Its bytes.
+ * @param px         Receives the pixels; may be NULL when @p cap is 0.
+ * @param cap        Its room, in pixels.
+ * @param timeout_ms As for display_jpeg_encode().
+ * @param w          Receives the width; 0 when the file was not read as far.
+ * @param h          Receives the height, likewise.
+ * @return KODE_OK; KODE_NO_RESOURCES when the picture does not fit @p cap (@p w
+ *         and @p h say its size) or there is no memory for the block or the
+ *         codec; KODE_ERROR for a file the codec does not decode; the rest as
+ *         display_jpeg_encode().
+ */
+kode_status_t display_jpeg_decode(display_ask_t *ask, const uint8_t *jpeg, uint32_t len, uint16_t *px,
+                                  uint32_t cap, uint32_t timeout_ms, uint16_t *w, uint16_t *h);
 
 /**
  * @brief Run one pass of the pixel accelerator on the caller's pictures, and wait for it.
@@ -1727,7 +1746,7 @@ typedef struct {
  *         KODE_ERROR when the accelerator refused the pass; KODE_IO_ERROR
  *         when a pass it started never ended.
  */
-kode_status_t display_compose_run(display_compose_ask_t *ask, display_compose_t const *job,
+kode_status_t display_compose_run(display_ask_t *ask, display_compose_t const *job,
                                   uint32_t timeout_ms, uint32_t *us);
 
 /* ---- Mirror: the panel, live -------------------------------------------

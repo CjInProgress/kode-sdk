@@ -262,7 +262,7 @@
 #define KODE_TEST_DOT_OP_SETTLE_MS  150U    /**< The operator's screen is on the glass before the first prompt. */
 #define KODE_TEST_DOT_SCREEN_MS     2000U   /**< The longest a screen or a pattern waits for its host; past it the step goes on. */
 #define KODE_TEST_DOT_JOB_MS        20000U  /**< The longest one worker job may take before the step gives it up. */
-#define KODE_TEST_DOT_JPEG_MS       2000U   /**< The longest one photo's encode waits for AO_Display: an encode takes milliseconds. */
+#define KODE_TEST_DOT_JPEG_MS       2000U   /**< The longest one photo's encode waits for AO_Display to take it. */
 #define KODE_TEST_DOT_ANSWER_MS     5000U   /**< The longest an owner's answer may take (the boost, the dock's pins): AO_Power answers at the first 2 s poll past the boost's settle. */
 #define KODE_TEST_DOT_RESET_MS      KODE_RESET_CONSOLE_MS /**< The longest the SHIP reset may take to answer: every step at its budget. */
 #define KODE_TEST_DOT_RADIO_QUEUE_MS 25000U /**< What a radio check may wait behind AO_Radio's running job: a join takes 20 s. */

@@ -122,6 +122,14 @@ static void link_standard_layer(void)
     (void)kode_draw_text(canvas, 1, 1, "text", KODE_WHITE, KODE_ALIGN_CENTER);
     (void)kode_draw_png(canvas, 0, 0, "flash/x.png");
     (void)kode_screen_add_image("flash/x.png");
+
+    static uint16_t jpeg_px[4];
+    static uint8_t  jpeg_file[KODE_JPEG_BYTES_MIN];
+    uint32_t        jpeg_w = 0U;
+    uint32_t        jpeg_h = 0U;
+
+    (void)kode_jpeg_encode(jpeg_px, 2U, 2U, 80U, jpeg_file, sizeof(jpeg_file));
+    (void)kode_jpeg_decode(jpeg_file, sizeof(jpeg_file), jpeg_px, 4U, &jpeg_w, &jpeg_h);
     (void)kode_mag_calibrate();
 
     (void)kode_event_add_listener("button_top_pressed", link_listener);

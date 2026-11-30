@@ -20,6 +20,7 @@ set(SOURCES_UNDER_TEST
     "${SDK_DIR}/components/kdrv/compose/src/kdrv_compose_check.c"
     # kscreen's arithmetic for a composed picture: no LVGL in it.
     "${SDK_DIR}/components/kscreen/src/kscreen_geom.c"
+    "${SDK_DIR}/components/kdrv/jpeg/src/kdrv_jpeg_head.c"
     "${SDK_DIR}/components/kdrv/led/src/kdrv_led.c"
     "${SDK_DIR}/components/kdrv/power/src/kdrv_bq25896.c"
     "${SDK_DIR}/components/kdrv/power/src/kdrv_cw2217.c"
@@ -44,6 +45,7 @@ set(SOURCES_UNDER_TEST
     "${SDK_DIR}/components/kaos/led/src/led_mgr.c"
     "${SDK_DIR}/components/kode_sys/src/kode_sys.c"
     "${SDK_DIR}/components/kode_sys/src/kode_sys_time.c"
+    "${SDK_DIR}/components/kode_sys/src/kode_sys_jpeg.c"
     "${SDK_DIR}/components/kode_sys/src/kode_sys_led.c"
     "${SDK_DIR}/components/kode_sys/src/kode_sys_buttons.c"
     "${SDK_DIR}/components/kode_sys/src/kode_sys_ir.c"
@@ -92,6 +94,7 @@ set(SOURCES_UNDER_TEST
     "${SDK_DIR}/components/kode/src/kode_ir.c"
     "${SDK_DIR}/components/kode/src/kode_ir_capture.c"
     "${SDK_DIR}/components/kode/src/kode_ir_file.c"
+    "${SDK_DIR}/components/kode/src/kode_jpeg.c"
     "${SDK_DIR}/components/kode/src/kode_led.c"
     "${SDK_DIR}/components/kode/src/kode_motion.c"
     "${SDK_DIR}/components/kode/src/kode_mqtt.c"
@@ -141,8 +144,11 @@ set(SOURCES_UNDER_TEST
     "${SDK_DIR}/components/kaos/lowpower/src/lowpower_part.c"
     "${SDK_DIR}/components/kaos/display/src/display_ao.c"
     "${SDK_DIR}/components/kaos/display/src/display_sleep.c"
+    "${SDK_DIR}/components/kaos/display/src/display_ask.c"
     "${SDK_DIR}/components/kaos/display/src/display_compose.c"
     "${SDK_DIR}/components/kaos/display/src/display_compose_none.c"
+    "${SDK_DIR}/components/kaos/display/src/display_jpeg.c"
+    "${SDK_DIR}/components/kaos/display/src/display_jpeg_none.c"
     "${SDK_DIR}/components/kaos/display/src/display_clock.c"
     "${SDK_DIR}/components/kaos/storage/src/storage_ao.c"
     "${SDK_DIR}/components/kaos/storage/src/storage_fetch.c"
@@ -417,6 +423,8 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     # The compose passes behind AO_Display, off in the SDK: on here, or the
     # cases in test_display_ao.c would ask a call that only refuses.
     "CONFIG_KODE_COMPOSE=1"
+    # The JPEG codec's calls, off in the SDK: on here for the same reason.
+    "CONFIG_KODE_JPEG=1"
     # The console is compiled here as a loose source, so this symbol is what
     # the registry reads to know there is a console to reach the table at
     # all; without it every kode_variables_add() and kode_functions_add()
@@ -495,6 +503,12 @@ set_source_files_properties(
 set_source_files_properties(
     "${SDK_DIR}/components/kaos/display/src/display_compose_none.c"
     PROPERTIES COMPILE_DEFINITIONS "display_compose_run=display_compose_run_none")
+
+# The codec's calls of an image without CONFIG_KODE_JPEG, likewise.
+set_source_files_properties(
+    "${SDK_DIR}/components/kaos/display/src/display_jpeg_none.c"
+    PROPERTIES COMPILE_DEFINITIONS
+        "display_jpeg_encode=display_jpeg_encode_none;display_jpeg_decode=display_jpeg_decode_none")
 
 # The infrared driver is a mock for AO_Ir and the facade, and real for its own
 # case file: compiled under other names, which the case file takes too, over
