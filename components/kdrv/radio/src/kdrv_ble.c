@@ -242,6 +242,7 @@ static struct {
     uint32_t           links;       /**< Connections opened since boot; wraps. */
     bool               asked;       /**< This link was asked for the awake set. */
     bool               secure;      /**< The last link got encrypted, by a bond or a pairing. */
+    bool               away;        /**< The last link was hung up on: hid_host_check(). */
     bool               hearing;     /**< kdrv_ble_hear() has a passive scan
                                      *   running; written by the worker, read
                                      *   by the host task.                   */
@@ -3081,14 +3082,27 @@ static void hid_host_check(uint16_t conn)
     struct ble_gap_conn_desc desc;
     uint8_t                  addr[KDRV_BLE_HID_ADDR_LEN];
 
+    s_ble.away = false;
     if ( ble_gap_conn_find(conn, &desc) == 0 )
     {
         hid_host_addr(&desc.peer_id_addr, addr);
         if ( KDRV_BLE_HID_HOST_HANG_UP
              == kdrv_ble_hid_host_judge(&s_hid_hosts, addr, kdrv_ble_hid_served()) )
         {
-            KLOG_N(TAG, "hid: a host of the board's mouse or keyboard came back and none "
-                        "is served; hung up, the link is free");
+            static bool said;   /* the log has been told of one, this boot */
+
+            /* It comes back for as long as it is near. */
+            if ( !said )
+            {
+                said = true;
+                KLOG_N(TAG, "hid: a host of the board's mouse or keyboard came back and none "
+                            "is served; hung up, the link is free");
+            }
+            else
+            {
+                KLOG_D(TAG, "hid: the host came back; hung up");
+            }
+            s_ble.away = true;
             (void)ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
         }
     }
@@ -4332,6 +4346,7 @@ static int ble_gap_event(struct ble_gap_event *event, void *arg)
                 if ( !encrypted )
                 {
                     s_ble.secure = false;
+                    s_ble.away   = false;
                 }
 #if CONFIG_KODEOS_BLE_CONSOLE
                 kdrv_ble_app_link_reset();
@@ -5255,6 +5270,11 @@ const char *kdrv_ble_name(void)
 bool kdrv_ble_link_secure(void)
 {
     return s_ble.secure;
+}
+
+bool kdrv_ble_link_turned_away(void)
+{
+    return s_ble.away;
 }
 
 void kdrv_ble_adv_plan(uint16_t itvl, uint32_t ms, bool hidden, bool pulsed)

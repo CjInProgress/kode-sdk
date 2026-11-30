@@ -12014,6 +12014,7 @@ static void ble_adv_case_end(void)
     }
     fake_ble_set_bonds(0U);
     fake_ble_secure(false);
+    fake_ble_turned_away(false);
 }
 
 /** @brief The advert the worker holds: its interval, its time, hidden or not. */
@@ -12181,6 +12182,173 @@ TEST_CASE("a phone that encrypted and left gets a fast advert, and a stranger "
     fake_ble_central(false);
     pump();
     expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+    ble_adv_case_end();
+}
+
+/** @brief A host bonded with the board's mouse or keyboard comes and is hung up on. */
+static void hid_host_turned_away(void)
+{
+    fake_ble_secure(true);
+    fake_ble_turned_away(true);
+    fake_ble_central(true);
+    pump();
+    fake_ble_central(false);
+    pump();
+}
+
+/** @brief The time passes by @p ms on both clocks, as the QP ticks it. */
+static void ble_wait(uint32_t ms)
+{
+    fake_time_advance_ms(ms);
+    tick(QF_SUPPORT_STEPS(ms));
+    pump();
+}
+
+TEST_CASE("a HID host that is turned away finds no advert for a while, longer each "
+          "time, and then the slow one", "[radio_ao]")
+{
+    static uint32_t const WAITS_MS[] = { 2000U, 5000U, 10000U, 10000U };
+
+    radio_fresh();
+    fake_ble_reset();
+    fake_ble_set_bonds(1U);
+    go_up();
+
+    dispatch(BLE_START_REQ_SIG);
+    pump();
+    finish_ble_start();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+    ble_wait(30000U);
+
+    for ( size_t i = 0U; i < (sizeof(WAITS_MS) / sizeof(WAITS_MS[0])); i++ )
+    {
+        hid_host_turned_away();
+        TEST_ASSERT_FALSE_MESSAGE(job_held(), "the advert came back at once");
+        ble_wait(WAITS_MS[i] - 500U);
+        TEST_ASSERT_FALSE_MESSAGE(job_held(), "the advert came back before its time");
+        ble_wait(1000U);
+        expect_adv((uint16_t)KDRV_BLE_ITVL_SLOW, 0U, true);
+    }
+    ble_adv_case_end();
+}
+
+TEST_CASE("a phone that stays begins the waits again, and gets its fast advert",
+          "[radio_ao]")
+{
+    radio_fresh();
+    fake_ble_reset();
+    fake_ble_set_bonds(2U);
+    go_up();
+
+    dispatch(BLE_START_REQ_SIG);
+    pump();
+    finish_ble_start();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+    ble_wait(30000U);
+
+    hid_host_turned_away();
+    ble_wait(2500U);
+    expect_adv((uint16_t)KDRV_BLE_ITVL_SLOW, 0U, true);
+    hid_host_turned_away();
+    ble_wait(5500U);
+    expect_adv((uint16_t)KDRV_BLE_ITVL_SLOW, 0U, true);
+
+    fake_ble_turned_away(false);
+    fake_ble_central(true);
+    pump();
+    fake_ble_central(false);
+    pump();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+    ble_wait(30000U);
+
+    hid_host_turned_away();
+    TEST_ASSERT_FALSE(job_held());
+    ble_wait(2500U);
+    expect_adv((uint16_t)KDRV_BLE_ITVL_SLOW, 0U, true);
+    ble_adv_case_end();
+}
+
+TEST_CASE("Pair new device and switching Bluetooth on end the wait of a HID host "
+          "turned away", "[radio_ao]")
+{
+    radio_fresh();
+    fake_ble_reset();
+    fake_ble_set_bonds(1U);
+    go_up();
+
+    dispatch(BLE_START_REQ_SIG);
+    pump();
+    finish_ble_start();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+    ble_wait(30000U);
+
+    hid_host_turned_away();
+    TEST_ASSERT_FALSE(job_held());
+    dispatch(BLE_START_REQ_SIG);
+    pump();
+    finish_ble_start();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+    ble_wait(30000U);
+
+    hid_host_turned_away();
+    TEST_ASSERT_FALSE(job_held());
+    dispatch(BLE_PAIR_OPEN_REQ_SIG);
+    pump();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, false);
+    /* AO_Radio outlives the case: the time to pair runs out here. */
+    ble_wait(300000U);
+    fake_ble_adv_end();
+    pump();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_SLOW, 0U, true);
+    ble_adv_case_end();
+}
+
+TEST_CASE("a HID host's wait whose end was lost with the link is over by the clock",
+          "[radio_ao]")
+{
+    radio_fresh();
+    fake_ble_reset();
+    fake_ble_set_bonds(1U);
+    go_up();
+
+    dispatch(BLE_START_REQ_SIG);
+    pump();
+    finish_ble_start();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+    ble_wait(30000U);
+
+    hid_host_turned_away();
+    TEST_ASSERT_FALSE(job_held());
+    fake_time_advance_ms(5000U);
+    dispatch(BLE_LINK_SIG);
+    pump();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_SLOW, 0U, true);
+    ble_adv_case_end();
+}
+
+TEST_CASE("a HID host turned away with Bluetooth switched off meanwhile brings no "
+          "advert back", "[radio_ao]")
+{
+    radio_fresh();
+    fake_ble_reset();
+    fake_ble_set_bonds(1U);
+    go_up();
+
+    dispatch(BLE_START_REQ_SIG);
+    pump();
+    finish_ble_start();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+
+    hid_host_turned_away();
+    TEST_ASSERT_FALSE(job_held());
+    dispatch(BLE_STOP_REQ_SIG);
+    pump();
+    while ( job_held() )
+    {
+        finish_whatever_runs();
+    }
+    ble_wait(5000U);
+    TEST_ASSERT_FALSE_MESSAGE(job_held(), "an advert went out with Bluetooth off");
     ble_adv_case_end();
 }
 

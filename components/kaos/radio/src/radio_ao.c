@@ -374,6 +374,11 @@ typedef struct {
     char     ble_name[KQP_BLE_NAME_MAX]; /**< The name the last BLE state
                                *   published; "" before the first.          */
     bool     ble_linked;      /**< A central was on, as BLE_LINK_SIG last saw it. */
+    bool     ble_away;        /**< A HID host was turned away: no advert until
+                               *   ble_away_until.                              */
+    uint8_t  ble_away_step;   /**< The next wait, of RADIO_BLE_AWAY_MS.         */
+    uint32_t ble_away_until;  /**< The wait ends here.                          */
+    QTimeEvt ble_away_tmo;    /**< BLE_AWAY_SIG: that wait is over.             */
 
     /* The link as BLE_APP_LINK_SIG last told it: whether a central was on,
      * and the driver's count of links then, so a link that came and went
@@ -8505,6 +8510,64 @@ static bool radio_ble_resting(Radio const * const me)
 }
 
 /**
+ * @brief The advert may come back, and the next HID host turned away waits the
+ *        shortest wait: somebody else came, or asked for the advert.
+ *
+ * @param me The AO.
+ */
+static void radio_ble_away_stop(Radio * const me)
+{
+    (void)QTimeEvt_disarm(&me->ble_away_tmo);
+    me->ble_away      = false;
+    me->ble_away_step = 0U;
+}
+
+/**
+ * @brief A HID host was turned away: keep the advert off the air for a while,
+ *        longer each time. The host comes back for as long as it finds it, and
+ *        each time it holds the one link and wakes the radio.
+ *
+ * @param me The AO.
+ */
+static void radio_ble_away_start(Radio * const me)
+{
+    /* The waits, in ms. The last one repeats: it is also how long somebody
+     * else may have to wait for the advert. */
+    static const uint32_t RADIO_BLE_AWAY_MS[] = { 2000U, 5000U, 10000U };
+    /* How many waits RADIO_BLE_AWAY_MS holds. */
+    uint8_t const  steps = (uint8_t)(sizeof(RADIO_BLE_AWAY_MS) / sizeof(RADIO_BLE_AWAY_MS[0]));
+    uint32_t const ms    = RADIO_BLE_AWAY_MS[me->ble_away_step];
+
+    (void)QTimeEvt_disarm(&me->ble_away_tmo);
+    QTimeEvt_armX(&me->ble_away_tmo, KQP_TICKS_PER_MS(ms), 0U);
+    me->ble_away       = true;
+    me->ble_away_until = khal_time_ms() + ms;
+    if ( (uint8_t)(me->ble_away_step + 1U) < steps )
+    {
+        ++me->ble_away_step;
+    }
+}
+
+/**
+ * @brief Whether the advert waits for a HID host that was turned away.
+ *
+ * Read from the clock, so that a wait whose event did not come while the link
+ * was down is over all the same.
+ *
+ * @param me  The AO.
+ * @param now khal_time_ms().
+ * @return true while it does.
+ */
+static bool radio_ble_away(Radio * const me, uint32_t now)
+{
+    if ( RADIO_BLE_LEG_MIN_MS > radio_ms_left(me->ble_away_until, now) )
+    {
+        me->ble_away = false;
+    }
+    return me->ble_away;
+}
+
+/**
  * @brief Start the time to pair: the board shows itself from now, and fast,
  *        because whoever asked is about to look.
  *
@@ -8512,6 +8575,7 @@ static bool radio_ble_resting(Radio const * const me)
  */
 static void radio_ble_pair_start(Radio * const me)
 {
+    radio_ble_away_stop(me);
     me->ble_pair_wait  = false;
     me->ble_pair_open  = true;
     kdrv_ble_hid_pair_window(true);
@@ -8525,7 +8589,8 @@ static void radio_ble_pair_start(Radio * const me)
 /**
  * @brief A phone that proved who it is and left is the one coming back: its
  *        next advert starts fast. A stranger that connected and left gets
- *        the advert as it was, so that nobody speeds it up by knocking.
+ *        the advert as it was, so that nobody speeds it up by knocking. A HID
+ *        host that was turned away gets none for a while.
  *
  * @param me The AO.
  */
@@ -8538,10 +8603,19 @@ static void radio_ble_link_note(Radio * const me)
     else if ( me->ble_linked )
     {
         me->ble_linked = false;
-        if ( kdrv_ble_link_secure() )
+        if ( kdrv_ble_link_turned_away() )
+        {
+            radio_ble_away_start(me);
+        }
+        else if ( kdrv_ble_link_secure() )
         {
             me->ble_fast_owed = true;
             me->ble_asked     = true;
+            radio_ble_away_stop(me);
+        }
+        else
+        {
+            /* a stranger: the advert as it was */
         }
         if ( me->ble_pair_wait )
         {
@@ -8620,7 +8694,9 @@ static bool radio_ble_pulsed(Radio const * const me, uint16_t itvl)
  * 5 GHz and the board is awake. An advert showing the board the wrong way, or
  * pulsed the wrong way for the station's band or the board's rest, comes off,
  * and the one that follows is planned afresh.
- * OFF is not acted on: a stack that is down is the start debt's.
+ * OFF is not acted on: a stack that is down is the start debt's. One wait
+ * breaks the invariant, the one for a HID host that was turned away
+ * (radio_ble_away_start()).
  *
  * @param me The AO.
  * @return true when an advert was submitted - the caller then owns a job in
@@ -8649,7 +8725,7 @@ static bool radio_ble_adv_reconcile(Radio * const me)
             req.on    = false;
             submitted = radio_submit_req(me, &req);
         }
-        else if ( KDRV_BLE_IDLE == state )
+        else if ( (KDRV_BLE_IDLE == state) && !radio_ble_away(me, now) )
         {
             if ( me->ble_fast_owed )
             {
@@ -8687,7 +8763,7 @@ static bool radio_ble_adv_reconcile(Radio * const me)
         }
         else
         {
-            /* connected, or off: nothing to put on the air */
+            /* connected, off, or waiting: nothing to put on the air */
         }
     }
     return submitted;
@@ -9740,6 +9816,12 @@ void Radio_ctor(void)
     me->relink_owed = false;
     me->relinked    = false;
     QTimeEvt_ctorX(&me->relink_tmo, &me->super, RADIO_RELINK_SIG, 0U);
+#if CONFIG_KODEOS_BLE
+    QTimeEvt_ctorX(&me->ble_away_tmo, &me->super, BLE_AWAY_SIG, 0U);
+    me->ble_away       = false;
+    me->ble_away_step  = 0U;
+    me->ble_away_until = 0U;
+#endif
     me->relink_t0   = 0U;
     me->relink_n    = 0U;
     me->relink_dead = false;
@@ -13660,6 +13742,7 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
 
             radio_flag_set(me, SVC_BLE, true);
             me->ble_fast_owed = true;
+            radio_ble_away_stop(me);
             if ( me->busy )
             {
                 /* Refused, and answered anyway: the console's watchdog is
@@ -13843,6 +13926,12 @@ static QState Radio_up(Radio * const me, QEvt const * const e)
              * taken before the state is read. */
             (void)radio_knocks_take(RADIO_KNOCK_STATE, NULL);
             ble_publish_state(me);
+            status = Q_HANDLED();
+            break;
+        }
+        case BLE_AWAY_SIG: {
+            /* The wait after a HID host was turned away is over. */
+            (void)radio_ble_adv_reconcile(me);
             status = Q_HANDLED();
             break;
         }
