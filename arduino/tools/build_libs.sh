@@ -7,8 +7,10 @@
 #   1. Clones, into WORK_DIR, the library builder at LIB_BUILDER, Espressif's
 #      Arduino core at the tag ARDUINO_CORE as the builder's
 #      components/arduino, and TinyUSB at TINYUSB where the builder looks for
-#      it (arduino/pins.env). A clone already at its pin is used as it is; one
-#      at another pin stops the run.
+#      it (arduino/pins.env). A commit that no branch or tag of its
+#      repository brings is fetched by its full SHA; one the repository does
+#      not give stops the run. A clone already at its pin is used as it is;
+#      one at another pin stops the run.
 #   2. Names kode and kode_screen in the builder's main manifest, by path, so
 #      every SDK component is compiled and lands on the link line the builder
 #      copies its libraries from.
@@ -145,17 +147,22 @@ core_manifest="$core/idf_component.yml"
 export_script="$builder/tools/copy-libs.sh"
 
 # 1. The clones. A commit is cloned without its history's files, a tag at
-# depth 1; a clone already there must be at its pin.
+# depth 1; a clone already there must be at its pin. A commit the clone does
+# not hold is fetched by its SHA.
 clone_commit() {
-    local url="$1" dir="$2" pin="$3"
+    local url="$1" dir="$2" name="$3" pin="$4"
     if [ ! -d "$dir/.git" ]; then
         git clone --quiet --filter=blob:none --no-checkout "$url" "$dir"
-        git -C "$dir" checkout --quiet "$pin"
+        if ! git -C "$dir" checkout --quiet "$pin" 2>/dev/null; then
+            if ! git -C "$dir" fetch --quiet --filter=blob:none origin "$pin" \
+                || ! git -C "$dir" checkout --quiet "$pin"; then
+                fail "$url does not give $name=$pin: choose its commit for Arduino core $ARDUINO_CORE and ESP-IDF $ESP_IDF and set it in arduino/pins.env"
+            fi
+        fi
     fi
-    case "$(git -C "$dir" rev-parse HEAD)" in
-        "$pin"*) ;;
-        *) fail "$dir is not at $pin" ;;
-    esac
+    if [ "$(git -C "$dir" rev-parse HEAD)" != "$pin" ]; then
+        fail "$dir is not at $name=$pin"
+    fi
 }
 
 clone_tag() {
@@ -168,9 +175,9 @@ clone_tag() {
     fi
 }
 
-clone_commit https://github.com/espressif/esp32-arduino-lib-builder.git "$builder" "$LIB_BUILDER"
+clone_commit https://github.com/espressif/esp32-arduino-lib-builder.git "$builder" LIB_BUILDER "$LIB_BUILDER"
 clone_tag https://github.com/espressif/arduino-esp32.git "$core" "$ARDUINO_CORE"
-clone_commit https://github.com/hathach/tinyusb.git "$tinyusb" "$TINYUSB"
+clone_commit https://github.com/hathach/tinyusb.git "$tinyusb" TINYUSB "$TINYUSB"
 
 # 2. The SDK, by path.
 if ! grep -q 'kodediy/kode:' "$manifest"; then
