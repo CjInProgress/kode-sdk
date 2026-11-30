@@ -743,8 +743,7 @@ TEST_CASE("a quality above the measured ceiling is clamped, not trusted verbatim
     kdrv_display_band_ReturnThruPtr_rows(&s_rows);
     kdrv_display_band_ReturnThruPtr_len(&s_band_len);
 
-    /* 70, not 100 - display_ao.c's KMIRROR_QUALITY_MAX, the only quality
-     * this hardware has ever been measured at (kdrv_jpeg.h). */
+    /* 70, not 100: KMIRROR_QUALITY_MAX caps the console's mirror. */
     kdrv_jpeg_encode_ExpectAndReturn(NULL, 0U, 0U, 70U, NULL, NULL, KODE_OK);
     kdrv_jpeg_encode_IgnoreArg_rgb565();
     kdrv_jpeg_encode_IgnoreArg_w();

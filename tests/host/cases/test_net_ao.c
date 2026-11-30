@@ -7280,7 +7280,7 @@ static void ms(unsigned n)
     }
 }
 
-/** @brief The kind of the last job submitted. */
+/** @brief The kdrv_net_job_t the first worker ran last; -1 when that was an ask. */
 static int last_job(void)
 {
     TEST_ASSERT_TRUE(0U < s_nreq);
@@ -11828,6 +11828,43 @@ TEST_CASE("the last line has the frames, the seconds and the rate, and the state
     mirror_done();
 }
 
+TEST_CASE("a stream that opens says so once, with what it was ordered", "[net_ao][mirror]")
+{
+    mirror_up();
+    TEST_ASSERT_TRUE(net_mirror_request(ao_spy(), MIRROR_TOKEN, 2U, 41U, 90U));
+    (void)net_settle();
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, logged_count("mirror: http started"),
+                                   "said before its connection was open");
+    display_drain();
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    (void)frame_asked();
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http started (scale 2, q 41, 90 s)"));
+    for ( unsigned i = 0U; fake_klog_count() > i; ++i )
+    {
+        const char * const l = fake_klog_line(i);
+
+        if ( (NULL != l) && (strstr(l, "mirror: http started") != NULL) )
+        {
+            TEST_ASSERT_EQUAL_INT_MESSAGE(0, strncmp(l, "!N", 2U), "not a NOTICE");
+        }
+    }
+
+    part_whole(100U);
+    (void)next_frame();
+    mirror_stop();
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http started"));
+    mirror_done();
+
+    /* One whose connection fails never started. */
+    mirror_up();
+    fake_klog_reset();
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_ERROR);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT(0U, logged_count("mirror: http started"));
+    mirror_done();
+}
+
 TEST_CASE("the stream's clock begins when its connection is open", "[net_ao][mirror]")
 {
     mirror_up();
@@ -12606,7 +12643,7 @@ TEST_CASE("OFF with a part out ends the stream now and is ready once the close e
     mirror_done();
 }
 
-TEST_CASE("OFF after the channel went closes a feed that is still open",
+TEST_CASE("ASLEEP after the channel went is refused until the feed is closed",
           "[net_ao][mirror][lowpower]")
 {
     mirror_to_run(MIRROR_SECS);
@@ -12620,6 +12657,109 @@ TEST_CASE("OFF after the channel went closes a feed that is still open",
     lp_expect_answer(false, NULL);
     lp_awake(AO_Net);
     mirror_chan(true);
+    mirror_done();
+}
+
+TEST_CASE("OFF with a feed still open sends its close and is answered once, after it",
+          "[net_ao][mirror][lowpower]")
+{
+    /* The channel went, and the worker would not take the close. */
+    mirror_to_run(MIRROR_SECS);
+    mirror_chan(false);
+    fake_khal_worker_refuse_for(WORKER_NAME, true);
+    job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
+    fake_khal_worker_refuse_for(WORKER_NAME, false);
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+
+    lp_round(AO_Net, KODE_LP_OFF);
+    pull_jobs();
+    lp_expect_silence();
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE],
+                                   "the round did not send the close");
+    ms(200U);
+    lp_expect_silence();
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    lp_expect_answer(false, NULL);
+    ms(200U);
+    lp_expect_no_more();
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    lp_awake(AO_Net);
+    mirror_chan(true);
+    mirror_done();
+}
+
+TEST_CASE("OFF abandoned with the close out answers nothing, and the channel joins again after it",
+          "[net_ao][mirror][lowpower]")
+{
+    IdReqEvt q;
+
+    mirror_to_run(MIRROR_SECS);
+    lp_round(AO_Net, KODE_LP_OFF);
+    pull_jobs();
+    job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_FEED_CLOSE, last_job());
+    lp_expect_silence();
+    radio_drain();
+
+    lp_awake(AO_Net);                         /* another owner was busy: abandoned */
+    pull_jobs();
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE((uint8_t)CHAN_NO_NET, chan_now().state,
+                                    "joined with the feed still open");
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    lp_expect_no_more();                      /* the round is over: no answer */
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, (int)radio_take(&q, sizeof(q)),
+                                  "the join waits the settle after AWAKE");
+    secs(3U);
+    pull_jobs();
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)CHAN_JOINING, chan_now().state);
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)ID_REQ_SIG, (int)radio_take(&q, sizeof(q)),
+                                  "the channel stayed closed");
+    lp_expect_no_more();
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    mirror_done();
+}
+
+/**
+ * @brief The client's stop was refused with the worker idle: the mirror's tick
+ *        sends it, its answer the feed's close, and the board may rest.
+ */
+static void refused_stop_rests(void)
+{
+    TEST_ASSERT_NULL_MESSAGE(s_held, "the worker is not idle");
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_MQTT_STOP]);
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    ms(MIRROR_PACE);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_njob[KDRV_NET_JOB_MQTT_STOP],
+                                   "the tick did not send the stop");
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    lp_round(AO_Net, KODE_LP_ASLEEP);
+    pull_jobs();
+    lp_expect_answer(false, NULL);
+    lp_expect_no_more();
+    lp_awake(AO_Net);
+}
+
+TEST_CASE("a stop the idle worker refused goes with the mirror's tick, and the board may rest",
+          "[net_ao][mirror][lowpower]")
+{
+    /* The channel is told to go. */
+    mirror_to_run(MIRROR_SECS);
+    fake_khal_worker_refuse_for(WORKER_NAME, true);
+    mirror_chan(false);
+    fake_khal_worker_refuse_for(WORKER_NAME, false);
+    refused_stop_rests();
+    mirror_chan(true);
+    mirror_done();
+
+    /* The network goes. */
+    mirror_to_run(MIRROR_SECS);
+    fake_khal_worker_refuse_for(WORKER_NAME, true);
+    go_offline();
+    fake_khal_worker_refuse_for(WORKER_NAME, false);
+    refused_stop_rests();
     mirror_done();
 }
 

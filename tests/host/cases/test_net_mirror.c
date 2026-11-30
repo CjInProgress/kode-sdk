@@ -43,6 +43,22 @@ TEST_CASE("a part's head is the contract's, byte for byte", "[net_mirror]")
     TEST_ASSERT_EQUAL_UINT(0U, kmirror_part_head(NULL, sizeof(buf), 19633U));
 }
 
+TEST_CASE("a part's bytes on the wire are the contract's", "[net_mirror]")
+{
+    static const char TYPE[] = "multipart/x-mixed-replace; boundary=kodeframe";
+    static const char PART[] =
+        "--kodeframe\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\nJPEG\r\n";
+    char   wire[KMIRROR_PART_HEAD_MAX + sizeof("JPEG") + sizeof(KMIRROR_PART_TAIL)];
+    char   head[KMIRROR_PART_HEAD_MAX];
+    size_t n;
+
+    TEST_ASSERT_EQUAL_STRING(TYPE, KMIRROR_CONTENT_TYPE);
+    TEST_ASSERT_EQUAL_UINT(2U, sizeof(KMIRROR_PART_TAIL) - 1U);
+    n = kmirror_part_head(head, sizeof(head), 4U);
+    (void)snprintf(wire, sizeof(wire), "%.*s%s%s", (int)n, head, "JPEG", KMIRROR_PART_TAIL);
+    TEST_ASSERT_EQUAL_STRING(PART, wire);
+}
+
 TEST_CASE("a frame is asked at the pace, and again after two still seconds",
           "[net_mirror]")
 {

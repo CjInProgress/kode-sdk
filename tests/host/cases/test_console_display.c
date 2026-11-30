@@ -584,6 +584,19 @@ TEST_CASE("mirror_stop ends both", "[console][mirror]")
     assert_only(">ok", "mirror_stop");
 }
 
+TEST_CASE("mirror_stop from the Kode channel ends the stream", "[console][mirror]")
+{
+    net_box_t n;
+
+    mirror_up();
+    type_from((uint8_t)KODE_CONSOLE_SRC_NET, "mirror_stop");
+    n = net_box();
+    TEST_ASSERT_EQUAL_UINT(1U, n.stops);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_W_STOPPED, n.why);
+    TEST_ASSERT_EQUAL_UINT(1U, display_box().stops);
+    assert_only(">ok", "mirror_stop from NET");
+}
+
 TEST_CASE("mirror_info is the console's record, then HTTP's, then ok", "[console][mirror]")
 {
     net_box_t n;
