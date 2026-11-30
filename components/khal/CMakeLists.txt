@@ -105,7 +105,9 @@ target_link_libraries(${COMPONENT_LIB} INTERFACE
     "-Wl,--wrap=mspi_timing_psram_set_best_tuning_delayline"
     "-Wl,--undefined=__wrap_mspi_timing_psram_tuning")
 
-# Keep the start hook that holds core 1, which ESP-IDF only weakly references (khal_system_esp.c).
+# Core 0 starts the app with core 1 held still (khal_system_esp.c).
 if(NOT CONFIG_FREERTOS_UNICORE)
-    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--undefined=port_start_app_hook")
+    target_link_libraries(${COMPONENT_LIB} INTERFACE
+        "-Wl,--wrap=esp_startup_start_app"
+        "-Wl,--undefined=__wrap_esp_startup_start_app")
 endif()

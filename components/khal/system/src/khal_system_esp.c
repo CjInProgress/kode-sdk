@@ -771,14 +771,22 @@ static void core1_release_task(void *arg)
     vTaskDelete(NULL);
 }
 
+/** @brief ESP-IDF's own: create the main task and start the scheduler. Never returns. */
+void __real_esp_startup_start_app(void);
+
 /**
- * @brief Hold core 1 still while core 0 starts the scheduler.
+ * @brief Start the app on core 0 with core 1 held still.
  *
- * ESP-IDF's weak hook, on core 0 before vTaskStartScheduler(). Core 1's wait
- * loop otherwise races the new stacks' fills into a store fault on core 0.
+ * start_cpu0() calls it (`--wrap`). Core 1 waits for the scheduler in a loop
+ * of two instructions that loads one word over and over; its loads race the
+ * stack fill of any task core 0 creates meanwhile, the main task's first,
+ * into a store fault or a hang on core 0. core1_release_task() lifts the
+ * stall; without it core 1 is let go at once, as ESP-IDF leaves it.
+ *
+ * MISRA C:2012 Rule 21.2 deviation: the linker's --wrap fixes both names.
  */
-void port_start_app_hook(void);
-void port_start_app_hook(void)
+void __wrap_esp_startup_start_app(void);
+void __wrap_esp_startup_start_app(void)
 {
     esp_cpu_stall(SYS_CORE_APP);
     if ( xTaskCreatePinnedToCore(core1_release_task, "core1_go", SYS_CORE1_RELEASE_STACK, NULL,
@@ -786,5 +794,6 @@ void port_start_app_hook(void)
     {
         esp_cpu_unstall(SYS_CORE_APP);
     }
+    __real_esp_startup_start_app();
 }
 #endif /* !CONFIG_FREERTOS_UNICORE */
