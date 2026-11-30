@@ -925,10 +925,11 @@ void net_shot_request(QActive *who, const char *token)
 
 #if CONFIG_KODEOS_MIRROR_HTTP
 /* cppcheck-suppress misra-c2012-8.7 ; kaos.h's interface: the console orders the streams */
-void net_mirror_request(QActive *who, const char *token, uint8_t scale,
+bool net_mirror_request(QActive *who, const char *token, uint8_t scale,
                         uint8_t quality, uint16_t secs)
 {
-    NetMirrorReqEvt *e = Q_NEW_X(NetMirrorReqEvt, 0U, NET_MIRROR_REQ_SIG);
+    NetMirrorReqEvt *e      = Q_NEW_X(NetMirrorReqEvt, 0U, NET_MIRROR_REQ_SIG);
+    bool             posted = false;
 
     if ( NULL != e )
     {
@@ -943,44 +944,38 @@ void net_mirror_request(QActive *who, const char *token, uint8_t scale,
         {
             (void)snprintf(e->token, sizeof(e->token), "%s", token);
         }
-        QACTIVE_POST(AO_Net, &e->super, NULL);
+        /* QActive_post_ recycles the event itself when it refuses. */
+        posted = QACTIVE_POST_X(AO_Net, &e->super, KQP_NET_CMD_MARGIN, NULL);
     }
-    else
-    {
-        KLOG_E(TAG, "out of events; a mirror request was dropped");
-    }
+    return posted;
 }
 
 /* cppcheck-suppress misra-c2012-8.7 ; kaos.h's interface: the console ends the streams */
-void net_mirror_stop(uint8_t why)
+bool net_mirror_stop(uint8_t why)
 {
-    NetMirrorStopEvt *e = Q_NEW_X(NetMirrorStopEvt, 0U, NET_MIRROR_STOP_SIG);
+    NetMirrorStopEvt *e      = Q_NEW_X(NetMirrorStopEvt, 0U, NET_MIRROR_STOP_SIG);
+    bool              posted = false;
 
     if ( NULL != e )
     {
         e->why = why;
-        QACTIVE_POST(AO_Net, &e->super, NULL);
+        posted = QACTIVE_POST_X(AO_Net, &e->super, KQP_NET_CMD_MARGIN, NULL);
     }
-    else
-    {
-        KLOG_E(TAG, "out of events; a mirror's stop was dropped");
-    }
+    return posted;
 }
 
 /* cppcheck-suppress misra-c2012-8.7 ; kaos.h's interface: the console reads the stream's state */
-void net_mirror_info_request(QActive *who)
+bool net_mirror_info_request(QActive *who)
 {
-    NetMirrorInfoReqEvt *e = Q_NEW_X(NetMirrorInfoReqEvt, 0U, NET_MIRROR_INFO_REQ_SIG);
+    NetMirrorInfoReqEvt *e      = Q_NEW_X(NetMirrorInfoReqEvt, 0U, NET_MIRROR_INFO_REQ_SIG);
+    bool                 posted = false;
 
     if ( NULL != e )
     {
         e->who = who;
-        QACTIVE_POST(AO_Net, &e->super, NULL);
+        posted = QACTIVE_POST_X(AO_Net, &e->super, KQP_NET_CMD_MARGIN, NULL);
     }
-    else
-    {
-        KLOG_E(TAG, "out of events; a mirror's info request was dropped");
-    }
+    return posted;
 }
 #endif
 

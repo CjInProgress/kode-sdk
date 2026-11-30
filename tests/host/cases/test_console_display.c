@@ -222,7 +222,8 @@ static void mirror_up(void)
 
     console_up();
     (void)display_box();
-    (void)net_box();
+    /* AO_Net's doors post with a margin. */
+    qf_support_margin_queue(AO_Net);
     /* A line from the scheduler ends at AO_Scheduler. */
     qf_support_margin_queue(AO_Scheduler);
     while ( xQueueReceive(AO_Scheduler->eQueue, &e, 0U) == pdTRUE )
@@ -467,8 +468,8 @@ TEST_CASE("mirror_start over HTTP is refused whole", "[console][mirror]")
         const char *line;
         const char *want;
     } BAD[] = {
-        { "mirror_start dst=http",                        ">err code=3 msg=token" },
-        { "mirror_start dst=http secs=5",                 ">err code=3 msg=token" },
+        { "mirror_start dst=http",                        ">err code=2 msg=token" },
+        { "mirror_start dst=http secs=5",                 ">err code=2 msg=token" },
         { "mirror_start dst=http token=\"\"",             ">err code=3 msg=token" },
         { "mirror_start dst=http token=\"a/b\"",          ">err code=3 msg=token" },
         { "mirror_start dst=http token=\"a\" secs=0",     ">err code=3 msg=secs" },
@@ -682,6 +683,150 @@ TEST_CASE("the order's token is in no log line", "[console][mirror]")
     TEST_ASSERT_TRUE(0 <= line_at(">err code=5 msg=channel"));
     TEST_ASSERT_FALSE(replied("Ab-3_"));
     (void)net_box();
+}
+
+/* ---- AO_Net has no room ---- */
+
+#define MIRROR_BUSY  ">err code=4 msg=busy"
+
+/** @brief The slots AO_Net's queue has free when a verb finds no room: what the
+ *         doors leave to others, and none at all. */
+static const uint_fast16_t MIRROR_ROOM[] = { KQP_NET_CMD_MARGIN, 0U };
+
+#define MIRROR_ROOMS  (sizeof(MIRROR_ROOM) / sizeof(MIRROR_ROOM[0]))
+
+/** @brief Fill AO_Net's queue until a post that leaves @p room slots free is refused. */
+static void net_fill(uint_fast16_t room)
+{
+    static const QEvt filler = QEVT_INITIALIZER(NET_SHOT_RSP_SIG);
+
+    qf_support_margin_queue(AO_Net);
+    if ( 0U == room )
+    {
+        TEST_ASSERT_TRUE_MESSAGE(qf_support_queue_stuff(AO_Net, &filler), "the queue never filled");
+    }
+    else
+    {
+        while ( QACTIVE_POST_X(AO_Net, &filler, room, NULL) )
+        {
+            /* Again. */
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT((unsigned)room, (unsigned)uxQueueSpacesAvailable(AO_Net->eQueue));
+    fake_klog_reset();
+}
+
+/** @brief Nothing of the mirror's reached AO_Net; empties its queue. */
+static void assert_net_unasked(void)
+{
+    net_box_t const n = net_box();
+
+    TEST_ASSERT_EQUAL_UINT(0U, n.reqs);
+    TEST_ASSERT_EQUAL_UINT(0U, n.stops);
+    TEST_ASSERT_EQUAL_UINT(0U, n.infos);
+}
+
+TEST_CASE("mirror_start over HTTP is busy when AO_Net has no room", "[console][mirror]")
+{
+    mirror_up();
+    for ( unsigned i = 0U; MIRROR_ROOMS > i; ++i )
+    {
+        net_fill(MIRROR_ROOM[i]);
+        type_line("mirror_start dst=http token=\"t\"");
+        assert_only(MIRROR_BUSY, "mirror_start dst=http");
+        assert_net_unasked();
+        TEST_ASSERT_EQUAL_UINT(0U, display_box().starts);
+        assert_free();
+    }
+}
+
+TEST_CASE("the console's mirror is busy, and not started, when AO_Net has no room",
+          "[console][mirror]")
+{
+    mirror_up();
+    for ( unsigned i = 0U; MIRROR_ROOMS > i; ++i )
+    {
+        net_fill(MIRROR_ROOM[i]);
+        type_line("mirror_start");
+        assert_only(MIRROR_BUSY, "mirror_start");
+        assert_net_unasked();
+        TEST_ASSERT_EQUAL_UINT(0U, display_box().starts);
+        assert_free();
+    }
+}
+
+TEST_CASE("mirror_stop ends the console's and is busy when AO_Net has no room",
+          "[console][mirror]")
+{
+    mirror_up();
+    for ( unsigned i = 0U; MIRROR_ROOMS > i; ++i )
+    {
+        net_fill(MIRROR_ROOM[i]);
+        type_line("mirror_stop");
+        assert_only(MIRROR_BUSY, "mirror_stop");
+        assert_net_unasked();
+        TEST_ASSERT_EQUAL_UINT(1U, display_box().stops);
+        assert_free();
+    }
+}
+
+TEST_CASE("mirror_info is the console's record, then busy, when AO_Net has no room",
+          "[console][mirror]")
+{
+    mirror_up();
+    for ( unsigned i = 0U; MIRROR_ROOMS > i; ++i )
+    {
+        net_fill(MIRROR_ROOM[i]);
+        type_line("mirror_info");
+        TEST_ASSERT_EQUAL_UINT(1U, display_box().infos);
+        display_info_answer();
+        TEST_ASSERT_EQUAL_UINT(2U, fake_klog_count());
+        TEST_ASSERT_EQUAL_STRING(MIRROR_RECORD, said(0U));
+        TEST_ASSERT_EQUAL_STRING(MIRROR_BUSY, said(1U));
+        assert_net_unasked();
+        assert_free();
+    }
+}
+
+/** @brief More events than any pool holds. */
+#define MIRROR_DRY_MAX  256U
+
+TEST_CASE("a stop that finds no event is busy, and starts no console mirror",
+          "[console][mirror]")
+{
+    static NetMirrorStopEvt *held[MIRROR_DRY_MAX];
+    uint32_t                 n    = 0U;
+    bool                     stop;
+    bool                     start;
+
+    mirror_up();
+    held[0] = Q_NEW_X(NetMirrorStopEvt, 0U, NET_MIRROR_STOP_SIG);
+    while ( ((MIRROR_DRY_MAX - 1U) > n) && (NULL != held[n]) )
+    {
+        n++;
+        held[n] = Q_NEW_X(NetMirrorStopEvt, 0U, NET_MIRROR_STOP_SIG);
+    }
+    fake_klog_reset();
+    type_line("mirror_stop");
+    stop = (0 <= line_at(MIRROR_BUSY));
+    fake_klog_reset();
+    type_line("mirror_start");
+    start = (0 <= line_at(MIRROR_BUSY));
+    for ( uint32_t i = 0U; n > i; ++i )
+    {
+        QF_gc(&held[i]->super);
+    }
+    TEST_ASSERT_NULL_MESSAGE(held[n], "the pool never ran dry");
+    TEST_ASSERT_TRUE(stop);
+    TEST_ASSERT_TRUE(start);
+    assert_net_unasked();
+    {
+        display_box_t const d = display_box();
+
+        TEST_ASSERT_EQUAL_UINT(1U, d.stops);
+        TEST_ASSERT_EQUAL_UINT(0U, d.starts);
+    }
+    assert_free();
 }
 
 #endif /* CONFIG_KODEOS_MIRROR_HTTP */

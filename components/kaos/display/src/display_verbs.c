@@ -38,22 +38,22 @@ static void h_display_info(const kverb_t *c, const karg_val_t *v)
 #if CONFIG_KODEOS_MIRROR
 /* ---- The mirror ------------------------------------------------------------
  * AO_Display owns the codec, the scaler and the credit window, so these verbs
- * only post events: the console's start, the stop and the ack cannot fail and
- * answer `>ok` at once. mirror_info waits for AO_Display's status reply.
+ * only post events: the console's start, the stop and the ack answer at once.
+ * mirror_info waits for AO_Display's status reply.
  *
  * `mirror_start dst=http` is AO_Net's: it streams the glass over the Kode
  * channel's session and answers what it took. mirror_stop ends both mirrors
- * and mirror_info tells of both.
+ * and mirror_info tells of both. A verb AO_Net has no room for answers busy.
  */
 
 #if CONFIG_KODEOS_MIRROR_HTTP
 /* AO_Net, named weakly (KAOS_WEAK, kaos.h): naming it strongly would bring the
  * network into every app that shows something. */
 KAOS_WEAK void kaos_net_start(void);
-KAOS_WEAK void net_mirror_request(QActive *who, const char *token, uint8_t scale,
+KAOS_WEAK bool net_mirror_request(QActive *who, const char *token, uint8_t scale,
                                   uint8_t quality, uint16_t secs);
-KAOS_WEAK void net_mirror_stop(uint8_t why);
-KAOS_WEAK void net_mirror_info_request(QActive *who);
+KAOS_WEAK bool net_mirror_stop(uint8_t why);
+KAOS_WEAK bool net_mirror_info_request(QActive *who);
 
 #define DISPLAY_V_TENTHS  10U  /**< Tenths in one, for `fps=`. */
 #endif
@@ -82,6 +82,19 @@ typedef enum {
 } mirror_wait_t;
 
 static mirror_wait_t s_mirror_wait;
+
+/** @brief `>ok`, or busy when AO_Net had no room for what the verb asked. */
+static void mirror_reply(bool taken)
+{
+    if ( taken )
+    {
+        console_reply(">ok");
+    }
+    else
+    {
+        console_reply_err(KCLI_ERR_BUSY, "busy");
+    }
+}
 
 /** @brief Close the verb that holds the console. */
 static void mirror_end(void)
@@ -123,7 +136,11 @@ static uint8_t mirror_scale(const karg_val_t *v, uint8_t def)
  */
 static void mirror_http_start(const kverb_t *c, const karg_val_t *v)
 {
-    if ( (!v[MIRROR_ARG_TOKEN].present) || (!kshot_token_valid(v[MIRROR_ARG_TOKEN].s)) )
+    if ( !v[MIRROR_ARG_TOKEN].present )
+    {
+        console_reply_err(KCLI_ERR_MISSING, "token");
+    }
+    else if ( !kshot_token_valid(v[MIRROR_ARG_TOKEN].s) )
     {
         console_reply_err(KCLI_ERR_VALUE, "token");
     }
@@ -140,10 +157,17 @@ static void mirror_http_start(const kverb_t *c, const karg_val_t *v)
         {
             secs = (uint16_t)v[MIRROR_ARG_SECS].u;
         }
-        console_begin(c->verb);
-        s_mirror_wait = MIRROR_WAIT_START;
-        net_mirror_request(AO_Console, v[MIRROR_ARG_TOKEN].s,
-                           mirror_scale(v, (uint8_t)KMIRROR_HTTP_SCALE_DEFAULT), quality, secs);
+        if ( net_mirror_request(AO_Console, v[MIRROR_ARG_TOKEN].s,
+                                mirror_scale(v, (uint8_t)KMIRROR_HTTP_SCALE_DEFAULT),
+                                quality, secs) )
+        {
+            console_begin(c->verb);
+            s_mirror_wait = MIRROR_WAIT_START;
+        }
+        else
+        {
+            mirror_reply(false);
+        }
     }
     else
     {
@@ -152,22 +176,30 @@ static void mirror_http_start(const kverb_t *c, const karg_val_t *v)
 }
 #endif
 
-/** @brief End the mirror over HTTP, if this image can have one. @param why The reason. */
-static void mirror_http_stop(kmirror_why_t why)
+/**
+ * @brief End the mirror over HTTP, if this image can have one.
+ * @param why The reason.
+ * @return false when AO_Net had no room for the stop.
+ */
+static bool mirror_http_stop(kmirror_why_t why)
 {
+    bool taken = true;
+
 #if CONFIG_KODEOS_MIRROR_HTTP
     if ( kaos_linked(&kaos_net_start) )
     {
-        net_mirror_stop((uint8_t)why);
+        taken = net_mirror_stop((uint8_t)why);
     }
 #else
     (void)why;
 #endif
+    return taken;
 }
 
 /**
- * @brief mirror_start to the console: begin streaming the panel. `>ok`, or
- *        refused from the Kode channel: its frames are `>|m=` records.
+ * @brief mirror_start to the console: begin streaming the panel, once the
+ *        mirror over HTTP has been told to end. Refused from the Kode channel:
+ *        its frames are `>|m=` records.
  */
 static void mirror_console_start(const karg_val_t *v)
 {
@@ -181,10 +213,14 @@ static void mirror_console_start(const karg_val_t *v)
     }
     else if ( console_src_allows(CONSOLE_NEED_WIRE) )
     {
-        mirror_http_stop(KMIRROR_W_REPLACED);
-        display_mirror_start(mirror_scale(v, (uint8_t)DISPLAY_V_MIRROR_SCALE_DEF),
-                             mirror_quality(v));
-        console_reply(">ok");
+        bool const taken = mirror_http_stop(KMIRROR_W_REPLACED);
+
+        if ( taken )
+        {
+            display_mirror_start(mirror_scale(v, (uint8_t)DISPLAY_V_MIRROR_SCALE_DEF),
+                                 mirror_quality(v));
+        }
+        mirror_reply(taken);
     }
     else
     {
@@ -215,8 +251,7 @@ static void h_mirror_stop(const kverb_t *c, const karg_val_t *v)
 {
     (void)c; (void)v;
     display_mirror_stop();
-    mirror_http_stop(KMIRROR_W_STOPPED);
-    console_reply(">ok");
+    mirror_reply(mirror_http_stop(KMIRROR_W_STOPPED));
 }
 
 /**
@@ -239,7 +274,7 @@ static void h_mirror_info(const kverb_t *c, const karg_val_t *v)
     display_mirror_info_request();
 }
 
-/** @brief AO_Display's answer to mirror_info: its record, then AO_Net is asked or `>ok`. */
+/** @brief AO_Display's answer to mirror_info: its record, then AO_Net is asked or the verb ends. */
 static void mirror_console_info(MirrorInfoEvt const *m)
 {
     console_reply(">|mirror=%s paused=%s scale=%" PRIu32 " q=%" PRIu32
@@ -250,18 +285,22 @@ static void mirror_console_info(MirrorInfoEvt const *m)
                   (uint32_t)m->window, (uint32_t)m->in_flight,
                   (uint32_t)m->sent, (uint32_t)m->stalls);
 #if CONFIG_KODEOS_MIRROR_HTTP
-    if ( kaos_linked(&kaos_net_start) )
+    if ( !kaos_linked(&kaos_net_start) )
+    {
+        mirror_reply(true);
+        mirror_end();
+    }
+    else if ( net_mirror_info_request(AO_Console) )
     {
         s_mirror_wait = MIRROR_WAIT_NET;
-        net_mirror_info_request(AO_Console);
     }
     else
     {
-        console_reply(">ok");
+        mirror_reply(false);
         mirror_end();
     }
 #else
-    console_reply(">ok");
+    mirror_reply(true);
     mirror_end();
 #endif
 }
@@ -300,7 +339,7 @@ static void mirror_http_started(NetMirrorRspEvt const *r)
             break;
         case (uint8_t)KMIRROR_R_BUSY:
         default:
-            console_reply_err(KCLI_ERR_BUSY, "busy");
+            mirror_reply(false);
             break;
     }
     mirror_end();

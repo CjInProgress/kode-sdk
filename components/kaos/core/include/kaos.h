@@ -3610,35 +3610,43 @@ typedef enum {
  * @brief Ask AO_Net to stream the glass to the Kode channel's `mirror` link.
  *
  * Answered with one NET_MIRROR_RSP_SIG (NetMirrorRspEvt) to @p who. The token is
- * copied and never logged. A full pool drops the request with an error line.
+ * copied and never logged. Never asserts.
  *
  * @param who     The AO the answer goes to.
  * @param token   The stream's token (kshot_token_valid()).
  * @param scale   1 for the whole glass, 2 to halve both axes.
  * @param quality 1 to KMIRROR_QUALITY_MAX.
  * @param secs    How long it runs: 1 to KMIRROR_HTTP_SECS_MAX.
+ * @return true when the request is in AO_Net's queue. false when no answer
+ *         will come: the event pool has no block, or AO_Net's queue is within
+ *         KQP_NET_CMD_MARGIN of full.
  */
-void net_mirror_request(QActive *who, const char *token, uint8_t scale,
+bool net_mirror_request(QActive *who, const char *token, uint8_t scale,
                         uint8_t quality, uint16_t secs);
 
 /**
- * @brief Ask AO_Net to end the stream, if there is one. Answers nobody.
+ * @brief Ask AO_Net to end the stream. Answers nobody, never asserts.
  *
- * A full pool drops the request with an error line.
+ * With no stream it changes nothing, the last stream's reason included.
  *
- * @param why A kmirror_why_t: what net_mirror_info_request() tells from then on.
+ * @param why A kmirror_why_t: why the stream ended, as NetMirrorInfoEvt tells it.
+ * @return true when the request is in AO_Net's queue. false, and a stream goes
+ *         on, when the event pool has no block or AO_Net's queue is within
+ *         KQP_NET_CMD_MARGIN of full.
  */
-void net_mirror_stop(uint8_t why);
+bool net_mirror_stop(uint8_t why);
 
 /**
  * @brief Ask AO_Net what the stream is doing, or how the last one ended.
  *
- * Answered with one NET_MIRROR_INFO_SIG (NetMirrorInfoEvt) to @p who. A full
- * pool drops the request with an error line.
+ * Answered with one NET_MIRROR_INFO_SIG (NetMirrorInfoEvt) to @p who. Never asserts.
  *
  * @param who The AO the answer goes to.
+ * @return true when the request is in AO_Net's queue. false when no answer
+ *         will come: the event pool has no block, or AO_Net's queue is within
+ *         KQP_NET_CMD_MARGIN of full.
  */
-void net_mirror_info_request(QActive *who);
+bool net_mirror_info_request(QActive *who);
 
 /* ---- AO_Storage: owner of the microSD and the internal FAT --------------
  * The only code in kodeOS that opens a file. Listing is published on the bus
