@@ -24,8 +24,8 @@
 /** @brief The most listeners and waits one pin counts (s_listen_n's cell). */
 #define PIN_LISTEN_N_MAX UINT8_MAX
 
-_Static_assert(KODE_PIN_FIRST == KODE_SYS_EXP_POS_MIN, "the first pin is the header's");
-_Static_assert(KODE_PIN_LAST == KODE_SYS_EXP_POS_MAX, "the last pin is the header's");
+_Static_assert(((KODE_PIN_LAST - KODE_PIN_FIRST) + 1U) == KODE_PIN_COUNT,
+               "one GPIO number for each position of the header");
 _Static_assert(KODE_PIN_PWM_HZ_MIN == KODE_SYS_EXP_PWM_HZ_MIN, "the lowest frequency is the header's");
 _Static_assert(KODE_PIN_PWM_HZ_MAX == KODE_SYS_EXP_PWM_HZ_MAX, "the highest frequency is the header's");
 _Static_assert((PIN_DUTY_PCT_MAX * PIN_DUTY_X10_PER_PCT) == KODE_SYS_EXP_PWM_DUTY_MAX,
@@ -33,16 +33,66 @@ _Static_assert((PIN_DUTY_PCT_MAX * PIN_DUTY_X10_PER_PCT) == KODE_SYS_EXP_PWM_DUT
 
 _Static_assert(KODE_PIN_COUNT <= (sizeof(unsigned) * (size_t)CHAR_BIT), "one bit per pin fits s_listened");
 
+/**
+ * @brief The GPIO each position of J3 carries, by position less
+ *        KODE_PIN_POS_FIRST: the number the case prints next to its hole.
+ *
+ * The same contacts as kbsp's KBSP_EXP, in the same order; the host suite
+ * holds the two side by side. Fourteen GPIOs, 8 to 21 with none missing, so
+ * an app's pin is a number in KODE_PIN_FIRST..KODE_PIN_LAST.
+ */
+static const uint8_t s_pin_io[KODE_PIN_COUNT] = {
+    8U, 9U, 10U, 11U, 12U, 13U, 14U, 21U, 19U, 20U, 17U, 18U, 15U, 16U,
+};
+
+uint8_t kode_pin_pos(uint8_t pin)
+{
+    uint8_t pos = 0U;
+
+    for ( uint8_t i = 0U; ((uint8_t)KODE_PIN_COUNT > i) && (0U == pos); i++ )
+    {
+        if ( s_pin_io[i] == pin )
+        {
+            pos = (uint8_t)(i + KODE_PIN_POS_FIRST);
+        }
+    }
+    return pos;
+}
+
+uint8_t kode_pin_io(uint8_t pos)
+{
+    uint8_t io = 0U;
+
+    if ( (KODE_PIN_POS_FIRST <= pos) && (KODE_PIN_POS_LAST >= pos) )
+    {
+        io = s_pin_io[pos - KODE_PIN_POS_FIRST];
+    }
+    return io;
+}
+
+uint8_t kode_pin_pos_judged(uint8_t pin)
+{
+    uint8_t const pos = kode_pin_pos(pin);
+
+    if ( 0U == pos )
+    {
+        kode_err_set("pin %" PRIu32 " does not exist: use %" PRIu32 " to %" PRIu32
+                     ", the IO numbers printed on the case", (uint32_t)pin,
+                     (uint32_t)KODE_PIN_FIRST, (uint32_t)KODE_PIN_LAST);
+    }
+    return pos;
+}
+
 /** @brief The books' lock: every pin call, and a bus's begin and end inside its own lock; made on the first call. */
 static khal_mutex_t s_pin_lock;
 
 _Static_assert(KODE_LISTENERS_MAX < PIN_LISTEN_N_MAX, "every listener of a pin fits its count");
 
-/** @brief Listeners and waits holding each pin, by pin less KODE_PIN_FIRST; under the lock. */
+/** @brief Listeners and waits holding each pin, by position less KODE_PIN_POS_FIRST; under the lock. */
 static uint8_t s_listen_n[KODE_PIN_COUNT];
 
 /**
- * @brief One bit per listened pin (pin less KODE_PIN_FIRST): what
+ * @brief One bit per listened pin (position less KODE_PIN_POS_FIRST): what
  *        kode_pin_is_listened() reads without the lock. Written under it.
  */
 static atomic_uint s_listened;
@@ -91,61 +141,37 @@ void kode_pin_lock_give(void)
 }
 
 /**
- * @brief Whether @p pin is on the connector; the error is set when it is not.
- * @param pin The pin as the caller typed it.
- * @return true when it is.
- */
-static bool pin_valid(uint8_t pin)
-{
-    bool ok = (KODE_PIN_FIRST <= pin) && (KODE_PIN_LAST >= pin);
-
-    if ( !ok )
-    {
-        kode_err_set("pin %" PRIu32 " does not exist: use %" PRIu32 " to %" PRIu32, (uint32_t)pin,
-                     (uint32_t)KODE_PIN_FIRST, (uint32_t)KODE_PIN_LAST);
-    }
-    return ok;
-}
-
-/**
- * @brief Look at @p pin: it exists, the header is the app's and no module holds it.
- * @param pin  The pin as the caller typed it.
+ * @brief Look at @p pin: the header is the app's and no module holds it.
+ * @param pin  The position, on the connector.
  * @param info Filled with what the pin is doing.
  * @return true when the pin may be used; false with the error set.
  */
 static bool pin_look(uint8_t pin, kode_sys_exp_info_t *info)
 {
-    bool ok = pin_valid(pin);
+    kode_status_t const rc = kode_sys_exp_info(pin, info);
+    bool                ok = false;
 
-    if ( ok )
+    if ( KODE_EXISTS == rc )
     {
-        kode_status_t const rc = kode_sys_exp_info(pin, info);
+        kode_err_set("the expansion header is held by something else in this image");
+    }
+    else if ( KODE_OK != rc )
+    {
+        kode_err_set("pin %" PRIu32 " could not be looked up", (uint32_t)kode_pin_io(pin));
+    }
+    else if ( KODE_SYS_EXP_LENT == info->mode )
+    {
+        const char *who = "a module";
 
-        if ( KODE_EXISTS == rc )
+        if ( NULL != info->tag )
         {
-            kode_err_set("the expansion header is held by something else in this image");
-            ok = false;
+            who = info->tag;
         }
-        else if ( KODE_OK != rc )
-        {
-            kode_err_set("pin %" PRIu32 " could not be looked up", (uint32_t)pin);
-            ok = false;
-        }
-        else if ( KODE_SYS_EXP_LENT == info->mode )
-        {
-            const char *who = "a module";
-
-            if ( NULL != info->tag )
-            {
-                who = info->tag;
-            }
-            kode_err_set("pin %" PRIu32 " is lent to %s", (uint32_t)pin, who);
-            ok = false;
-        }
-        else
-        {
-            ok = true;
-        }
+        kode_err_set("pin %" PRIu32 " is lent to %s", (uint32_t)kode_pin_io(pin), who);
+    }
+    else
+    {
+        ok = true;
     }
     return ok;
 }
@@ -153,14 +179,14 @@ static bool pin_look(uint8_t pin, kode_sys_exp_info_t *info)
 /** @brief The bit of @p pin in s_listened; @p pin is on the connector. */
 static unsigned pin_bit(uint8_t pin)
 {
-    return 1U << (uint8_t)(pin - KODE_PIN_FIRST);
+    return 1U << (uint8_t)(pin - KODE_PIN_POS_FIRST);
 }
 
 bool kode_pin_is_listened(uint8_t pin)
 {
     bool listened = false;
 
-    if ( (KODE_PIN_FIRST <= pin) && (KODE_PIN_LAST >= pin) )
+    if ( (KODE_PIN_POS_FIRST <= pin) && (KODE_PIN_POS_LAST >= pin) )
     {
         listened = (atomic_load(&s_listened) & pin_bit(pin)) != 0U;
     }
@@ -170,7 +196,7 @@ bool kode_pin_is_listened(uint8_t pin)
 /**
  * @brief pin_look(), and nothing listens to @p pin: the look of a call that
  *        would make the pin something other than an input.
- * @param pin  The pin as the caller typed it.
+ * @param pin  The position, on the connector.
  * @param info Filled with what the pin is doing.
  * @return true when the pin may be changed; false with the error set.
  */
@@ -180,20 +206,21 @@ static bool pin_look_unlistened(uint8_t pin, kode_sys_exp_info_t *info)
 
     if ( ok && kode_pin_is_listened(pin) )
     {
-        kode_err_set("pin %" PRIu32 " is listened to", (uint32_t)pin);
+        kode_err_set("pin %" PRIu32 " is listened to", (uint32_t)kode_pin_io(pin));
         ok = false;
     }
     return ok;
 }
 
-bool kode_pin_ready_for_bus(const uint8_t *pins, size_t n)
+bool kode_pin_ready_for_bus(const uint8_t *pins, uint8_t *pos, size_t n)
 {
     kode_sys_exp_info_t info;
     bool            ok = true;
 
     for ( size_t i = 0U; ok && (i < n); ++i )
     {
-        ok = pin_valid(pins[i]);
+        pos[i] = kode_pin_pos_judged(pins[i]);
+        ok     = 0U != pos[i];
         for ( size_t j = 0U; ok && (j < i); ++j )
         {
             if ( pins[j] == pins[i] )
@@ -207,14 +234,14 @@ bool kode_pin_ready_for_bus(const uint8_t *pins, size_t n)
     /* Every pin is looked at before any is released: a refusal leaves them all as they were. */
     for ( size_t i = 0U; ok && (i < n); ++i )
     {
-        ok = pin_look_unlistened(pins[i], &info);
+        ok = pin_look_unlistened(pos[i], &info);
     }
     for ( size_t i = 0U; ok && (i < n); ++i )
     {
-        ok = pin_look(pins[i], &info);
+        ok = pin_look(pos[i], &info);
         if ( ok && (KODE_SYS_EXP_FREE != info.mode) )
         {
-            ok = kode_sys_exp_release(pins[i]) == KODE_OK;
+            ok = kode_sys_exp_release(pos[i]) == KODE_OK;
             if ( !ok )
             {
                 kode_err_set("pin %" PRIu32 " could not be released", (uint32_t)pins[i]);
@@ -242,7 +269,7 @@ static bool pin_write_locked(uint8_t pin, bool level)
             ok = kode_sys_exp_write(pin, level) == KODE_OK;
             if ( !ok )
             {
-                kode_err_set("pin %" PRIu32 " could not be driven", (uint32_t)pin);
+                kode_err_set("pin %" PRIu32 " could not be driven", (uint32_t)kode_pin_io(pin));
             }
         }
         else
@@ -250,7 +277,7 @@ static bool pin_write_locked(uint8_t pin, bool level)
             ok = kode_sys_exp_output(pin, level) == KODE_OK;
             if ( !ok )
             {
-                kode_err_set("pin %" PRIu32 " could not be made an output", (uint32_t)pin);
+                kode_err_set("pin %" PRIu32 " could not be made an output", (uint32_t)kode_pin_io(pin));
             }
         }
     }
@@ -273,7 +300,7 @@ static bool pin_read_locked(uint8_t pin)
         ok = kode_sys_exp_input(pin, KODE_SYS_GPIO_PULL_NONE) == KODE_OK;
         if ( !ok )
         {
-            kode_err_set("pin %" PRIu32 " could not be made an input", (uint32_t)pin);
+            kode_err_set("pin %" PRIu32 " could not be made an input", (uint32_t)kode_pin_io(pin));
         }
     }
     if ( ok )
@@ -300,11 +327,11 @@ static uint32_t pin_analog_locked(uint8_t pin)
     {
         if ( !info.adc )
         {
-            kode_err_set("pin %" PRIu32 " has no analog input", (uint32_t)pin);
+            kode_err_set("pin %" PRIu32 " has no analog input", (uint32_t)kode_pin_io(pin));
         }
         else if ( (kode_sys_exp_adc(pin, &raw, &mv, &calibrated) != KODE_OK) || (0 > mv) )
         {
-            kode_err_set("pin %" PRIu32 " could not be read", (uint32_t)pin);
+            kode_err_set("pin %" PRIu32 " could not be read", (uint32_t)kode_pin_io(pin));
         }
         else
         {
@@ -332,12 +359,12 @@ static bool pin_pwm_locked(uint8_t pin, uint32_t hz, uint8_t duty_pct)
         kode_status_t const   rc       = kode_sys_exp_pwm(pin, hz, duty_x10);
         if ( KODE_NO_RESOURCES == rc )
         {
-            kode_err_set("pin %" PRIu32 " has no PWM channel or timer free", (uint32_t)pin);
+            kode_err_set("pin %" PRIu32 " has no PWM channel or timer free", (uint32_t)kode_pin_io(pin));
             ok = false;
         }
         else if ( KODE_OK != rc )
         {
-            kode_err_set("pin %" PRIu32 " could not be made a PWM output", (uint32_t)pin);
+            kode_err_set("pin %" PRIu32 " could not be made a PWM output", (uint32_t)kode_pin_io(pin));
             ok = false;
         }
         else
@@ -354,7 +381,9 @@ bool kode_pin_write(uint8_t pin, bool level)
 
     if ( ok )
     {
-        ok = pin_write_locked(pin, level);
+        uint8_t const pos = kode_pin_pos_judged(pin);
+
+        ok = (0U != pos) && pin_write_locked(pos, level);
         kode_pin_lock_give();
     }
     return ok;
@@ -366,7 +395,9 @@ bool kode_pin_read(uint8_t pin)
 
     if ( kode_pin_lock_take("kode_pin_read") )
     {
-        level = pin_read_locked(pin);
+        uint8_t const pos = kode_pin_pos_judged(pin);
+
+        level = (0U != pos) && pin_read_locked(pos);
         kode_pin_lock_give();
     }
     return level;
@@ -378,7 +409,12 @@ uint32_t kode_pin_read_analog(uint8_t pin)
 
     if ( kode_pin_lock_take("kode_pin_read_analog") )
     {
-        mv = pin_analog_locked(pin);
+        uint8_t const pos = kode_pin_pos_judged(pin);
+
+        if ( 0U != pos )
+        {
+            mv = pin_analog_locked(pos);
+        }
         kode_pin_lock_give();
     }
     return mv;
@@ -390,7 +426,9 @@ bool kode_pin_write_pwm(uint8_t pin, uint32_t hz, uint8_t duty_pct)
 
     if ( ok )
     {
-        ok = pin_valid(pin);
+        uint8_t const pos = kode_pin_pos_judged(pin);
+
+        ok = 0U != pos;
         if ( ok && ((KODE_PIN_PWM_HZ_MIN > hz) || (KODE_PIN_PWM_HZ_MAX < hz)) )
         {
             kode_err_set("frequency %" PRIu32 " Hz is out of range: use %" PRIu32 " to %" PRIu32, hz,
@@ -405,7 +443,7 @@ bool kode_pin_write_pwm(uint8_t pin, uint32_t hz, uint8_t duty_pct)
         }
         if ( ok )
         {
-            ok = pin_pwm_locked(pin, hz, duty_pct);
+            ok = pin_pwm_locked(pos, hz, duty_pct);
         }
         kode_pin_lock_give();
     }
@@ -427,7 +465,7 @@ static bool pin_listen_first(uint8_t pin, kode_pin_arm_fn_t arm)
 
     if ( ok && (kode_sys_exp_input(pin, KODE_SYS_GPIO_PULL_NONE) != KODE_OK) )
     {
-        kode_err_set("pin %" PRIu32 " could not be made an input", (uint32_t)pin);
+        kode_err_set("pin %" PRIu32 " could not be made an input", (uint32_t)kode_pin_io(pin));
         ok = false;
     }
     else if ( ok )
@@ -453,7 +491,12 @@ static bool pin_listen_first(uint8_t pin, kode_pin_arm_fn_t arm)
 
 bool kode_pin_listen(uint8_t pin, kode_pin_arm_fn_t arm)
 {
-    bool ok = pin_valid(pin);
+    bool ok = (KODE_PIN_POS_FIRST <= pin) && (KODE_PIN_POS_LAST >= pin);
+
+    if ( !ok )
+    {
+        kode_err_set("position %" PRIu32 " is not on the connector", (uint32_t)pin);
+    }
 
     if ( ok )
     {
@@ -465,12 +508,12 @@ bool kode_pin_listen(uint8_t pin, kode_pin_arm_fn_t arm)
     }
     if ( ok )
     {
-        uint8_t *const n = &s_listen_n[pin - KODE_PIN_FIRST];
+        uint8_t *const n = &s_listen_n[pin - KODE_PIN_POS_FIRST];
 
         if ( PIN_LISTEN_N_MAX == *n )
         {
             kode_err_set("pin %" PRIu32 " is listened to by %" PRIu32 " already, the most it counts",
-                         (uint32_t)pin, (uint32_t)PIN_LISTEN_N_MAX);
+                         (uint32_t)kode_pin_io(pin), (uint32_t)PIN_LISTEN_N_MAX);
             ok = false;
         }
         else if ( 0U == *n )
@@ -494,13 +537,13 @@ void kode_pin_unlisten(uint8_t pin)
 {
     bool held = false;
 
-    if ( (KODE_PIN_FIRST <= pin) && (KODE_PIN_LAST >= pin) )
+    if ( (KODE_PIN_POS_FIRST <= pin) && (KODE_PIN_POS_LAST >= pin) )
     {
         held = pin_lock_get();   /* it exists: a listen made it */
     }
     if ( held )
     {
-        uint8_t *const n = &s_listen_n[pin - KODE_PIN_FIRST];
+        uint8_t *const n = &s_listen_n[pin - KODE_PIN_POS_FIRST];
 
         if ( 0U < *n )
         {

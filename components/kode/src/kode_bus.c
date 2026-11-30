@@ -272,7 +272,7 @@ static bool bus_begun_locked(const bus_kind_t *k)
 /**
  * @brief Lend @p n readied pins and take a controller for @p k; both or neither.
  * @param k    The bus.
- * @param pins The pins, already readied.
+ * @param pins The pins' positions on J3, already readied.
  * @param n    How many.
  * @param gpio Out: the GPIO behind each pin, in the same order.
  * @param id   Out: the controller, in IDF's numbering.
@@ -361,14 +361,15 @@ static bool bus_end_locked(const bus_kind_t *k)
 /**
  * @brief Lend the pins, take a controller and open the driver; all or nothing.
  * @param pins The data and the clock pin, already readied.
+ * @param pos  Their positions on J3, in the same order.
  * @param hz   The clock, already judged.
  * @return true when the bus is up; false with the error set and nothing held.
  */
-static bool i2c_open_locked(const uint8_t pins[BUS_I2C_PINS], uint32_t hz)
+static bool i2c_open_locked(const uint8_t pins[BUS_I2C_PINS], const uint8_t pos[BUS_I2C_PINS], uint32_t hz)
 {
     uint8_t gpio[BUS_I2C_PINS] = { 0U, 0U };
     uint8_t ctrl               = 0U;
-    bool    ok                 = bus_take_locked(&BUS_I2C, pins, BUS_I2C_PINS, gpio, &ctrl);
+    bool    ok                 = bus_take_locked(&BUS_I2C, pos, BUS_I2C_PINS, gpio, &ctrl);
 
     if ( ok )
     {
@@ -392,6 +393,7 @@ bool kode_i2c_begin(uint8_t sda, uint8_t scl, uint32_t hz)
     if ( ok )
     {
         uint8_t const pins[BUS_I2C_PINS] = { sda, scl };
+        uint8_t       pos[BUS_I2C_PINS]  = { 0U, 0U };
 
         if ( !bus_unbegun_locked(&BUS_I2C) )
         {
@@ -403,13 +405,13 @@ bool kode_i2c_begin(uint8_t sda, uint8_t scl, uint32_t hz)
                          (uint32_t)KODE_I2C_HZ_MIN, (uint32_t)KODE_I2C_HZ_MAX);
             ok = false;
         }
-        else if ( !kode_pin_ready_for_bus(pins, BUS_I2C_PINS) )
+        else if ( !kode_pin_ready_for_bus(pins, pos, BUS_I2C_PINS) )
         {
             ok = false;
         }
         else
         {
-            ok = i2c_open_locked(pins, hz);
+            ok = i2c_open_locked(pins, pos, hz);
         }
         bus_books_give(&BUS_I2C);
     }
@@ -610,15 +612,16 @@ bool kode_i2c_end(void)
 /**
  * @brief Lend the four pins, take the SPI host and open the driver; all or nothing.
  * @param pins The clock, data-out, data-in and chip-select pins, already readied.
+ * @param pos  Their positions on J3, in the same order.
  * @param hz   The clock, already judged.
  * @param mode The mode, already judged.
  * @return true when the bus is up; false with the error set and nothing held.
  */
-static bool spi_open_locked(const uint8_t pins[BUS_SPI_PINS], uint32_t hz, uint8_t mode)
+static bool spi_open_locked(const uint8_t pins[BUS_SPI_PINS], const uint8_t pos[BUS_SPI_PINS], uint32_t hz, uint8_t mode)
 {
     uint8_t gpio[BUS_SPI_PINS] = { 0U, 0U, 0U, 0U };
     uint8_t host               = 0U;
-    bool    ok                 = bus_take_locked(&BUS_SPI, pins, BUS_SPI_PINS, gpio, &host);
+    bool    ok                 = bus_take_locked(&BUS_SPI, pos, BUS_SPI_PINS, gpio, &host);
 
     if ( ok )
     {
@@ -645,6 +648,7 @@ bool kode_spi_begin(uint8_t sck, uint8_t miso, uint8_t mosi, uint8_t cs, uint32_
     if ( ok )
     {
         uint8_t const pins[BUS_SPI_PINS] = { sck, mosi, miso, cs };
+        uint8_t       pos[BUS_SPI_PINS]  = { 0U, 0U, 0U, 0U };
 
         if ( !bus_unbegun_locked(&BUS_SPI) )
         {
@@ -662,13 +666,13 @@ bool kode_spi_begin(uint8_t sck, uint8_t miso, uint8_t mosi, uint8_t cs, uint32_
                          (uint32_t)KODE_SPI_MODE_MAX);
             ok = false;
         }
-        else if ( !kode_pin_ready_for_bus(pins, BUS_SPI_PINS) )
+        else if ( !kode_pin_ready_for_bus(pins, pos, BUS_SPI_PINS) )
         {
             ok = false;
         }
         else
         {
-            ok = spi_open_locked(pins, hz, mode);
+            ok = spi_open_locked(pins, pos, hz, mode);
         }
         bus_books_give(&BUS_SPI);
     }
@@ -729,14 +733,15 @@ bool kode_spi_end(void)
 /**
  * @brief Lend the two pins, take the lowest free UART and open the driver; all or nothing.
  * @param pins The transmit and receive pins, already readied.
+ * @param pos  Their positions on J3, in the same order.
  * @param baud The rate, already judged.
  * @return true when the UART is up; false with the error set and nothing held.
  */
-static bool uart_open_locked(const uint8_t pins[BUS_UART_PINS], uint32_t baud)
+static bool uart_open_locked(const uint8_t pins[BUS_UART_PINS], const uint8_t pos[BUS_UART_PINS], uint32_t baud)
 {
     uint8_t gpio[BUS_UART_PINS] = { 0U, 0U };
     uint8_t port                = 0U;
-    bool    ok                  = bus_take_locked(&BUS_UART, pins, BUS_UART_PINS, gpio, &port);
+    bool    ok                  = bus_take_locked(&BUS_UART, pos, BUS_UART_PINS, gpio, &port);
 
     if ( ok )
     {
@@ -761,6 +766,7 @@ bool kode_uart_begin(uint8_t tx, uint8_t rx, uint32_t baud)
     if ( ok )
     {
         uint8_t const pins[BUS_UART_PINS] = { tx, rx };
+        uint8_t       pos[BUS_UART_PINS]  = { 0U, 0U };
 
         if ( !bus_unbegun_locked(&BUS_UART) )
         {
@@ -772,13 +778,13 @@ bool kode_uart_begin(uint8_t tx, uint8_t rx, uint32_t baud)
                          (uint32_t)KODE_UART_BAUD_MIN, (uint32_t)KODE_UART_BAUD_MAX);
             ok = false;
         }
-        else if ( !kode_pin_ready_for_bus(pins, BUS_UART_PINS) )
+        else if ( !kode_pin_ready_for_bus(pins, pos, BUS_UART_PINS) )
         {
             ok = false;
         }
         else
         {
-            ok = uart_open_locked(pins, baud);
+            ok = uart_open_locked(pins, pos, baud);
         }
         bus_books_give(&BUS_UART);
     }

@@ -148,7 +148,7 @@ _Static_assert(sizeof(TouchListenEvt) <= sizeof(TouchEvt),
 typedef struct {
     /* cppcheck-suppress unusedStructMember ; QP's event header: QP reads it through the QEvt pointer the interrupt posts */
     QEvt    super;   /**< The event.                       */
-    uint8_t pin;     /**< The pin, KODE_PIN_FIRST to _LAST. */
+    uint8_t pin;     /**< The pin, KODE_PIN_POS_FIRST to _LAST, a position. */
 } PinEdgeEvt;
 
 /** @brief A pin listened to from now on (KODE_PIN_LISTEN_SIG). */
@@ -218,7 +218,7 @@ static QEvtPtr *s_queue;
 static StackType_t *s_stack;
 
 /**
- * @brief Each pin's settle, by pin less KODE_PIN_FIRST: PSRAM, taken and
+ * @brief Each pin's settle, by pin less KODE_PIN_POS_FIRST: PSRAM, taken and
  *        constructed by the first pin listen (pin_settle_get()), NULL until then.
  *
  * Written once, under the pins lock and before any pin's interrupt is
@@ -434,7 +434,7 @@ static uint16_t pin_book_bit(uint8_t pin)
 {
     const uint16_t pin_first_bit = 1U;
 
-    return (uint16_t)(pin_first_bit << (uint8_t)(pin - KODE_PIN_FIRST));
+    return (uint16_t)(pin_first_bit << (uint8_t)(pin - KODE_PIN_POS_FIRST));
 }
 
 /**
@@ -454,7 +454,7 @@ static void pin_edge(KodeStandard * const me, uint8_t pin)
         && ((me->pin_settling & bit) == 0U) )
     {
         me->pin_settling |= bit;
-        QTimeEvt_armX(&s_pin_settle[pin - KODE_PIN_FIRST],
+        QTimeEvt_armX(&s_pin_settle[pin - KODE_PIN_POS_FIRST],
                       KQP_TICKS_PER_MS(KODE_PIN_SETTLE_MS), 0U);
     }
 }
@@ -472,7 +472,7 @@ static void pin_settled(KodeStandard * const me, QEvt const * const e)
     {
         if ( e == &s_pin_settle[i].super )
         {
-            const uint8_t  pin = (uint8_t)(i + KODE_PIN_FIRST);
+            const uint8_t  pin = (uint8_t)(i + KODE_PIN_POS_FIRST);
             const uint16_t bit = pin_book_bit(pin);
 
             me->pin_settling &= (uint16_t)~bit;
@@ -507,7 +507,7 @@ static void pin_settled(KodeStandard * const me, QEvt const * const e)
  */
 static void pin_listen(KodeStandard * const me, const PinListenEvt *pe)
 {
-    if ( (KODE_PIN_FIRST <= pe->pin) && (KODE_PIN_LAST >= pe->pin) )
+    if ( (KODE_PIN_POS_FIRST <= pe->pin) && (KODE_PIN_POS_LAST >= pe->pin) )
     {
         const uint16_t bit = pin_book_bit(pe->pin);
 
@@ -784,7 +784,7 @@ static QState KodeStandard_running(KodeStandard * const me, QEvt const * const e
         case KODE_PIN_EDGE_SIG: {
             const uint8_t pin = Q_EVT_CAST(PinEdgeEvt)->pin;
 
-            if ( (KODE_PIN_FIRST <= pin) && (KODE_PIN_LAST >= pin) )
+            if ( (KODE_PIN_POS_FIRST <= pin) && (KODE_PIN_POS_LAST >= pin) )
             {
                 pin_edge(me, pin);
             }
@@ -1137,7 +1137,7 @@ static bool pin_settle_get(void)
 
 bool kode_standard_ao_pin_arm(uint8_t pin)
 {
-    bool ok   = (KODE_PIN_FIRST <= pin) && (KODE_PIN_LAST >= pin);
+    bool ok   = (KODE_PIN_POS_FIRST <= pin) && (KODE_PIN_POS_LAST >= pin);
     bool room = true;
 
     if ( ok )
@@ -1148,7 +1148,7 @@ bool kode_standard_ao_pin_arm(uint8_t pin)
     if ( ok )
     {
         /* cppcheck-suppress misra-c2012-11.8 ; the GPIO driver's callback argument is a plain pointer, and pin_edge_isr() hands it back to kqp_post_from_isr() as const */
-        void *const edge = (void *)&s_pin_edge[pin - KODE_PIN_FIRST];
+        void *const edge = (void *)&s_pin_edge[pin - KODE_PIN_POS_FIRST];
 
         ok = kode_sys_exp_irq(pin, KODE_SYS_GPIO_IRQ_ANY_EDGE, &pin_edge_isr, edge) == KODE_OK;
     }
@@ -1158,7 +1158,7 @@ bool kode_standard_ao_pin_arm(uint8_t pin)
     }
     else if ( !ok )
     {
-        kode_err_set("pin %u's interrupt could not be attached", (unsigned)pin);
+        kode_err_set("pin %u's interrupt could not be attached", (unsigned)kode_pin_io(pin));
     }
     else
     {

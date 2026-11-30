@@ -151,13 +151,18 @@ bool kode_rest(uint32_t parts, const kode_rest_wake_t *wake)
         if ( NULL != wake )
         {
             sys.touch     = wake->touch;
-            sys.pin       = wake->pin;
+            /* The app names the pin by its IO number; kode_sys by its
+             * position. A number off J3 becomes one no position has, so
+             * kode_sys refuses it rather than waking on nothing. */
+            uint8_t const pos = kode_pin_pos(wake->pin);
+
+            sys.pin       = ((0U == wake->pin) || (0U != pos)) ? pos : UINT8_MAX;
             sys.pin_level = wake->pin_level;
             sys.after_ms  = wake->after_ms;
             w.wake        = &sys;
             /* A wake line takes the pin's interrupt and its pull: the listener
              * would hear nothing more, and nothing could put it back. */
-            w.listened    = kode_pin_is_listened(wake->pin);
+            w.listened    = kode_pin_is_listened(pos);
         }
         done = rest_run(&w, "begin");
     }
