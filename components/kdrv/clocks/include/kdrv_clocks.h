@@ -222,8 +222,10 @@ void kdrv_clocks_wall_note_set(void);
  *
  * A clock that came up unknown gets the last value kept in NVS, source
  * SAVED. A clock that came up known kept running through a reset; it is
- * still SAVED when NVS says the value it holds was put back. Nothing else
- * is guessed.
+ * still SAVED when NVS says the value it holds was put back. A clock that
+ * came up known but earlier than the value kept went back while something
+ * else ran the chip, and is put back as a lost one is. Nothing else is
+ * guessed.
  *
  * @return KODE_OK when the clock holds a value, put back or kept; KODE_DENIED
  *         when it is unknown and nothing was kept.
