@@ -55,7 +55,7 @@ static kode_status_t compose_run(display_compose_t const *job)
     /* The renderer's place in AO_Display's answers. One renderer per image,
      * and only its thread composes - an app's passes and its frames' copies
      * alike - so it needs no lock. */
-    static display_compose_ask_t ask;
+    static display_ask_t ask;
 
     return display_compose_run(&ask, job, KSCREEN_COMPOSE_TIMEOUT_MS, NULL);
 }

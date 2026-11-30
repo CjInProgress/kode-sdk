@@ -4,6 +4,7 @@
  * @brief The pixel accelerator behind AO_Display: the request, its answer and the `compose` row.
  */
 #include "display_compose.h"
+#include "display_ask.h"
 
 #include <inttypes.h>
 #include <stddef.h>
@@ -14,15 +15,11 @@
 #include "kbsp_board.h"
 #include "kdrv_compose.h"
 #include "kdrv_display.h"
-#include "khal_sync.h"
 #include "khal_system.h"
 #include "khal_time.h"
 #include "kode_log.h"
 
 #define TAG "kaos.display"
-
-#define COMPOSE_TAG_RUNNING  0x80000000U  /**< Set in an asker's tag while AO_Display runs that request's pass. */
-#define COMPOSE_TAG_MASK     0x7FFFFFFFU  /**< A tag's number: the bits under COMPOSE_TAG_RUNNING. */
 
 /**
  * @brief How long an asker goes on waiting for a pass AO_Display has started, ms.
@@ -31,59 +28,6 @@
  * it is an accelerator that stopped answering.
  */
 #define COMPOSE_PASS_MAX_MS  2000U
-
-/**
- * @brief Read a tag the other thread writes.
- * @param tag The tag.
- * @return Its value.
- */
-static uint32_t tag_get(uint32_t const *tag)
-{
-    /* cppcheck-suppress [misra-c2012-17.3,misra-config] ; GCC's __atomic builtins are the compiler's own, never declared in a header */
-    return __atomic_load_n(tag, __ATOMIC_ACQUIRE);
-}
-
-/**
- * @brief Write a tag the other thread reads.
- * @param tag   The tag.
- * @param value What it becomes.
- */
-static void tag_set(uint32_t *tag, uint32_t value)
-{
-    /* cppcheck-suppress [misra-c2012-17.3,misra-config] ; GCC's __atomic builtins are the compiler's own, never declared in a header */
-    __atomic_store_n(tag, value, __ATOMIC_RELEASE);
-}
-
-/**
- * @brief Change a tag from one value to another, if it still holds the first.
- *
- * The asker and AO_Display each try this on the asker's tag when the
- * deadline falls: one to give the request up, the other to take it. Only one
- * of the two succeeds.
- *
- * @param tag  The tag.
- * @param from What it must hold.
- * @param to   What it becomes.
- * @return true when it held @p from and now holds @p to.
- */
-static bool tag_swap(uint32_t *tag, uint32_t from, uint32_t to)
-{
-    uint32_t expected = from;
-
-    /* cppcheck-suppress [misra-c2012-17.3,misra-config] ; GCC's __atomic builtins are the compiler's own, never declared in a header */
-    return __atomic_compare_exchange_n(tag, &expected, to, false, __ATOMIC_ACQ_REL,
-                                       __ATOMIC_ACQUIRE);
-}
-
-/**
- * @brief The tag after @p tag, never one with COMPOSE_TAG_RUNNING set.
- * @param tag A tag, marked or not.
- * @return The next number.
- */
-static uint32_t tag_next(uint32_t tag)
-{
-    return ((tag & COMPOSE_TAG_MASK) + 1U) & COMPOSE_TAG_MASK;
-}
 
 /**
  * @brief Post one pass to AO_Display, leaving its queue the margin it keeps.
@@ -96,122 +40,43 @@ static uint32_t tag_next(uint32_t tag)
  * @param gen The asker's tag for this request.
  * @return true once the request is in AO_Display's queue.
  */
-static bool compose_post(display_compose_ask_t *ask, display_compose_t const *job, uint32_t gen)
+static bool compose_post(display_ask_t *ask, display_compose_t const *job, uint32_t gen)
 {
     DisplayComposeReqEvt * const e = Q_NEW_X(DisplayComposeReqEvt, 0U, DISPLAY_COMPOSE_REQ_SIG);
     bool posted = false;
 
     if ( NULL != e )
     {
-        e->job  = *job;
-        e->rc   = &ask->rc;
-        e->us   = &ask->us;
-        e->done = ask->done;
-        e->gen  = gen;
-        e->cur  = &ask->gen;
-        e->ack  = &ask->ack;
+        e->job = *job;
+        e->ask = ask;
+        e->gen = gen;
         /* A request that does not fit is recycled by the post itself. */
         posted = QACTIVE_POST_X(AO_Display, &e->super, KQP_DISPLAY_CMD_MARGIN, (void *)0);
     }
     return posted;
 }
 
-/**
- * @brief Wait for the answer to tag @p gen, and for no other.
- *
- * Only a pass that outlived its asker (KODE_IO_ERROR) leaves a signal owed:
- * it wakes the next wait, which finds a foreign tag and goes on for what is
- * left of its own time. A request given up before AO_Display took it is
- * never answered.
- *
- * @param ask        The asker's state.
- * @param gen        The tag.
- * @param timeout_ms How long to wait in all.
- * @return true once AO_Display answered @p gen; false when the time ran out.
- */
-static bool compose_await(display_compose_ask_t *ask, uint32_t gen, uint32_t timeout_ms)
-{
-    uint32_t const start = khal_time_ms();
-    uint32_t       left  = timeout_ms;
-    bool           mine  = false;
-
-    while ( !mine && khal_sem_wait_timeout(ask->done, left) )
-    {
-        uint32_t const spent = khal_time_ms() - start;
-
-        if ( tag_get(&ask->ack) == gen )
-        {
-            mine = true;
-        }
-        else if ( timeout_ms <= spent )
-        {
-            left = 0U;
-        }
-        else
-        {
-            left = timeout_ms - spent;
-        }
-    }
-    return mine;
-}
-
-kode_status_t display_compose_run(display_compose_ask_t *ask, display_compose_t const *job,
+kode_status_t display_compose_run(display_ask_t *ask, display_compose_t const *job,
                                   uint32_t timeout_ms, uint32_t *us)
 {
-    kode_status_t rc = KODE_TIMEOUT;
+    kode_status_t rc  = KODE_NO_RESOURCES;
+    uint32_t      gen = 0U;
 
     if ( (NULL == ask) || (NULL == job) )
     {
-        return KODE_DENIED;
+        rc = KODE_DENIED;
     }
-    if ( NULL == ask->done )
+    else if ( display_ask_begin(ask, &gen) && compose_post(ask, job, gen) )
     {
-        ask->done = khal_sem_create();
+        rc = display_ask_end(ask, gen, timeout_ms, COMPOSE_PASS_MAX_MS, "compose");
+        if ( (NULL != us) && (KODE_TIMEOUT != rc) && (KODE_IO_ERROR != rc) )
+        {
+            *us = ask->out;
+        }
     }
-    if ( NULL == ask->done )
-    {
-        return KODE_NO_RESOURCES;
-    }
-
-    uint32_t const gen = tag_next(tag_get(&ask->gen));
-    bool answered;
-
-    tag_set(&ask->gen, gen);
-    if ( !compose_post(ask, job, gen) )
+    else
     {
         /* No request was made: there is nothing to wait for. */
-        return KODE_NO_RESOURCES;
-    }
-    answered = compose_await(ask, gen, timeout_ms);
-    if ( !answered )
-    {
-        if ( tag_swap(&ask->gen, gen, tag_next(gen)) )
-        {
-            /* Given up before AO_Display took it: when the request reaches
-             * it, it is dropped unread, and no pass ever runs for it. */
-            KLOG_W(TAG, "compose: AO_Display did not answer within %u ms", (unsigned)timeout_ms);
-        }
-        else
-        {
-            /* AO_Display has taken it: the accelerator is writing the
-             * destination now. Returning here would let the asker free
-             * pictures a pass still writes, so the pass is waited for. */
-            answered = compose_await(ask, gen, COMPOSE_PASS_MAX_MS);
-            if ( !answered )
-            {
-                KLOG_E(TAG, "compose: a pass did not end in %u ms; it may still be writing "
-                            "its picture", (unsigned)COMPOSE_PASS_MAX_MS);
-                rc = KODE_IO_ERROR;
-            }
-        }
-    }
-    if ( answered )
-    {
-        rc = (kode_status_t)ask->rc;
-        if ( NULL != us )
-        {
-            *us = ask->us;
-        }
     }
     return rc;
 }
@@ -284,9 +149,7 @@ static kode_status_t compose_exec(display_compose_t const *job)
 
 void display_compose_answer(DisplayComposeReqEvt const *q)
 {
-    /* Taken, or already given up: the asker tries the same tag the other
-     * way when its time runs out, and only one of the two changes it. */
-    if ( !tag_swap(q->cur, q->gen, q->gen | COMPOSE_TAG_RUNNING) )
+    if ( !display_ask_take(q->ask, q->gen) )
     {
         KLOG_W(TAG, "a compose pass its asker stopped waiting for is dropped");
     }
@@ -308,12 +171,7 @@ void display_compose_answer(DisplayComposeReqEvt const *q)
             rc = compose_exec(&q->job);
             us = (uint32_t)(khal_time_us() - t0);
         }
-        *q->us = us;
-        *q->rc = (uint32_t)rc;
-        /* The tag before the semaphore, whose release orders both writes
-         * before the asker's read on the other core. */
-        tag_set(q->ack, q->gen);
-        khal_sem_signal(q->done);
+        display_ask_answer(q->ask, q->gen, rc, us);
     }
 }
 
@@ -384,7 +242,7 @@ static bool s_crow_stuck;
  */
 static kode_status_t crow_pass(display_compose_t const *job, compose_row_t *meas)
 {
-    static display_compose_ask_t ask;   /* the row's own asker state */
+    static display_ask_t ask;   /* the row's own asker state */
     uint32_t            ppa = 0U;
     uint64_t const      t0  = khal_time_us();
     kode_status_t const rc  = display_compose_run(&ask, job, COMPOSE_ROW_WAIT_MS, &ppa);

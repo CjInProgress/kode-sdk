@@ -1,24 +1,28 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /**
  * @file kdrv_jpeg.h
- * @brief The ESP32-P4's JPEG encoder, as a device with one owner.
+ * @brief The ESP32-P4's JPEG codec, as a device with one owner.
  */
 #ifndef KDRV_JPEG_H_
 #define KDRV_JPEG_H_
 
+#include <stdbool.h>
 #include <stdint.h>
 
+#include "kdrv_jpeg_head.h"
 #include "kode_defs.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#define KDRV_JPEG_ROOM_MIN  1024U  /**< The least room an encode is given, bytes: the header is
+                                    *   written before its length is looked at.              */
+
 /**
- * @brief Allocate the engine, its output buffer, and its encode guard.
- *        Idempotent.
- * @return KODE_NO_RESOURCES when the engine, the output buffer, or the
- *         encode guard (see kdrv_jpeg_encode()) will not allocate.
+ * @brief Allocate the encoder, its guard and, with CONFIG_KODEOS_MIRROR, the
+ *        buffer kdrv_jpeg_encode() lends. Idempotent.
+ * @return KODE_NO_RESOURCES when one of them will not allocate.
  */
 kode_status_t kdrv_jpeg_init(void);
 
@@ -49,6 +53,46 @@ kode_status_t kdrv_jpeg_init(void);
 kode_status_t kdrv_jpeg_encode(const uint8_t *rgb565, uint32_t w, uint32_t h,
                                uint32_t quality, uint8_t **out,
                                uint32_t *out_len);
+
+/**
+ * @brief Compress a rectangle of RGB565 into a buffer of the caller's.
+ *
+ * Allocates what it needs of the encoder. The buffer needs no alignment: the
+ * engine is given the whole cache lines in it, and the file is moved to its
+ * first byte.
+ *
+ * @param rgb565  As for kdrv_jpeg_encode().
+ * @param w       Width in pixels, up to KDRV_JPEG_SIDE_MAX.
+ * @param h       Height in pixels, likewise.
+ * @param quality 1..100.
+ * @param dst     Receives the file. Written up to @p cap even when it fails.
+ * @param cap     Its size, bytes.
+ * @param len     Receives the file's length.
+ * @return KODE_OK; KODE_NO_RESOURCES when the file does not fit, or @p cap is
+ *         under KDRV_JPEG_ROOM_MIN and a cache line; KODE_DENIED malformed or
+ *         busy, as kdrv_jpeg_encode(); KODE_ERROR when the encoder would not
+ *         allocate or refused.
+ */
+kode_status_t kdrv_jpeg_encode_into(const uint8_t *rgb565, uint32_t w, uint32_t h, uint32_t quality,
+                                    uint8_t *dst, uint32_t cap, uint32_t *len);
+
+/**
+ * @brief Decompress a JPEG into a block.
+ *
+ * Allocates the decoder the first time. The file needs no alignment, and is
+ * one kdrv_jpeg_head_tell() wrote in.
+ *
+ * @param jpeg  The file.
+ * @param len   Its bytes.
+ * @param gray  Its head's: a byte a pixel, or RGB565.
+ * @param block Receives the pixels: KDRV_JPEG_BLOCK_ALIGN aligned, what it held
+ *              is lost.
+ * @param bytes Its size: its head's.
+ * @return KODE_OK; KODE_DENIED malformed, misaligned or busy; KODE_NO_RESOURCES
+ *         when the decoder would not allocate; KODE_ERROR for a file the engine
+ *         does not decode, whole or in time.
+ */
+kode_status_t kdrv_jpeg_decode(const uint8_t *jpeg, uint32_t len, bool gray, uint8_t *block, uint32_t bytes);
 
 /**
  * @brief `test component=jpeg`: encode a known rectangle and read it back.

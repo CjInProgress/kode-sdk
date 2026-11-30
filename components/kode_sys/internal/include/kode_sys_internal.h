@@ -831,6 +831,38 @@ kode_status_t kode_block_ble_scan(kode_sys_ble_device_cb cb, void *ctx, uint32_t
  */
 kode_status_t kode_block_ble_value(const char *chr, uint8_t op, const void *data, size_t len);
 
+/* ---- JPEG: through AO_Display, which owns the codec ---- */
+
+/**
+ * @brief Compress a picture.
+ * @note Blocks; never from an AO. One call at a time, this or
+ *       kode_block_jpeg_decode(): a second task waits for the first.
+ * @param rgb565  The pixels.
+ * @param w       Its width, 1 to KDRV_JPEG_SIDE_MAX.
+ * @param h       Its height, likewise.
+ * @param quality 1 to 100.
+ * @param jpeg    Receives the file.
+ * @param cap     Its room, in bytes.
+ * @param len     Receives the file's bytes; 0 unless KODE_OK.
+ * @return As display_jpeg_encode(); KODE_TIMEOUT also when the lock could not be made.
+ */
+kode_status_t kode_block_jpeg_encode(const uint16_t *rgb565, uint32_t w, uint32_t h, uint32_t quality,
+                                     uint8_t *jpeg, uint32_t cap, uint32_t *len);
+
+/**
+ * @brief Decompress a JPEG.
+ * @note As kode_block_jpeg_encode().
+ * @param jpeg   The file.
+ * @param len    Its bytes.
+ * @param rgb565 Receives the pixels; may be NULL when @p cap is 0.
+ * @param cap    Its room, in pixels.
+ * @param w      Receives the width; 0 when the file was not read as far.
+ * @param h      Receives the height, likewise.
+ * @return As display_jpeg_decode(); KODE_TIMEOUT also when the lock could not be made.
+ */
+kode_status_t kode_block_jpeg_decode(const uint8_t *jpeg, uint32_t len, uint16_t *rgb565, uint32_t cap,
+                                     uint16_t *w, uint16_t *h);
+
 #ifdef __cplusplus
 }
 #endif
