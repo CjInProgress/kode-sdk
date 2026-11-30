@@ -547,6 +547,63 @@ TEST_CASE("a call from a task is let in and says nothing of an interrupt", "[kod
     TEST_ASSERT_EQUAL_UINT32(0U, count_of(out, ISR_LINE));
 }
 
+/* ---- A call before the scheduler runs ------------------------------------- */
+
+/** @brief The line the rescue path gets the first time a call comes before the scheduler. */
+#define EARLY_LINE "kodeOS: a kode.h call before the scheduler runs was refused; a global's " \
+                   "initialiser or a constructor is too early: make it from setup() or app_main()\r\n"
+
+TEST_CASE("a call before the scheduler runs fails, brings nothing up and is said once",
+          "[kode_entry]")
+{
+    static char out[CAPTURE_MAX];
+
+    /* A bring-up the call would have to wait on: kode_init() reaching it
+     * sleeps, and the hook counts that sleep. */
+    s_init_polls = 0U;
+    kode_err_set("the task's own error");
+    fake_klog_reset();
+    atomic_store(&kode_sys_init_once.state, KHAL_ONCE_RUNNING);
+    fake_time_delay_hook(&init_body_ends);
+    fake_scheduler_started_set(false);
+
+    TEST_ASSERT_TRUE(capture_start());
+    const bool first  = kode_enter("kode_led_toggle");
+    const bool second = kode_enter("kode_battery_percent");
+    capture_end(out);
+    fake_scheduler_started_set(true);
+    fake_time_delay_hook(NULL);
+    const int state = atomic_load(&kode_sys_init_once.state);
+    system_is_up();
+
+    TEST_ASSERT_FALSE(first);
+    TEST_ASSERT_FALSE(second);
+    /* kode_init() was never reached. */
+    TEST_ASSERT_EQUAL_UINT32(0U, s_init_polls);
+    TEST_ASSERT_EQUAL_INT(KHAL_ONCE_RUNNING, state);
+    /* No task's error is written or cleared, and klog hears nothing. */
+    TEST_ASSERT_EQUAL_STRING("the task's own error", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, fake_klog_count());
+    /* The rescue path has the line once for both calls. */
+    TEST_ASSERT_EQUAL_UINT32(1U, count_of(out, EARLY_LINE));
+}
+
+TEST_CASE("once the scheduler runs a call enters as before and says nothing", "[kode_entry]")
+{
+    static char out[CAPTURE_MAX];
+
+    system_is_up();
+    kode_err_set("boom");
+
+    TEST_ASSERT_TRUE(capture_start());
+    const bool entered = kode_enter("kode_led_toggle");
+    capture_end(out);
+
+    TEST_ASSERT_TRUE(entered);
+    TEST_ASSERT_EQUAL_STRING("", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, count_of(out, EARLY_LINE));
+}
+
 TEST_CASE("kode_has_prefix matches the start of a text in any case", "[kode_entry]")
 {
     TEST_ASSERT_TRUE(kode_has_prefix("mqtt://broker", "mqtt://"));

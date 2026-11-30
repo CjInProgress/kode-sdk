@@ -47,8 +47,10 @@ extern "C" {
  * event...) is also written to the log as a warning, once per boot.
  *
  * kode.h is for tasks. A call from an interrupt returns its failure value at
- * once and does nothing, and the log says so once per boot; a call from an
- * Active Object is refused, and this says why. Calls that only read are not
+ * once and does nothing, and the log says so once per boot; a call made
+ * before the scheduler runs, from a global's initialiser or a constructor,
+ * does the same with a line of its own, so it belongs in setup() or
+ * app_main(); a call from an Active Object is refused, and this says why. Calls that only read are not
  * checked: this one, kode_http_status(), kode_rgb(), kode_ble_hid_ready() and
  * the event names, such as kode_event_wifi_connected(); kode_ble_hid_select()
  * keeps its choice before it checks.

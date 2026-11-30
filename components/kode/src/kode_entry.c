@@ -49,6 +49,10 @@ KAOS_WEAK void kode_tag_state_free(struct kode_tag_state *s);
 /** @brief What the rescue path gets the first time an interrupt calls kode.h. */
 #define KODE_ISR_REFUSED_LINE "kodeOS: a kode.h call from an interrupt was refused; kode.h is for tasks\r\n"
 
+/** @brief What the rescue path gets the first time a call comes before the scheduler runs. */
+#define KODE_EARLY_REFUSED_LINE "kodeOS: a kode.h call before the scheduler runs was refused; a global's " \
+                                "initialiser or a constructor is too early: make it from setup() or app_main()\r\n"
+
 /** @brief What kode_error() answers when the task has no text. */
 static const char s_no_error[] = "";
 
@@ -196,6 +200,8 @@ bool kode_enter(const char *name)
 {
     /* Set once an interrupt's call has been said on the rescue path. */
     static atomic_bool isr_said;
+    /* Set once a call before the scheduler has been said on the rescue path. */
+    static atomic_bool early_said;
 
     const char *ao      = NULL;
     const char *who     = s_no_error;
@@ -214,6 +220,16 @@ bool kode_enter(const char *name)
         if ( !atomic_exchange(&isr_said, true) )
         {
             kode_log_emergency(KODE_ISR_REFUSED_LINE);
+        }
+    }
+    /* Before the scheduler there is no task either (a C++ global's
+     * initialiser runs then): the same failure, and its own line. */
+    else if ( !khal_scheduler_started() )
+    {
+        /* cppcheck-suppress misra-c2012-17.3 ; <stdatomic.h>'s generic: the compiler sees it declared, cppcheck does not */
+        if ( !atomic_exchange(&early_said, true) )
+        {
+            kode_log_emergency(KODE_EARLY_REFUSED_LINE);
         }
     }
     else if ( kqp_current_is_ao(&ao) )

@@ -322,6 +322,13 @@ void fake_task_stack_in_psram_set(bool on);
  */
 void fake_isr_set(bool on);
 
+/**
+ * @brief Make khal_scheduler_started() answer @p on, for every task, until the
+ *        next fakes_reset().
+ * @param on false for a caller that runs before the scheduler starts.
+ */
+void fake_scheduler_started_set(bool on);
+
 /** @brief Empty the stand-in neighbours' queues. */
 void fake_neighbours_reset(void);
 

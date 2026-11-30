@@ -64,6 +64,10 @@ static bool s_stack_in_psram;
  * a case says so. */
 static bool s_in_isr;
 
+/* What khal_scheduler_started() answers: a host caller always finds the
+ * scheduler running unless a case says so. */
+static bool s_scheduler_started = true;
+
 /* How many tasks khal_task_list() says the scheduler runs: none unless a
  * case says so, which reads as a build that cannot ask. */
 static size_t s_tasks;
@@ -114,6 +118,7 @@ void fake_system_reset(void)
     s_psram_grants         = 0U;
     s_stack_in_psram       = false;
     s_in_isr               = false;
+    s_scheduler_started    = true;
     s_tasks                = 0U;
     s_alloc_failures       = 0U;
     s_internal_low         = HEAP_LOW_DEFAULT;
@@ -292,6 +297,16 @@ void fake_isr_set(bool on)
 bool khal_in_isr(void)
 {
     return s_in_isr;
+}
+
+void fake_scheduler_started_set(bool on)
+{
+    s_scheduler_started = on;
+}
+
+bool khal_scheduler_started(void)
+{
+    return s_scheduler_started;
 }
 
 void fake_heap_set_internal_low(size_t bytes)

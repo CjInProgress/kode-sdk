@@ -43,8 +43,9 @@ bool kode_standard_ao_screen_attach(const kode_screen_ops_t *ops);
 bool kode_standard_ao_screen_post(QEvt const *e);
 
 /**
- * @brief The first thing every kode.h call does: refuse an Active Object, else
- *        bring the system up and clear the task's error.
+ * @brief The first thing every kode.h call does: refuse an interrupt, a call
+ *        before the scheduler runs and an Active Object, else bring the
+ *        system up and clear the task's error.
  *
  * The text kode_error() gave before stays whole, so the call can read it as
  * one of its arguments; a failure of the call writes over it.

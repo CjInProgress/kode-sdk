@@ -236,6 +236,11 @@ bool khal_in_isr(void)
     return xPortInIsrContext() != pdFALSE;
 }
 
+bool khal_scheduler_started(void)
+{
+    return xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED;
+}
+
 const char *khal_task_name(void)
 {
     TaskHandle_t const self = xTaskGetCurrentTaskHandle();
