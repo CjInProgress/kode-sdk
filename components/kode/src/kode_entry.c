@@ -49,6 +49,10 @@ KAOS_WEAK void kode_tag_state_free(struct kode_tag_state *s);
 /** @brief What the rescue path gets the first time an interrupt calls kode.h. */
 #define KODE_ISR_REFUSED_LINE "kodeOS: a kode.h call from an interrupt was refused; kode.h is for tasks\r\n"
 
+/** @brief What the rescue path gets the first time a call comes before the scheduler runs. */
+#define KODE_EARLY_REFUSED_LINE "kodeOS: a kode.h call before the scheduler runs was refused; a global's " \
+                                "initialiser or a constructor is too early: make it from setup() or app_main()\r\n"
+
 /** @brief What kode_error() answers when the task has no text. */
 static const char s_no_error[] = "";
 
@@ -93,17 +97,27 @@ static void kode_task_free(void *p)
     }
 }
 
+/* Before the scheduler runs there is no task, and so no slot to read or
+ * write: the task's state is NULL, and every caller already treats NULL as
+ * no state. */
+
 kode_task_t *kode_task_get(void)
 {
-    /* cppcheck-suppress misra-c2012-11.5 ; the slot holds the kode_task_t kode_task_ensure() put there */
-    return (kode_task_t *)khal_task_slot_get();
+    kode_task_t *task = NULL;
+
+    if ( khal_scheduler_started() )
+    {
+        /* cppcheck-suppress misra-c2012-11.5 ; the slot holds the kode_task_t kode_task_ensure() put there */
+        task = (kode_task_t *)khal_task_slot_get();
+    }
+    return task;
 }
 
 kode_task_t *kode_task_ensure(void)
 {
     kode_task_t *task = kode_task_get();
 
-    if ( NULL == task )
+    if ( (NULL == task) && khal_scheduler_started() )
     {
         /* cppcheck-suppress misra-c2012-11.5 ; the allocator returns void *; the block is a kode_task_t */
         task = (kode_task_t *)khal_alloc_psram(sizeof(void *), sizeof(*task));
@@ -118,13 +132,25 @@ kode_task_t *kode_task_ensure(void)
 
 const char *kode_error(void)
 {
+    /** @brief What kode_error() answers before the scheduler runs, when there is no task. */
+    static const char s_early_error[] =
+        "a kode.h call before the scheduler runs was refused; make it from setup() or app_main()";
     const kode_task_t *const task = kode_task_get();
+    const char              *text = s_no_error;
 
-    if ( (NULL == task) || !task->failed )
+    if ( !khal_scheduler_started() )
     {
-        return s_no_error;
+        text = s_early_error;
     }
-    return task->error;
+    else if ( (NULL != task) && task->failed )
+    {
+        text = task->error;
+    }
+    else
+    {
+        /* No failure to tell. */
+    }
+    return text;
 }
 
 /**
@@ -196,6 +222,8 @@ bool kode_enter(const char *name)
 {
     /* Set once an interrupt's call has been said on the rescue path. */
     static atomic_bool isr_said;
+    /* Set once a call before the scheduler has been said on the rescue path. */
+    static atomic_bool early_said;
 
     const char *ao      = NULL;
     const char *who     = s_no_error;
@@ -214,6 +242,16 @@ bool kode_enter(const char *name)
         if ( !atomic_exchange(&isr_said, true) )
         {
             kode_log_emergency(KODE_ISR_REFUSED_LINE);
+        }
+    }
+    /* Before the scheduler there is no task either (a C++ global's
+     * initialiser runs then): the same failure, and its own line. */
+    else if ( !khal_scheduler_started() )
+    {
+        /* cppcheck-suppress misra-c2012-17.3 ; <stdatomic.h>'s generic: the compiler sees it declared, cppcheck does not */
+        if ( !atomic_exchange(&early_said, true) )
+        {
+            kode_log_emergency(KODE_EARLY_REFUSED_LINE);
         }
     }
     else if ( kqp_current_is_ao(&ao) )

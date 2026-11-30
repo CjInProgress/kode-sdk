@@ -56,14 +56,16 @@ typedef struct kode_task {
 /**
  * @brief The calling task's state, if it has one.
  *
- * @return The struct; NULL if the task never needed one.
+ * @return The struct; NULL if the task never needed one, and before the
+ *         scheduler runs, when there is no task.
  */
 kode_task_t *kode_task_get(void);
 
 /**
  * @brief The calling task's state, taken from PSRAM on the first need.
  *
- * @return The struct, zeroed on its first call; NULL if PSRAM has none to give.
+ * @return The struct, zeroed on its first call; NULL if PSRAM has none to
+ *         give, and before the scheduler runs.
  */
 kode_task_t *kode_task_ensure(void);
 

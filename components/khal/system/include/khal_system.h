@@ -147,6 +147,17 @@ bool khal_task_stack_in_psram(void);
  */
 bool khal_in_isr(void);
 
+/**
+ * @brief Whether the scheduler has started. Safe from an ISR.
+ *
+ * Before it starts there is no task: ESP-IDF runs C++ constructors, a
+ * global's initialiser among them, before it creates the main task.
+ *
+ * @return true once the scheduler runs, suspended or not; false before it
+ *         starts; true on the host unless a test says otherwise.
+ */
+bool khal_scheduler_started(void);
+
 /** @brief What a task started by khal_task_start() runs; it may return, and the task then ends. */
 typedef void (*khal_task_fn_t)(void *arg);
 

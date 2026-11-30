@@ -817,11 +817,10 @@ int kdrv_reset_reason(void)
  * These two wraps answer for an app. They exist only under ROLE_APP: kodeOS
  * itself (ROLE_OS) runs from a real APP partition, needs neither, and is left
  * byte-for-byte unchanged - the CMakeLists gates the --wrap flags the same
- * way. This is the SDK side of the Arduino variant's kode_flash_guard.cpp,
- * one mechanism for the one problem. The known limit is the same too: --wrap
- * redirects only undefined references, so a direct esp_ota_begin() inside an
- * app still reaches the real symbol and aborts; an app has no OTA slot to
- * write anyway.
+ * way. A sketch links with the same two wraps: they are in the Arduino
+ * libraries' link flags. The known limit: --wrap redirects only undefined
+ * references, so a direct esp_ota_begin() inside an app still reaches the
+ * real symbol and aborts; an app has no OTA slot to write anyway.
  */
 
 /** @brief The real lookup, still linked, used when the image cannot be found. */

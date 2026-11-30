@@ -7,7 +7,9 @@
 writes into --out:
 
     kode-esp32-<version>.zip     the platform
-    kodedot-libs-<version>.zip   the libraries, DIR under one folder
+    kodedot-libs-<version>.zip   the libraries, DIR under one folder, with
+                                 its dependencies.lock: the components the
+                                 build resolved, at their versions
     package_kode_index.json      the index, its addresses under --base-url
 
 The platform is Espressif's core at the release arduino/pins.env pins, taken
@@ -74,8 +76,8 @@ WINDOWS = ".windows"
 
 UNTOUCHED = ("cores/", "libraries/")
 KODE_LIBRARY = "libraries/Kode/"
-# Left out of the libraries' archive, as Espressif's release leaves them out of its own.
-LIBS_SKIPPED = ("dependencies.lock", "pioarduino-build.py")
+# Left out of the libraries' archive: PlatformIO's build script, which Arduino does not read.
+LIBS_SKIPPED = ("pioarduino-build.py",)
 # The library builder's output folder; the folder above it is the build tree.
 BUILDER_OUT = "out"
 # A spec file given by a path rather than by the name the toolchain looks up.

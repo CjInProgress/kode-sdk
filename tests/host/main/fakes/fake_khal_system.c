@@ -24,6 +24,7 @@
  * khal_task_slot_set_owned() below. Up here with what fake_system_reset()
  * clears. */
 static atomic_uint           s_slot_owned;           /**< Slots given an owner since the reset. */
+static atomic_uint           s_slot_reads;           /**< khal_task_slot_get() calls since the reset. */
 static _Atomic(void *)       s_slot_watched;         /**< The pointer fake_task_slot_watch() follows. */
 static atomic_uint           s_slot_watch_frees;     /**< khal_free() calls with it. */
 static SemaphoreHandle_t     s_slot_ended;           /**< Given once its owner has run. */
@@ -63,6 +64,10 @@ static bool s_stack_in_psram;
 /* What khal_in_isr() answers: a host caller is never in an interrupt unless
  * a case says so. */
 static bool s_in_isr;
+
+/* What khal_scheduler_started() answers: a host caller always finds the
+ * scheduler running unless a case says so. */
+static bool s_scheduler_started = true;
 
 /* How many tasks khal_task_list() says the scheduler runs: none unless a
  * case says so, which reads as a build that cannot ask. */
@@ -114,6 +119,7 @@ void fake_system_reset(void)
     s_psram_grants         = 0U;
     s_stack_in_psram       = false;
     s_in_isr               = false;
+    s_scheduler_started    = true;
     s_tasks                = 0U;
     s_alloc_failures       = 0U;
     s_internal_low         = HEAP_LOW_DEFAULT;
@@ -121,6 +127,7 @@ void fake_system_reset(void)
     s_psram_held           = 0U;
     s_psram_largest        = PSRAM_LARGEST_DEFAULT;
     atomic_store(&s_slot_owned, 0U);
+    atomic_store(&s_slot_reads, 0U);
     fake_task_slot_watch(NULL);
 }
 
@@ -294,6 +301,16 @@ bool khal_in_isr(void)
     return s_in_isr;
 }
 
+void fake_scheduler_started_set(bool on)
+{
+    s_scheduler_started = on;
+}
+
+bool khal_scheduler_started(void)
+{
+    return s_scheduler_started;
+}
+
 void fake_heap_set_internal_low(size_t bytes)
 {
     s_internal_low = bytes;
@@ -454,8 +471,14 @@ void *khal_task_self(void)
     return (void *)xTaskGetCurrentTaskHandle();
 }
 
+uint32_t fake_task_slot_reads(void)
+{
+    return (uint32_t)atomic_load(&s_slot_reads);
+}
+
 void *khal_task_slot_get(void)
 {
+    (void)atomic_fetch_add(&s_slot_reads, 1U);
     return pvTaskGetThreadLocalStoragePointer(NULL, (BaseType_t)KHAL_TASK_SLOT_INDEX);
 }
 

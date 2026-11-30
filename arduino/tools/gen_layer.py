@@ -15,7 +15,8 @@ so a sketch reads as Arduino and runs the SDK itself:
 
 The rule is place(); the names it cannot give are in RENAMED. A function the
 rule would name with a C++ keyword, two that would share a name, or one named
-as a group stop the run, so kode.h cannot grow a call this file passes over.
+as a group stop the run, so kode.h cannot grow a call this file passes over;
+a line of RENAMED that names no function of kode.h stops it too.
 
 Some functions have no method, because a sketch has a better call for the
 job: those of LEFT_OUT, every function of a group in LEFT_OUT_GROUPS, and an
@@ -34,6 +35,18 @@ A function that takes a format is three methods: the format with arguments,
 where an argument that holds a text (a String) is passed as its characters;
 a text alone, shown as it is, so "50%" shows 50%; and an object that holds a
 text, shown as it is.
+
+A method's comment is the Doxygen block of the call it wraps, so the IDE shows
+kode.h's contract: its first line names the call, a call of kode.h named in it
+is the layer's method where there is one, a parameter the method does not take
+is left out (a handle's, which the object carries, is "this widget" in the
+text), a narrow number says it is taken as int32_t, and a handle answered says
+its class. The format's other two methods add their own words after its
+brief. A block the rule cannot map (none, a tag it does not know, a parameter
+named that is not taken, a handle's call named with arguments) stops the run.
+Two things pass it unseen: a call named without its parentheses keeps its C
+name, and a handle's parameter named in plain words, without @p, stays as
+kode.h writes it.
 
 The layer's names at file scope are the object Kode, its class Kode_Sdk, a
 class Kode_<group> behind each Kode.<group>, the handles' classes and an alias
@@ -176,13 +189,27 @@ SCALAR_TYPE = re.compile(r"^typedef\s+[A-Za-z_][\w ]*\s(kode_[a-z0-9_]+_t)\s*;",
 NAMED_TYPE = re.compile(r"\bkode_[a-z0-9_]+_t\b")
 DIRECTIVE = re.compile(r"^[ \t]*#(?:[^\n]*\\\n)*[^\n]*", re.M)
 CALL = re.compile(r"\b(kode_[a-z0-9_]+)\s*\(")
+# A call named in a comment, and its closing parenthesis when it is named with no arguments.
+CALL_IN_TEXT = re.compile(r"\b(kode_[a-z0-9_]+)\((\)?)")
 # The words a return type may be spelled with; anything else, a macro before
 # the type included, stops the run rather than be copied into the layer.
 RETURN_WORD = re.compile(r"const|void|bool|char|int|float|double|size_t|u?int(?:8|16|32|64)_t|kode_[a-z0-9_]+_t")
 LITERAL = re.compile(r"^#define\s+(KODE_[A-Z0-9_]+)\s+\S", re.M)
+ENUM_BODY = re.compile(r"\benum\b[^{;]*\{([^}]*)\}")
+ENUM_MEMBER = re.compile(r"\s*(KODE_[A-Z0-9_]+)\b")
+# A cppcheck note between a function's Doxygen block and its prototype.
+SUPPRESSION = re.compile(r"/\*\s*cppcheck-suppress[^\n]*\*/\s*$")
+DOC_TAG = re.compile(r"^@(\w+)")
+DOC_PARAM = re.compile(r"^@param(?:\[(?:in|out|in,out)\])?\s+(\w+)(\s+)")
+DOC_RETURN = "@return "
+INLINE_TAG = re.compile(r"(?<![\w@])@(\w+)")
+INLINE_PARAM = re.compile(r"@p\s+(\w+)")
+# The tags a block may hold: at the start of a line the first three, inside one the last two.
+DOC_TAGS = frozenset(("brief", "param", "return"))
+INLINE_TAGS = frozenset(("brief", "param", "return", "p", "c"))
 
 Param = namedtuple("Param", "type name text")
-Function = namedtuple("Function", "ret name params variadic")
+Function = namedtuple("Function", "ret name params variadic doc", defaults=(None,))
 Method = namedtuple("Method", "name fn")
 
 OBJECT = "Kode"            # The object a sketch names.
@@ -241,6 +268,32 @@ def parse_params(text, name):
     return params, variadic
 
 
+def blank(match):
+    """A comment or a directive as spaces, its newlines kept, so every offset of the text stays."""
+    return re.sub(r"[^\n]", " ", match.group(0))
+
+
+def doc_blocks(text):
+    """{function: the Doxygen block right above its prototype}, for every prototype that has one.
+
+    Only whitespace and cppcheck's notes may stand between the block and the prototype.
+    """
+    raw = "\n" + text
+    masked = "\n" + DIRECTIVE.sub(blank, COMMENT.sub(blank, text))
+    blocks = {}
+    for match in PROTOTYPE.finditer(masked):
+        above = raw[:match.start()].rstrip()
+        note = SUPPRESSION.search(above)
+        while note is not None:
+            above = above[:note.start()].rstrip()
+            note = SUPPRESSION.search(above)
+        if above.endswith("*/"):
+            block = above[above.rfind("/*"):]
+            if block.startswith("/**") and not block.startswith("/**<"):
+                blocks[match.group("name")] = block
+    return blocks
+
+
 def check_return(ret, name):
     """Stop on a return type the layer cannot spell."""
     for word in ret.replace("*", " ").split():
@@ -266,7 +319,8 @@ def functions(text):
     for name in CALL.findall(bare):
         if name not in read_names:
             fail(f"{name}() is in the header but not read as a prototype: give it kode.h's usual form")
-    return found
+    blocks = doc_blocks(text)
+    return [fn._replace(doc=blocks.get(fn.name)) for fn in found]
 
 
 def place(fn):
@@ -346,9 +400,18 @@ def check_defaults(fns, out):
             fail(f"{name}(): DEFAULTS gives {', '.join(given)}, which must be its last parameters")
 
 
+def check_renamed(fns):
+    """Stop the run on a line of RENAMED that names no function of the header."""
+    names = {fn.name for fn in fns}
+    for name in RENAMED:
+        if name not in names:
+            fail(f"{name}() is in RENAMED but is no function of the header: drop the line")
+
+
 def layer_functions(text):
     """A header's functions that become methods, in its order: all of them but what left_out() names."""
     fns = functions(text)
+    check_renamed(fns)
     out = left_out(fns, text)
     check_defaults(fns, out)
     return [fn for fn in fns if fn.name not in out]
@@ -419,7 +482,146 @@ def signature(ret, method, params, variadic, defaults):
     return lines
 
 
-def format_lines(method, given, params):
+def target(owner, method):
+    """How a sketch names a method: Kode.led.setColor, Kode.exit, widget.setText."""
+    if owner in HANDLES:
+        return f"{handle_variable(owner)}.{method}"
+    if owner:
+        return f"{OBJECT}.{owner}.{method}"
+    return f"{OBJECT}.{method}"
+
+
+def spellings(owners):
+    """{function: (its owner, how a sketch names its method)}, for every function of the layer."""
+    return {method.fn.name: (owner, target(owner, method.name)) for owner, methods in owners.items()
+            for method in methods}
+
+
+def doc_text(block):
+    """A Doxygen block's lines with the comment's marks taken off, the indent after `* ` kept."""
+    lines = []
+    for line in block[len("/**"):-len("*/")].split("\n"):
+        line = line.lstrip()
+        if line.startswith("*"):
+            line = line[1:]
+        if line.startswith(" "):
+            line = line[1:]
+        lines.append(line.rstrip())
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def doc_chunks(fn, lines):
+    """A block's lines as [kind, parameter, lines]: brief, param, return, text, or blank between them."""
+    chunks = []
+    current = None
+    for line in lines:
+        tag = DOC_TAG.match(line)
+        if tag is not None and tag.group(1) in INLINE_TAGS - DOC_TAGS:
+            tag = None
+        if not line:
+            chunks.append(["blank", None, [line]])
+            current = None
+        elif tag is not None:
+            if tag.group(1) not in DOC_TAGS:
+                fail(f"{fn.name}(): its Doxygen holds @{tag.group(1)}, a tag the layer's rule does not map")
+            param = DOC_PARAM.match(line)
+            name = None
+            if param is not None:
+                name = param.group(1)
+            current = [tag.group(1), name, [line]]
+            chunks.append(current)
+        elif current is not None:
+            current[2].append(line)
+        else:
+            current = ["text", None, [line]]
+            chunks.append(current)
+    for tag in INLINE_TAG.findall("\n".join(lines)):
+        if tag not in INLINE_TAGS:
+            fail(f"{fn.name}(): its Doxygen holds @{tag}, a tag the layer's rule does not map")
+    if not chunks or chunks[0][0] != "brief" or [chunk[0] for chunk in chunks].count("brief") != 1:
+        fail(f"{fn.name}(): its Doxygen does not open with its one @brief")
+    named = [param.name for param in fn.params]
+    for chunk in chunks:
+        if chunk[0] == "param" and chunk[1] not in named:
+            fail(f"{fn.name}(): its Doxygen has a @param '{chunk[1]}' the call does not take")
+    return chunks
+
+
+def mapped(fn, line, names, handle, taken):
+    """One line of a block in the layer's names: its calls, and the parameters the method takes."""
+    def call(match):
+        name = match.group(1)
+        if name not in names:
+            return match.group(0)
+        owner, spelled = names[name]
+        if owner in HANDLES and not match.group(2):
+            fail(f"{fn.name}(): its Doxygen names {name}() with arguments, and the layer passes the handle itself")
+        return f"{spelled}({match.group(2)}"
+
+    def param(match):
+        name = match.group(1)
+        if handle is not None and name == fn.params[0].name:
+            return f"this {' '.join(type_words(handle))}"
+        if name not in taken:
+            fail(f"{fn.name}(): its Doxygen names the parameter '{name}', which the method does not take")
+        return match.group(0)
+
+    return INLINE_PARAM.sub(param, CALL_IN_TEXT.sub(call, line))
+
+
+def continued(line, lead):
+    """The column a tag's text starts at, for a line that carries it on."""
+    found = lead.match(line)
+    return " " * found.end()
+
+
+def comment_lines(fn, handle, names, taken, own=None):
+    """A method's comment: the call's Doxygen in the layer's names, the method's own words if any after its brief."""
+    if fn.doc is None:
+        fail(f"{fn.name}() has no Doxygen block right above its prototype for the layer to copy")
+    chunks = doc_chunks(fn, doc_text(fn.doc))
+    by_name = {param.name: param for param in fn.params}
+    lines = []
+    for kind, name, block in chunks:
+        if kind == "param" and name not in taken:
+            continue
+        block = [mapped(fn, line, names, handle, taken) for line in block]
+        if kind == "brief":
+            opening = f"@brief {fn.name}(): "
+            shift = " " * (len(opening) - len("@brief "))
+            carried = block[1:]
+            block = [opening + block[0][len("@brief "):]]
+            for line in carried:
+                if line:
+                    line = shift + line
+                block.append(line)
+            if own is not None:
+                block += ["", own, ""]
+        elif kind == "param" and by_name[name].type in NARROW:
+            _, smallest, largest = NARROW[by_name[name].type]
+            block.append(f"{continued(block[0], DOC_PARAM)}An {WIDE} here, brought into "
+                         f"{by_name[name].type}'s range, {smallest} to {largest}.")
+        elif kind == "return" and fn.ret in HANDLES:
+            block.append(f"{' ' * len(DOC_RETURN)}A {HANDLES[fn.ret]} here, which tests false for 0.")
+        lines += block
+    lines = [line for index, line in enumerate(lines) if line or (index > 0 and lines[index - 1])]
+    while not lines[-1]:
+        lines.pop()
+    out = ["    /**"]
+    for line in lines:
+        if line:
+            out.append(f"     * {line}")
+        else:
+            out.append("     *")
+    out.append("     */")
+    return out
+
+
+def format_lines(method, given, params, names, handle):
     """A format function's other two methods: a text alone, and an object that holds one, each shown as it is.
 
     `given` is what the call takes before the format, `params` what the
@@ -431,11 +633,13 @@ def format_lines(method, given, params):
     if ret in HANDLES or "*" in ret:
         fail(f"{fn.name}() takes a format and answers '{ret}': the layer spells only a word there")
     fmt = fn.params[-1]
+    taken = {param.name for param in params}
     text = Param(fmt.type, "text", f"{fmt.type}text")
     raw = f"{fn.name}({', '.join(given + ['text'])})"
     shown = f"{fn.name}({', '.join(given + [AS_IT_IS, 'text'])})"
     held = f"{fn.name}({', '.join(given + [AS_IT_IS, 'text.c_str()'])})"
-    lines = ["", f"    /** @brief {fn.name}() with a text as it is: a '%' in it is shown, not read. */"]
+    lines = [""] + comment_lines(fn, handle, names, taken,
+                                 f"{fn.name}() with a text as it is: a '%' in it is shown, not read.")
     lines += signature(ret, method.name, params + [text], False, {})
     lines.append("    {")
     if ret == "void":
@@ -467,9 +671,9 @@ def format_lines(method, given, params):
     body = f"{held};"
     if ret != "void":
         body = f"return {held};"
+    lines += [""] + comment_lines(fn, handle, names, taken,
+                                  f"{fn.name}() with the text an object holds, a String for one, as it is.")
     lines += [
-        "",
-        f"    /** @brief {fn.name}() with the text an object holds, a String for one, as it is. */",
         "    template <typename Text>",
         f"    auto {method.name}({', '.join(listed)}) const -> decltype(text.c_str(), {ret}())",
         "    {",
@@ -479,8 +683,13 @@ def format_lines(method, given, params):
     return lines
 
 
-def method_lines(method, handle):
-    """One method: its @brief and a body that is the call alone; a format function's two more after it."""
+def method_lines(method, handle, names=None):
+    """One method: the call's Doxygen and a body that is the call alone; a format function's two more after it.
+
+    `names` is spellings() of the layer, for the calls a comment names; none maps no call.
+    """
+    if names is None:
+        names = {}
     fn = method.fn
     params = fn.params
     given = [passed(param) for param in params]
@@ -498,15 +707,15 @@ def method_lines(method, handle):
         body = f"{call};"
     else:
         body = f"return {call};"
-    lines = [f"    /** @brief {fn.name}(). */"]
+    lines = comment_lines(fn, handle, names, {param.name for param in params})
     lines += signature(ret, method.name, params, fn.variadic, DEFAULTS.get(fn.name, {}))
     lines += ["    {", f"        {body}", "    }"]
     if fn.variadic:
-        lines += format_lines(method, ahead, params[:-1])
+        lines += format_lines(method, ahead, params[:-1], names, handle)
     return lines
 
 
-def handle_class(handle, methods):
+def handle_class(handle, methods, names):
     """The class of one handle type."""
     name = HANDLES[handle]
     lines = [
@@ -532,7 +741,7 @@ def handle_class(handle, methods):
     ]
     for method in methods:
         lines.append("")
-        lines += method_lines(method, handle)
+        lines += method_lines(method, handle, names)
     lines += ["", "private:", f"    {handle} handle; /**< What kode.h knows it by. */", "};"]
     return lines
 
@@ -653,7 +862,7 @@ def sentence(words):
     return words
 
 
-def group_class(group, methods):
+def group_class(group, methods, names):
     """The class behind Kode.<group>."""
     lines = [
         f"/** @brief {OBJECT}.{group}: {calls_of(group, methods)}. */",
@@ -664,12 +873,12 @@ def group_class(group, methods):
     for index, method in enumerate(methods):
         if index > 0:
             lines.append("")
-        lines += method_lines(method, None)
+        lines += method_lines(method, None, names)
     lines.append("};")
     return lines
 
 
-def object_class(owners, groups, loose):
+def object_class(owners, groups, loose, names):
     """Kode_Sdk: a member per group, then the calls that belong to no group."""
     lines = [
         "/** @brief The Kode SDK: a member for each group of kode.h, and the calls of no group. */",
@@ -683,7 +892,7 @@ def object_class(owners, groups, loose):
         lines.append(f"    {member.ljust(width)} /**< {sentence(calls_of(group, owners[group]))}. */")
     for method in loose:
         lines.append("")
-        lines += method_lines(method, None)
+        lines += method_lines(method, None, names)
     lines.append("};")
     return lines
 
@@ -742,6 +951,7 @@ def header():
     """KodeArduino.h."""
     text = read(HEADER)
     owners = owners_of_the_sdk()
+    names = spellings(owners)
     groups = [owner for owner in owners if owner and owner not in HANDLES]
     check_names(groups, alias_types(text, sdk_functions()))
     lines = PREAMBLE.rstrip("\n").split("\n") + fitting(owners) + texts(owners) + [""]
@@ -751,15 +961,26 @@ def header():
     for handle in HANDLES:
         if handle not in owners:
             fail(f"no function of kode.h takes a {handle}: drop it from HANDLES")
-        lines += [""] + handle_class(handle, owners[handle])
+        lines += [""] + handle_class(handle, owners[handle], names)
     lines += ["", "/* ---- Groups ---- */"]
     for group in groups:
-        lines += [""] + group_class(group, owners[group])
+        lines += [""] + group_class(group, owners[group], names)
     lines += ["", "/* ---- Kode ---- */", ""]
-    lines += object_class(owners, groups, owners.get("", []))
+    lines += object_class(owners, groups, owners.get("", []), names)
     lines += ["", f"inline {OBJECT_CLASS} {OBJECT}; /**< The SDK, as a sketch names it. */", "",
               "#endif /* KODE_ARDUINO_H_ */", ""]
     return "\n".join(lines)
+
+
+def enum_members(text):
+    """The members of a header's enums, which a sketch writes as it writes a #define's name."""
+    members = set()
+    for body in ENUM_BODY.findall(COMMENT.sub("", text)):
+        for item in body.split(","):
+            found = ENUM_MEMBER.match(item)
+            if found is not None:
+                members.add(found.group(1))
+    return members
 
 
 def keywords():
@@ -776,7 +997,7 @@ def keywords():
         if owner and owner not in HANDLES:
             methods.add(owner)
         methods.update(method.name for method in listed)
-    literals = set(LITERAL.findall(bare)) | set(LITERAL.findall(COMMENT.sub("", colors)))
+    literals = set(LITERAL.findall(bare)) | set(LITERAL.findall(COMMENT.sub("", colors))) | enum_members(text)
     lines = []
     for kind, names in (("KEYWORD1", types), ("KEYWORD2", methods), ("LITERAL1", literals)):
         lines += [f"{name}\t{kind}" for name in sorted(names)]
@@ -790,16 +1011,11 @@ def call_lines(owner, method):
     params = fn.params
     if owner in HANDLES:
         params = params[1:]
-        target = f"{handle_variable(owner)}.{method.name}"
-    elif owner:
-        target = f"{OBJECT}.{owner}.{method.name}"
-    else:
-        target = f"{OBJECT}.{method.name}"
     zeros = ", ".join(f"zero<{declared_type(param)}>()" for param in params)
     cast = ""
     if fn.ret != "void":
         cast = "(void)"
-    return [f"    {cast}{target}({zeros});"]
+    return [f"    {cast}{target(owner, method.name)}({zeros});"]
 
 
 def handle_variable(handle):

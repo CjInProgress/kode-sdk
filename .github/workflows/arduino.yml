@@ -17,32 +17,38 @@ name: arduino
 # arduino/tools/make_package.py, and the package proved by installing it from
 # its own index and compiling three things against it: every example of the
 # library, every sketch of arduino/tests/sketches/, and a sketch that calls
-# every method of the Kode layer. The three
+# every method of the Kode layer; then the commands of Upload, Upload Using
+# Programmer and Burn Bootloader, printed and not run, checked to keep off
+# kodeOS. The three
 # files are the artifact `arduino-package`, which release.yml attaches to the
 # release whose tag it passes.
 #
-# On a pull request each job runs only for what decides it, and the paths
-# below are the two lists together; the job `changes` tells them apart.
+# A pull request starts the job `changes`, which runs each of the other
+# two only for what decides it, by the files the pull request changes.
 # config: the arduino/ folder, the board file, a Kconfig, the target build's
 # defaults that the variant reads and its CMakeLists.txt, which decides the
 # files the variant reads, a component's manifest, which decides the
 # components both projects take and so the Kconfigs they read, or this file.
 # package: the two scripts that make it, the pins it is built from, boards.txt,
-# the variant and the sketches it compiles - the library's examples and
-# arduino/tests/sketches/ - this file and release.yml, which publishes it; a
-# pull request that touches them is the package's rehearsal.
+# the variant, the layer (arduino/libraries/Kode/src/) and gen_layer.py, which
+# writes it and the sketch that calls all of it, the three files the
+# libraries are configured with (arduino/sdkconfig.sdk, sdkconfig.builder and
+# sdkconfig.keep), the sketches it compiles - the library's examples and
+# arduino/tests/sketches/ - this file and release.yml, which publishes it;
+# and every pull request into main, the release's, whatever it changes. Not
+# the SDK's components/: the library build takes about nine minutes, and the
+# target build's variant `arduino` compiles the SDK with the libraries' own
+# configuration on every pull request. A pull request that runs the package
+# is its rehearsal. A pull request that changes only the Markdown, the issue
+# forms or the assign workflow runs nothing, by the same paths-ignore list as
+# host-tests.yml and target-build.yml.
 # workflow_dispatch rehearses it on any branch.
 on:
   pull_request:
-    paths:
-      - 'arduino/**'
-      - 'components/kbsp/sdkconfig.board'
-      - '**/Kconfig'
-      - 'tests/target/sdkconfig.*'
-      - 'tests/target/CMakeLists.txt'
-      - 'components/*/idf_component.yml'
-      - '.github/workflows/arduino.yml'
-      - '.github/workflows/release.yml'
+    paths-ignore:
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/workflows/assign.yml'
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -60,9 +66,9 @@ concurrency:
 
 jobs:
   # Which jobs a pull request runs: the lists of the comment above, as
-  # patterns over the files the pull request changes. Any other event runs
-  # both. The merge commit's first parent is the base, so the diff is the pull
-  # request's own.
+  # patterns over the files the pull request changes, and the package for
+  # every pull request into main. Any other event runs both. The merge
+  # commit's first parent is the base, so the diff is the pull request's own.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -79,8 +85,9 @@ jobs:
         id: paths
         env:
           EVENT: ${{ github.event_name }}
+          BASE: ${{ github.base_ref }}
           CONFIG_PATHS: '^(arduino/.*|components/kbsp/sdkconfig\.board|(.*/)?Kconfig|tests/target/sdkconfig\.[^/]*|tests/target/CMakeLists\.txt|components/[^/]+/idf_component\.yml|\.github/workflows/arduino\.yml)$'
-          PACKAGE_PATHS: '^(arduino/tools/build_libs\.sh|arduino/tools/make_package\.py|arduino/pins\.env|arduino/boards\.txt|arduino/variants/.*|arduino/libraries/Kode/examples/.*|arduino/tests/sketches/.*|\.github/workflows/(arduino|release)\.yml)$'
+          PACKAGE_PATHS: '^(arduino/tools/(build_libs\.sh|make_package\.py|gen_layer\.py)|arduino/pins\.env|arduino/boards\.txt|arduino/sdkconfig\.(sdk|builder|keep)|arduino/variants/.*|arduino/libraries/Kode/(src|examples)/.*|arduino/tests/sketches/.*|\.github/workflows/(arduino|release)\.yml)$'
         run: |
           set -euo pipefail
           config=true
@@ -90,7 +97,7 @@ jobs:
             if ! grep -qE "$CONFIG_PATHS" <<< "$files"; then
               config=false
             fi
-            if ! grep -qE "$PACKAGE_PATHS" <<< "$files"; then
+            if [ "main" != "$BASE" ] && ! grep -qE "$PACKAGE_PATHS" <<< "$files"; then
               package=false
             fi
           fi
@@ -130,20 +137,14 @@ jobs:
       # Without submodules, for the reason host-tests.yml gives.
       - uses: actions/checkout@v7
 
-      # First, and cheap: a release whose tag is not the SDK's version is
-      # refused before the libraries are built for it.
+      # The SDK's version; release.yml refuses a tag that is not it before
+      # anything runs.
       - name: The package's version and address
-        env:
-          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version: *"\([^"]*\)"$/\1/p' components/kode/idf_component.yml)"
           if [ -z "$version" ]; then
             echo "::error::components/kode/idf_component.yml names no version" >&2
-            exit 1
-          fi
-          if [ -n "$TAG" ] && [ "v$version" != "$TAG" ]; then
-            echo "::error::the tag $TAG is not the SDK's version $version (components/kode/idf_component.yml)" >&2
             exit 1
           fi
           {
@@ -304,6 +305,53 @@ jobs:
           done
           if [ -n "$failed" ]; then
             echo "::error::these do not build against the package:$failed" >&2
+            exit 1
+          fi
+
+      # The esptool command of the three menu actions that write to the board,
+      # as arduino-cli would run them for the installed package: Upload and
+      # Upload Using Programmer write the sketch at 0x1A00000, kodeOS's mailbox,
+      # and nothing else, and Burn Bootloader neither erases nor writes. The
+      # port is a name only and the .bin is empty: --dry-run prints the command
+      # and runs nothing. --dry-run is a flag arduino-cli hides from its help;
+      # this step holds for the version pinned above, and is tried again when
+      # that pin moves.
+      - name: The menu actions that reach the board
+        run: |
+          set -euo pipefail
+          dry="$RUNNER_TEMP/dry-run"
+          mkdir -p "$dry/Probe" "$dry/bin"
+          printf 'void setup() {}\nvoid loop() {}\n' > "$dry/Probe/Probe.ino"
+          : > "$dry/bin/Probe.ino.bin"
+          board=(--fqbn kode:esp32:kodedot -p /dev/ttyDRYRUN)
+          failed=""
+          # The esptool command each action would run, from arduino-cli's verbose output.
+          for action in upload upload-programmer burn-bootloader; do
+            case "$action" in
+              upload) out="$(arduino-cli upload "${board[@]}" --input-dir "$dry/bin" --dry-run -v "$dry/Probe")" ;;
+              upload-programmer) out="$(arduino-cli upload "${board[@]}" -P esptool --input-dir "$dry/bin" --dry-run -v "$dry/Probe")" ;;
+              burn-bootloader) out="$(arduino-cli burn-bootloader "${board[@]}" -P esptool --dry-run -v)" ;;
+            esac
+            line="$(grep -F -- '--chip esp32p4' <<< "$out" || true)"
+            echo "$action: $line"
+            if [ -z "$line" ]; then
+              failed="$failed $action(no-esptool-line)"
+              continue
+            fi
+            if [ "burn-bootloader" = "$action" ]; then
+              if grep -qE 'erase-flash|write-flash' <<< "$line"; then
+                failed="$failed $action"
+              fi
+            else
+              # Every token that is an address, in order; none is an empty list.
+              addresses="$({ tr -s '[:space:]' '\n' <<< "$line" | grep -xE '0x[0-9A-Fa-f]+' || true; } | tr '\n' ' ')"
+              if grep -q 'erase-flash' <<< "$line" || [ "0x1A00000 " != "$addresses" ]; then
+                failed="$failed $action"
+              fi
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::these menu actions would write outside kodeOS's mailbox or erase the chip:$failed" >&2
             exit 1
           fi
 
