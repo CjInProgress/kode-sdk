@@ -41,9 +41,12 @@ kode.h's contract: its first line names the call, a call of kode.h named in it
 is the layer's method where there is one, a parameter the method does not take
 is left out (a handle's, which the object carries, is "this widget" in the
 text), a narrow number says it is taken as int32_t, and a handle answered says
-its class. The format's other two methods add their own words after it. A
-block the rule cannot map (none, a tag it does not know, a parameter named
-that is not taken, a handle's call named with arguments) stops the run.
+its class. The format's other two methods add their own words after its
+brief. A block the rule cannot map (none, a tag it does not know, a parameter
+named that is not taken, a handle's call named with arguments) stops the run.
+Two things pass it unseen: a call named without its parentheses keeps its C
+name, and a handle's parameter named in plain words, without @p, stays as
+kode.h writes it.
 
 The layer's names at file scope are the object Kode, its class Kode_Sdk, a
 class Kode_<group> behind each Kode.<group>, the handles' classes and an alias
@@ -577,7 +580,7 @@ def continued(line, lead):
 
 
 def comment_lines(fn, handle, names, taken, own=None):
-    """A method's comment: the call's Doxygen in the layer's names, then the method's own words if it has any."""
+    """A method's comment: the call's Doxygen in the layer's names, the method's own words if any after its brief."""
     if fn.doc is None:
         fail(f"{fn.name}() has no Doxygen block right above its prototype for the layer to copy")
     chunks = doc_chunks(fn, doc_text(fn.doc))
@@ -596,6 +599,8 @@ def comment_lines(fn, handle, names, taken, own=None):
                 if line:
                     line = shift + line
                 block.append(line)
+            if own is not None:
+                block += ["", own, ""]
         elif kind == "param" and by_name[name].type in NARROW:
             _, smallest, largest = NARROW[by_name[name].type]
             block.append(f"{continued(block[0], DOC_PARAM)}An {WIDE} here, brought into "
@@ -606,8 +611,6 @@ def comment_lines(fn, handle, names, taken, own=None):
     lines = [line for index, line in enumerate(lines) if line or (index > 0 and lines[index - 1])]
     while not lines[-1]:
         lines.pop()
-    if own is not None:
-        lines += ["", own]
     out = ["    /**"]
     for line in lines:
         if line:

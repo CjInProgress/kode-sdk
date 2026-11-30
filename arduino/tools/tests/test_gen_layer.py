@@ -758,7 +758,7 @@ DOCUMENTED_SET_COLOR = [
     "     */",
     "    bool setColor(kode_color_t c) const",
 ]
-# The format with arguments, then the text alone with its own words after the block.
+# The format with arguments, then the text alone with its own words after the brief.
 DOCUMENTED_SET_TEXT = [
     "    /**",
     "     * @brief kode_widget_set_text(): Change what a text widget says,",
@@ -773,9 +773,9 @@ DOCUMENTED_SET_TEXT_ALONE = [
     "     * @brief kode_widget_set_text(): Change what a text widget says,",
     "     *                                printf style.",
     "     *",
-    "     * @return true when this widget changes; false as Kode.led.setColor(KODE_RED).",
-    "     *",
     "     * kode_widget_set_text() with a text as it is: a '%' in it is shown, not read.",
+    "     *",
+    "     * @return true when this widget changes; false as Kode.led.setColor(KODE_RED).",
     "     */",
     "    bool setText(const char *text) const",
 ]
@@ -810,7 +810,7 @@ class Docs(unittest.TestCase):
         self.assertEqual(lines[:len(DOCUMENTED_SET_TEXT)], DOCUMENTED_SET_TEXT)
         self.assertNotIn("@param p", "\n".join(lines))
 
-    def test_a_method_with_words_of_its_own_keeps_them_after_the_block(self):
+    def test_a_method_with_words_of_its_own_has_them_after_the_brief(self):
         lines = self.lines(DOCUMENTED, "kode_widget_set_text")
         start = lines.index("    bool setText(const char *text) const") + 1 - len(DOCUMENTED_SET_TEXT_ALONE)
         self.assertEqual(lines[start:start + len(DOCUMENTED_SET_TEXT_ALONE)], DOCUMENTED_SET_TEXT_ALONE)
@@ -1051,9 +1051,9 @@ class Generated(unittest.TestCase):
         layer = {fn.name for fn in gen_layer.sdk_functions()}
         for doc in METHOD_DOC.findall(text):
             body = doc.splitlines()[2:]
-            # The format's two other methods end with their own words, which name the call.
-            if "with a text as it is" in doc or "with the text an object holds" in doc:
-                body = body[:-2]
+            # The format's two other methods carry their own words, which name the call.
+            body = [line for line in body
+                    if "with a text as it is" not in line and "with the text an object holds" not in line]
             named = set(re.findall(r"\b(kode_[a-z0-9_]+)\(", "\n".join(body))) & layer
             self.assertEqual(sorted(named), [], doc)
 

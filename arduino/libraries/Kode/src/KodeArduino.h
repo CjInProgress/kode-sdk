@@ -196,13 +196,13 @@ public:
     /**
      * @brief kode_widget_set_text(): Change what a text widget says, or a value's number, printf style.
      *
+     * kode_widget_set_text() with a text as it is: a '%' in it is shown, not read.
+     *
      * The text is at most KODE_WIDGET_TEXT_MAX - 1 bytes, and a value's number
      * at most KODE_VALUE_NUMBER_MAX - 1. A button's label does not change.
      *
      * @return true when the change is on its way; false with Kode.error() saying
      *         why ("no such widget" for a widget of an older screen).
-     *
-     * kode_widget_set_text() with a text as it is: a '%' in it is shown, not read.
      */
     bool setText(const char *text) const
     {
@@ -221,13 +221,13 @@ public:
     /**
      * @brief kode_widget_set_text(): Change what a text widget says, or a value's number, printf style.
      *
+     * kode_widget_set_text() with the text an object holds, a String for one, as it is.
+     *
      * The text is at most KODE_WIDGET_TEXT_MAX - 1 bytes, and a value's number
      * at most KODE_VALUE_NUMBER_MAX - 1. A button's label does not change.
      *
      * @return true when the change is on its way; false with Kode.error() saying
      *         why ("no such widget" for a widget of an older screen).
-     *
-     * kode_widget_set_text() with the text an object holds, a String for one, as it is.
      */
     template <typename Text>
     auto setText(const Text &text) const -> decltype(text.c_str(), bool())
@@ -2809,11 +2809,11 @@ public:
     /**
      * @brief kode_print(): Print one line on the console, as printf() formats it.
      *
+     * kode_print() with a text as it is: a '%' in it is shown, not read.
+     *
      * The line goes out with kodeOS's own log as `!N <ms> app <text>`, and it is
      * shown whatever `config key="log"` filters, unless the log is off. A text
      * longer than KODE_PRINT_MAX - 1 bytes is cut there; no newline is needed.
-     *
-     * kode_print() with a text as it is: a '%' in it is shown, not read.
      */
     void printf(const char *text) const
     {
@@ -2830,11 +2830,11 @@ public:
     /**
      * @brief kode_print(): Print one line on the console, as printf() formats it.
      *
+     * kode_print() with the text an object holds, a String for one, as it is.
+     *
      * The line goes out with kodeOS's own log as `!N <ms> app <text>`, and it is
      * shown whatever `config key="log"` filters, unless the log is off. A text
      * longer than KODE_PRINT_MAX - 1 bytes is cut there; no newline is needed.
-     *
-     * kode_print() with the text an object holds, a String for one, as it is.
      */
     template <typename Text>
     auto printf(const Text &text) const -> decltype(text.c_str(), void())
