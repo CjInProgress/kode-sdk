@@ -30,6 +30,7 @@
 #define kode_screen_add_image              kode_screen_add_image_os
 #define kode_screen_image_add          kode_screen_image_add_os
 #define kode_widget_text_done          kode_widget_text_done_os
+#define kode_screen_compass            kode_screen_compass_os
 #include "kode_standard_ao.c"
 #include "kode_widget.c"
 
@@ -63,5 +64,7 @@ TEST_CASE("the kodeOS image refuses the screen", "[kode_screen]")
     TEST_ASSERT_FALSE(kode_draw_text_os(1U, 0, 0, "x", KODE_RED, KODE_ALIGN_LEFT));
     TEST_ASSERT_EQUAL_STRING("the standard layer is for apps, not kodeOS", kode_error());
     TEST_ASSERT_EQUAL_UINT32(0U, kode_screen_add_image_os("flash/a.png"));
+    TEST_ASSERT_EQUAL_STRING("the standard layer is for apps, not kodeOS", kode_error());
+    TEST_ASSERT_FALSE(kode_screen_compass_os("Turn", 0U));
     TEST_ASSERT_EQUAL_STRING("the standard layer is for apps, not kodeOS", kode_error());
 }

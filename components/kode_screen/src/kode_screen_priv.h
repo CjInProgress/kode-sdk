@@ -67,6 +67,8 @@ void kode_widget_tapped(uint32_t gen, uint32_t place);
 
 /* ---- The compass ---- */
 
+#define KODE_COMPASS_WHO "kode_mag_calibrate"  /**< The call, as its errors name it. */
+
 #define KODE_COMPASS_STEP_MS     50U    /**< Between two readings: the part converts at 50 Hz.           */
 #define KODE_COMPASS_SPAN_MIN_MG 200    /**< The widest span must reach this: the Dot was turned.        */
 #define KODE_COMPASS_GROWTH_MG   10     /**< A span grown by more than this found a new extreme, mG.     */
@@ -74,8 +76,21 @@ void kode_widget_tapped(uint32_t gen, uint32_t place);
 #define KODE_COMPASS_AGREE_PCT   80U    /**< Every span is at least this per cent of the widest.         */
 #define KODE_COMPASS_ROUND_PCT   30U    /**< The corrected readings' lengths fall in a band this many per cent of the field wide. */
 #define KODE_COMPASS_ROUND_SHARE_PCT 95U /**< Per cent of the readings that band must hold: a stray few do not count. */
+#define KODE_COMPASS_RESULT_MS   1500U  /**< How long the sheet's last words stay up.                    */
 #define KODE_COMPASS_READS_SLACK 8U     /**< Readings past the time limit's count that the clock may allow. */
 #define KODE_COMPASS_READS_MAX   ((KODE_MAG_CALIBRATE_MS / KODE_COMPASS_STEP_MS) + KODE_COMPASS_READS_SLACK) /**< Readings a sweep keeps. */
+
+/**
+ * @brief Show the calibration's sheet over the app's screen, change it, or take it down.
+ *
+ * The app's widgets and canvases stay as they are, hidden while the sheet is up,
+ * and its tasks may go on changing them.
+ *
+ * @param line What it says, shorter than KODE_SCREEN_TEXT_MAX; "" takes it down.
+ * @param pct  The progress, per cent; 0 with "".
+ * @return true when the screen took it; false with the task's error set.
+ */
+bool kode_screen_compass(const char *line, uint32_t pct);
 
 /** @brief What the compass calibration reads and stores; kode_mag_calibrate() gives the real ones. */
 typedef struct {
@@ -85,6 +100,8 @@ typedef struct {
 
 /**
  * @brief Run the guided calibration on the glass with @p io.
+ *
+ * Its sheet says how it went for KODE_COMPASS_RESULT_MS and is then taken down.
  *
  * @param io The readings and the store.
  * @return true when the calibration was stored; false with the task's error set.

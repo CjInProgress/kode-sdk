@@ -5,18 +5,18 @@
  */
 #include "kode.h"
 
-#include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "khal_system.h"
+#include "kode_log.h"
 #include "kode_screen_priv.h"
 
+#define TAG "kode.compass"
+
 #define COMPASS_PERCENT        100U    /**< Progress once every span agrees with the widest.   */
-#define COMPASS_WHO            "kode_mag_calibrate"  /**< The call, as errors name it.          */
-#define COMPASS_TITLE          "Compass"                              /**< The screen's title.        */
-#define COMPASS_ASK            "Turn the Dot in every direction"      /**< What the screen asks.      */
+#define COMPASS_ASK            "Turn the Dot in every direction"      /**< What the sheet asks.       */
 #define COMPASS_DONE           "Compass ready"                        /**< What it says on success. */
 #define COMPASS_AGAIN          "Try again"                            /**< And when it failed.      */
 #define COMPASS_NOT_ENOUGH     "not enough directions were covered"   /**< The error of a thin sweep. */
@@ -24,6 +24,7 @@
 #define COMPASS_NOT_ROUND      "the readings did not form a sphere: turn the Dot in every direction, away from metal and computers" /**< Spans complete, readings off one sphere. */
 #define COMPASS_NO_MEMORY      "no memory for the calibration"        /**< The readings' block was refused. */
 #define COMPASS_OUT_OF_RANGE   "the field is too strong to calibrate" /**< The error of a fit past the limits. */
+#define COMPASS_GONE           ""                                     /**< What takes the sheet down. */
 #define COMPASS_WHY_MAX        128U    /**< Bytes of the error kept across the last words. */
 #define COMPASS_READS_ALIGN    4U      /**< Alignment of the readings' block.                    */
 #define COMPASS_HALF           0.5F    /**< A range's middle and half width are half its ends' sum and gap. */
@@ -39,6 +40,7 @@ typedef struct {
     uint32_t grew_ms;                   /**< kode_uptime_ms() of that growth.         */
     int16_t *kept;                      /**< The readings, KDRV_QMC5883P_AXES each.  */
     uint32_t n;                         /**< Readings kept, up to KODE_COMPASS_READS_MAX. */
+    uint32_t shown;                     /**< The progress on the sheet, per cent.    */
     bool     unround;                   /**< Complete spans have met readings off one sphere. */
 } sweep_t;
 
@@ -53,6 +55,7 @@ static void sweep_start(sweep_t *s, uint32_t now)
     }
     s->grew_ms = now;
     s->n       = 0U;
+    s->shown   = 0U;
     s->unround = false;
 }
 
@@ -224,19 +227,16 @@ static bool sweep_round(const sweep_t *s)
  * @brief Read the field until the spans agree and have settled and the readings
  *        lie on one sphere, or the time is up.
  * @param io   The readings.
- * @param s    The sweep.
- * @param prog The progress value on the screen.
+ * @param s    The sweep, started.
  * @param done Out: true when the sweep was complete in time.
  * @return false when a reading failed, with the error set.
  */
-static bool sweep_collect(const kode_compass_io_t *io, sweep_t *s, kode_widget_t prog, bool *done)
+static bool sweep_collect(const kode_compass_io_t *io, sweep_t *s, bool *done)
 {
     const uint32_t start = kode_uptime_ms();
-    uint32_t       shown = 0U;
     bool           ok    = true;
     bool           more  = true;
 
-    sweep_start(s, start);
     *done = false;
     while ( ok && more )
     {
@@ -250,10 +250,10 @@ static bool sweep_collect(const kode_compass_io_t *io, sweep_t *s, kode_widget_t
 
             sweep_add(s, mg, now);
             pct = sweep_percent(s);
-            if ( pct != shown )
+            if ( pct != s->shown )
             {
-                shown = pct;
-                (void)kode_widget_set_text(prog, "%" PRIu32, pct);
+                s->shown = pct;
+                (void)kode_screen_compass(COMPASS_ASK, pct);
             }
             *done = false;
             if ( (COMPASS_PERCENT == pct) && ((now - s->grew_ms) >= KODE_COMPASS_SETTLE_MS) )
@@ -312,45 +312,55 @@ static bool sweep_keep(const kode_compass_io_t *io, const sweep_t *s, bool done)
     return ok;
 }
 
+/**
+ * @brief Leave the sheet's last words up for a moment, then take it down.
+ * @param words What it says.
+ * @param pct   The progress, per cent.
+ */
+static void sheet_end(const char *words, uint32_t pct)
+{
+    (void)kode_screen_compass(words, pct);
+    kode_delay(KODE_COMPASS_RESULT_MS);
+    if ( !kode_screen_compass(COMPASS_GONE, 0U) )
+    {
+        KLOG_W(TAG, "the calibration's sheet stays up: %s", kode_error());
+    }
+}
+
 bool kode_compass_run(const kode_compass_io_t *io)
 {
     bool ok = false;
 
-    if ( kode_enter(COMPASS_WHO) && kode_screen_new(COMPASS_TITLE) )
+    if ( kode_screen_compass(COMPASS_ASK, 0U) )
     {
-        const kode_widget_t ask  = kode_screen_add_text(COMPASS_ASK);
-        const kode_widget_t prog = kode_screen_add_value("0", "%");
+        sweep_t sweep;
+        bool    done = false;
+        char    why[COMPASS_WHY_MAX];
 
-        if ( (0U != ask) && (0U != prog) )
+        sweep_start(&sweep, kode_uptime_ms());
+        /* cppcheck-suppress misra-c2012-11.5 ; the allocator returns void *; the block is readings */
+        sweep.kept = (int16_t *)khal_alloc_psram(COMPASS_READS_ALIGN, sizeof(int16_t) * KDRV_QMC5883P_AXES
+                                                 * KODE_COMPASS_READS_MAX);
+        if ( NULL == sweep.kept )
         {
-            sweep_t sweep;
-            bool    done = false;
-            char    why[COMPASS_WHY_MAX];
-
-            /* cppcheck-suppress misra-c2012-11.5 ; the allocator returns void *; the block is readings */
-            sweep.kept = (int16_t *)khal_alloc_psram(COMPASS_READS_ALIGN, sizeof(int16_t) * KDRV_QMC5883P_AXES
-                                                     * KODE_COMPASS_READS_MAX);
-            if ( NULL == sweep.kept )
-            {
-                kode_err_set(COMPASS_NO_MEMORY);
-            }
-            else
-            {
-                ok = sweep_collect(io, &sweep, prog, &done) && sweep_keep(io, &sweep, done);
-                khal_free(sweep.kept);
-            }
-            /* kode_widget_set_text() clears the task's error, so the reason is kept across it. */
-            (void)snprintf(why, sizeof(why), "%s", kode_error());
-            if ( ok )
-            {
-                (void)kode_widget_set_text(ask, "%s", COMPASS_DONE);
-                (void)kode_enter(COMPASS_WHO);   /* the call worked: no error, whatever the words met */
-            }
-            else
-            {
-                (void)kode_widget_set_text(ask, "%s", COMPASS_AGAIN);
-                kode_err_set("%s", why);
-            }
+            kode_err_set(COMPASS_NO_MEMORY);
+        }
+        else
+        {
+            ok = sweep_collect(io, &sweep, &done) && sweep_keep(io, &sweep, done);
+            khal_free(sweep.kept);
+        }
+        /* The last words and the delay clear the task's error, so the reason is kept across them. */
+        (void)snprintf(why, sizeof(why), "%s", kode_error());
+        if ( ok )
+        {
+            sheet_end(COMPASS_DONE, sweep.shown);
+            (void)kode_enter(KODE_COMPASS_WHO);   /* the call worked: no error, whatever the words met */
+        }
+        else
+        {
+            sheet_end(COMPASS_AGAIN, sweep.shown);
+            kode_err_set("%s", why);
         }
     }
     return ok;
@@ -359,13 +369,13 @@ bool kode_compass_run(const kode_compass_io_t *io)
 /** @brief One raw reading, under the name of kode_mag_calibrate(). */
 static bool compass_read(int32_t mg[KDRV_QMC5883P_AXES])
 {
-    return kode_mag_raw_read(COMPASS_WHO, mg);
+    return kode_mag_raw_read(KODE_COMPASS_WHO, mg);
 }
 
 /** @brief Keep the calibration, under the name of kode_mag_calibrate(). */
 static bool compass_store(const kdrv_qmc5883p_cal_t *corr)
 {
-    return kode_mag_cal_store(COMPASS_WHO, corr);
+    return kode_mag_cal_store(KODE_COMPASS_WHO, corr);
 }
 
 bool kode_mag_calibrate(void)

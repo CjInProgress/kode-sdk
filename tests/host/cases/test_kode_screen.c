@@ -72,16 +72,21 @@ static kode_canvasbuf_t *s_canvas;        /**< The pixels of the last canvas req
 static atomic_bool       s_retired;       /**< A screen request has retired its canvases. */
 static atomic_bool       s_drop_text;     /**< The fake drops the texts it is handed.    */
 
-/** @brief Texts of the changes (KODE_SCREEN_OP_SET) the fake saw, in order, and how long each may be. */
-#define SET_LOG_MAX  16U
-#define SET_LOG_TEXT 16U
-static char              s_set_log[SET_LOG_MAX][SET_LOG_TEXT];  /**< The first characters of each. */
-static _Atomic uint32_t  s_set_n;                               /**< How many there were.          */
+/** @brief Requests for the calibration's sheet the fake keeps, one a per cent and the words. */
+#define SHEET_LOG_MAX  128U
 
-/** @brief The first characters of the last text each kind of request carried. */
-#define OP_TEXT_MAX  40U
-#define OP_KINDS     16U
-static char              s_op_text[OP_KINDS][OP_TEXT_MAX];
+/** @brief The first characters kept of what the sheet says. */
+#define SHEET_LINE_MAX 40U
+
+/** @brief What one request asked of the calibration's sheet (KODE_SCREEN_OP_COMPASS). */
+typedef struct {
+    char     line[SHEET_LINE_MAX];  /**< What it says; "" when it is taken down. */
+    int32_t  pct;                   /**< The progress.                           */
+    uint32_t at_ms;                 /**< khal_time_ms() when it was handled.     */
+} sheet_t;
+
+static sheet_t           s_sheet[SHEET_LOG_MAX];  /**< The first ones, in order.   */
+static _Atomic uint32_t  s_sheet_n;               /**< How many there were.        */
 
 static atomic_bool       s_prepare_ok = true;   /**< prepare() has memory to give.     */
 static _Atomic uint32_t  s_park_n;              /**< DISPLAY_PARK_SIG the fake was handed. */
@@ -135,21 +140,18 @@ static bool fake_event(QEvt const *e)
             (void)xSemaphoreTake(s_credit, pdMS_TO_TICKS(TEST_WAIT_MS));
         }
         s_last = *(const KodeScreenReqEvt *)e;
-        if ( OP_KINDS > s_last.op )
+        if ( (uint8_t)KODE_SCREEN_OP_COMPASS == s_last.op )
         {
-            (void)snprintf(s_op_text[s_last.op], OP_TEXT_MAX, "%.*s",
-                           (int)(OP_TEXT_MAX - 1U), s_last.text);
-        }
-        if ( (uint8_t)KODE_SCREEN_OP_SET == s_last.op )
-        {
-            const uint32_t n = atomic_load(&s_set_n);
+            const uint32_t n = atomic_load(&s_sheet_n);
 
-            if ( SET_LOG_MAX > n )
+            if ( SHEET_LOG_MAX > n )
             {
-                (void)snprintf(s_set_log[n], SET_LOG_TEXT, "%.*s",
-                               (int)(SET_LOG_TEXT - 1U), s_last.text);
+                (void)snprintf(s_sheet[n].line, SHEET_LINE_MAX, "%.*s",
+                               (int)(SHEET_LINE_MAX - 1U), s_last.text);
+                s_sheet[n].pct   = s_last.num[0];
+                s_sheet[n].at_ms = khal_time_ms();
             }
-            atomic_store(&s_set_n, n + 1U);
+            atomic_store(&s_sheet_n, n + 1U);
         }
         if ( (uint8_t)KODE_SCREEN_OP_NEW == s_last.op )
         {
@@ -262,7 +264,7 @@ static void screen_case(void)
     }
     atomic_store(&s_gated, false);
     atomic_store(&s_drop_text, false);
-    atomic_store(&s_set_n, 0U);
+    atomic_store(&s_sheet_n, 0U);
     while ( xSemaphoreTake(s_seen, 0U) == pdTRUE )
     {
     }
@@ -1941,6 +1943,8 @@ static uint32_t            s_stores;         /**< Stores asked for.             
 static bool                s_store_ok;       /**< The store succeeds.                   */
 static kdrv_qmc5883p_cal_t s_stored;         /**< What was stored last.                 */
 static uint32_t            s_noise;          /**< The noise's state.                    */
+static kode_widget_t       s_hold;           /**< The store holds the screen with changes to this; 0 for not. */
+static uint32_t            s_held_n;         /**< Changes it posted.                    */
 
 /** @brief The next noise, up to FIELD_NOISE_MG either way. */
 static int32_t noise_next(void)
@@ -2094,11 +2098,32 @@ static bool script_read(int32_t mg[KDRV_QMC5883P_AXES])
     return ok;
 }
 
+/**
+ * @brief Hold the screen and fill its queue with changes to @p p.
+ * @param p The widget.
+ * @return How many it took before it was busy.
+ */
+static uint32_t screen_hold(kode_widget_t p)
+{
+    uint32_t taken = 0U;
+
+    atomic_store(&s_gated, true);
+    while ( (FILL_CALLS > taken) && kode_widget_set_text(p, "%" PRIu32, taken) )
+    {
+        taken++;
+    }
+    return taken;
+}
+
 /** @brief The scripted store. */
 static bool script_store(const kdrv_qmc5883p_cal_t *corr)
 {
     s_stores++;
     s_stored = *corr;
+    if ( 0U != s_hold )
+    {
+        s_held_n = screen_hold(s_hold);
+    }
     if ( !s_store_ok )
     {
         kode_err_set("magnetometer: the calibration could not be stored");
@@ -2115,6 +2140,8 @@ static void compass_case(script_t script)
     s_stores   = 0U;
     s_store_ok = true;
     s_noise    = 1U;
+    s_hold     = 0U;
+    s_held_n   = 0U;
 }
 
 /** @brief Run the scripted calibration. */
@@ -2123,6 +2150,30 @@ static bool compass_run(void)
     static const kode_compass_io_t io = { &script_read, &script_store };
 
     return kode_compass_run(&io);
+}
+
+/**
+ * @brief Check request @p n of the calibration's sheet.
+ * @param n    Which one, from 0.
+ * @param line What it says.
+ * @param pct  The progress.
+ */
+static void sheet_is(uint32_t n, const char *line, int32_t pct)
+{
+    TEST_ASSERT_LESS_THAN_UINT32(atomic_load(&s_sheet_n), n);
+    TEST_ASSERT_EQUAL_STRING(line, s_sheet[n].line);
+    TEST_ASSERT_EQUAL_INT32(pct, s_sheet[n].pct);
+}
+
+/** @brief Check that the sheet's last words are @p line, and that it was then taken down. */
+static void sheet_ends(const char *line)
+{
+    const uint32_t n = atomic_load(&s_sheet_n);
+
+    TEST_ASSERT_GREATER_THAN_UINT32(1U, n);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(SHEET_LOG_MAX, n);
+    TEST_ASSERT_EQUAL_STRING(line, s_sheet[n - 2U].line);
+    sheet_is(n - 1U, "", 0);
 }
 
 TEST_CASE("a full sweep stores the fit once it has settled and shows its progress", "[kode_compass]")
@@ -2142,12 +2193,127 @@ TEST_CASE("a full sweep stores the fit once it has settled and shows its progres
         TEST_ASSERT_EQUAL_INT32(KDRV_QMC5883P_CAL_SCALE_UNIT, s_stored.scale_milli[i]);
     }
 
-    /* The screen, its text, its value, the progress as z joins in, and the last words. */
-    TEST_ASSERT_TRUE(seen_wait(6U));
-    TEST_ASSERT_EQUAL_UINT32(3U, atomic_load(&s_set_n));
-    TEST_ASSERT_EQUAL_STRING("62", s_set_log[0]);
-    TEST_ASSERT_EQUAL_STRING("100", s_set_log[1]);
-    TEST_ASSERT_EQUAL_STRING("Compass ready", s_set_log[2]);
+    /* The sheet, the progress as z joins in, the last words, and down. */
+    TEST_ASSERT_TRUE(seen_wait(5U));
+    TEST_ASSERT_EQUAL_UINT32(5U, atomic_load(&s_sheet_n));
+    sheet_is(0U, "Turn the Dot in every direction", 0);
+    sheet_is(1U, "Turn the Dot in every direction", 62);
+    sheet_is(2U, "Turn the Dot in every direction", 100);
+    sheet_is(3U, "Compass ready", 100);
+    sheet_is(4U, "", 0);
+}
+
+TEST_CASE("the calibration's last words stay up before its sheet is taken down", "[kode_compass]")
+{
+    compass_case(SCRIPT_FULL);
+
+    TEST_ASSERT_TRUE(compass_run());
+    TEST_ASSERT_TRUE(seen_wait(5U));
+    sheet_ends("Compass ready");
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(KODE_COMPASS_RESULT_MS, s_sheet[4].at_ms - s_sheet[3].at_ms);
+
+    compass_case(SCRIPT_FAILS);
+
+    TEST_ASSERT_FALSE(compass_run());
+    TEST_ASSERT_TRUE(seen_wait(3U));
+    sheet_ends("Try again");
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(KODE_COMPASS_RESULT_MS, s_sheet[2].at_ms - s_sheet[1].at_ms);
+}
+
+/**
+ * @brief Run a calibration over an app's screen and check that the screen came through it.
+ * @param script The calibration's script.
+ * @param stored It must succeed.
+ */
+static void compass_over_app(script_t script, bool stored)
+{
+    compass_case(script);
+    TEST_ASSERT_TRUE(kode_screen_new("App"));
+    const kode_widget_t text   = kode_screen_add_text("hello");
+    const kode_widget_t value  = kode_screen_add_value("21", "C");
+    const kode_widget_t button = kode_screen_add_button("Calibrate");
+    const kode_canvas_t canvas = kode_screen_add_canvas(10U, 8U);
+
+    TEST_ASSERT_TRUE(seen_wait(5U));
+    TEST_ASSERT_TRUE(kode_canvas_fill(canvas, KODE_BLUE));
+
+    const uint32_t gen    = atomic_load(&s_gen);
+    const uint32_t before = atomic_load(&s_req_n);
+
+    TEST_ASSERT_EQUAL(stored, compass_run());
+    TEST_ASSERT_TRUE(seen_wait(atomic_load(&s_sheet_n)));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(gen, atomic_load(&s_gen), "the calibration asked for a screen of its own");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(atomic_load(&s_sheet_n), atomic_load(&s_req_n) - before,
+                                     "the calibration asked for more than its sheet");
+
+    /* Every widget is the app's still, and the canvas holds what was drawn. */
+    TEST_ASSERT_TRUE(kode_widget_set_text(text, "%s", "after"));
+    TEST_ASSERT_TRUE(seen_wait(1U));
+    TEST_ASSERT_EQUAL_UINT8(KODE_SCREEN_OP_SET, s_last.op);
+    TEST_ASSERT_EQUAL_UINT32(0U, s_last.widget);
+    TEST_ASSERT_EQUAL_STRING("after", s_last.text);
+    TEST_ASSERT_TRUE(kode_widget_set_text(value, "%d", 22));
+    TEST_ASSERT_TRUE(seen_wait(1U));
+    TEST_ASSERT_EQUAL_UINT32(1U, s_last.widget);
+    TEST_ASSERT_FALSE(kode_widget_was_pressed(button));
+    TEST_ASSERT_EQUAL_STRING("", kode_error());
+    click(2U);
+    TEST_ASSERT_TRUE(kode_widget_was_pressed(button));
+
+    const kode_raster_t v = kode_canvasbuf_view(s_canvas);
+
+    TEST_ASSERT_EQUAL_HEX16(kode_raster_rgb565(KODE_BLUE), v.px[0]);
+    TEST_ASSERT_TRUE(kode_draw_pixel(canvas, 0, 0, KODE_RED));
+    TEST_ASSERT_EQUAL_HEX16(kode_raster_rgb565(KODE_RED), v.px[0]);
+    TEST_ASSERT_EQUAL_UINT32(5U, (uint32_t)kode_screen_add_text("one more") & KODE_WIDGET_PLACE_MASK);
+    TEST_ASSERT_TRUE(seen_wait(1U));
+}
+
+TEST_CASE("a calibration leaves the app's screen as it was", "[kode_compass]")
+{
+    compass_over_app(SCRIPT_FULL, true);
+}
+
+TEST_CASE("a calibration that fails leaves the app's screen as it was", "[kode_compass]")
+{
+    compass_over_app(SCRIPT_FAILS, false);
+}
+
+TEST_CASE("a calibration whose screen is busy fails and reads nothing", "[kode_compass]")
+{
+    compass_case(SCRIPT_FULL);
+    TEST_ASSERT_TRUE(kode_screen_new("Busy"));
+    const kode_widget_t p = kode_screen_add_text("0");
+
+    TEST_ASSERT_TRUE(seen_wait(2U));
+    const uint32_t taken = screen_hold(p);
+
+    TEST_ASSERT_FALSE(compass_run());
+    TEST_ASSERT_EQUAL_STRING("the screen is busy", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, s_reads);
+    TEST_ASSERT_TRUE(gate_open(taken));
+    TEST_ASSERT_EQUAL_UINT32(0U, atomic_load(&s_sheet_n));
+}
+
+TEST_CASE("a calibration whose last words found the screen busy keeps its answer", "[kode_compass]")
+{
+    compass_case(SCRIPT_FULL);
+    TEST_ASSERT_TRUE(kode_screen_new("Busy"));
+    s_hold = kode_screen_add_text("0");
+
+    TEST_ASSERT_TRUE(compass_run());
+    TEST_ASSERT_EQUAL_STRING("", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(1U, s_stores);
+    TEST_ASSERT_TRUE(gate_open(2U + 3U + s_held_n));
+
+    compass_case(SCRIPT_FULL);
+    TEST_ASSERT_TRUE(kode_screen_new("Busy"));
+    s_hold     = kode_screen_add_text("0");
+    s_store_ok = false;
+
+    TEST_ASSERT_FALSE(compass_run());
+    TEST_ASSERT_EQUAL_STRING("magnetometer: the calibration could not be stored", kode_error());
+    TEST_ASSERT_TRUE(gate_open(2U + 3U + s_held_n));
 }
 
 TEST_CASE("a field turned through a sphere stores its offset within the tolerance", "[kode_compass]")
@@ -2177,17 +2343,6 @@ TEST_CASE("a field turned only through a band about z fails after the time limit
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(KODE_MAG_CALIBRATE_MS, kode_uptime_ms() - t0);
 }
 
-TEST_CASE("the screen asks for the Dot to be turned and shows a value", "[kode_compass]")
-{
-    compass_case(SCRIPT_FULL);
-
-    TEST_ASSERT_TRUE(compass_run());
-    TEST_ASSERT_TRUE(seen_wait(6U));
-    TEST_ASSERT_EQUAL_STRING("Compass", s_op_text[KODE_SCREEN_OP_NEW]);
-    TEST_ASSERT_EQUAL_STRING("Turn the Dot in every direction", s_op_text[KODE_SCREEN_OP_TEXT]);
-    TEST_ASSERT_EQUAL_STRING("0", s_op_text[KODE_SCREEN_OP_VALUE]);
-}
-
 TEST_CASE("a sweep that leaves an axis flat fails after the time limit", "[kode_compass]")
 {
     const uint32_t t0 = kode_uptime_ms();
@@ -2200,8 +2355,8 @@ TEST_CASE("a sweep that leaves an axis flat fails after the time limit", "[kode_
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(KODE_MAG_CALIBRATE_MS, kode_uptime_ms() - t0);
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(SWEEP_TIME_READS, s_reads);
     TEST_ASSERT_LESS_OR_EQUAL_UINT32(SWEEP_TIME_READS + SWEEP_SLACK, s_reads);
-    TEST_ASSERT_TRUE(seen_wait(4U));
-    TEST_ASSERT_EQUAL_STRING("Try again", s_set_log[atomic_load(&s_set_n) - 1U]);
+    TEST_ASSERT_TRUE(seen_wait(3U));
+    sheet_ends("Try again");
 }
 
 TEST_CASE("a field turned through a 60 degree cone about the diagonal is refused at the time limit", "[kode_compass]")
@@ -2266,8 +2421,8 @@ TEST_CASE("a calibration with no memory for its readings fails and reads nothing
     TEST_ASSERT_EQUAL_STRING("no memory for the calibration", kode_error());
     TEST_ASSERT_EQUAL_UINT32(0U, s_reads);
     TEST_ASSERT_EQUAL_UINT32(0U, s_stores);
-    TEST_ASSERT_TRUE(seen_wait(4U));
-    TEST_ASSERT_EQUAL_STRING("Try again", s_set_log[atomic_load(&s_set_n) - 1U]);
+    TEST_ASSERT_TRUE(seen_wait(3U));
+    sheet_ends("Try again");
 }
 
 TEST_CASE("a reading that fails ends the calibration with its reason", "[kode_compass]")

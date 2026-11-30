@@ -244,6 +244,21 @@ bool kode_screen_new(const char *title)
     return ok;
 }
 
+bool kode_screen_compass(const char *line, uint32_t pct)
+{
+    bool ok = screen_enter(KODE_COMPASS_WHO);
+
+    if ( ok )
+    {
+        send_t s = { KODE_SCREEN_OP_COMPASS, 0U, { (int32_t)pct, 0, 0, 0 }, line, NULL };
+
+        khal_mutex_lock(s_screen_lock);
+        ok = screen_send(&s);
+        khal_mutex_unlock(s_screen_lock);
+    }
+    return ok;
+}
+
 /**
  * @brief Whether a button of the screen is called @p label, ignoring ASCII case.
  * @param label What the caller typed.
