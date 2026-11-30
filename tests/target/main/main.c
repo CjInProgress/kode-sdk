@@ -359,7 +359,7 @@ static void link_pin(void)
     (void)kode_pin_read_analog(KODE_PIN_LAST);
     (void)kode_pin_write_pwm(KODE_PIN_FIRST, KODE_PIN_PWM_HZ_MIN, 0U);
     (void)kode_pin_power_3v3(false);
-    (void)kode_sys_exp_info(KODE_SYS_EXP_POS_MIN, &info);
+    (void)kode_sys_exp_info(KODE_SYS_EXP_IO_FIRST, &info);
     (void)kode_i2c_begin(KODE_PIN_FIRST, KODE_PIN_LAST, KODE_I2C_HZ_MIN);
     (void)kode_i2c_probe(0U);
     (void)kode_i2c_write(0U, NULL, 0U);
@@ -496,7 +496,7 @@ static void link_irq(void *arg)
  */
 static void link_sys_immediate(void)
 {
-    static const uint8_t pos[1] = { KODE_SYS_EXP_POS_MIN };
+    static const uint8_t pos[1] = { KODE_SYS_EXP_IO_FIRST };
     int64_t              unix_s = 0;
     char                 out[KODE_SYS_NVS_VALUE_MAX];
     uint16_t             raw = 0U;
@@ -514,15 +514,15 @@ static void link_sys_immediate(void)
     (void)kode_sys_mqtt_is_connected();
     (void)kode_sys_touch_subscribe(&s_link_ao);
     (void)kode_sys_console_congested();
-    (void)kode_sys_exp_input(KODE_SYS_EXP_POS_MIN, KODE_SYS_GPIO_PULL_NONE);
-    (void)kode_sys_exp_output(KODE_SYS_EXP_POS_MIN, false);
-    (void)kode_sys_exp_write(KODE_SYS_EXP_POS_MIN, false);
-    (void)kode_sys_exp_level(KODE_SYS_EXP_POS_MIN);
-    (void)kode_sys_exp_adc(KODE_SYS_EXP_POS_MIN, &raw, &mv, &cal);
-    (void)kode_sys_exp_pwm(KODE_SYS_EXP_POS_MIN, KODE_SYS_EXP_PWM_HZ_MIN, 0U);
-    (void)kode_sys_exp_irq(KODE_SYS_EXP_POS_MIN, KODE_SYS_GPIO_IRQ_ANY_EDGE, link_irq, NULL);
-    kode_sys_exp_irq_enable(KODE_SYS_EXP_POS_MIN);
-    (void)kode_sys_exp_release(KODE_SYS_EXP_POS_MIN);
+    (void)kode_sys_exp_input(KODE_SYS_EXP_IO_FIRST, KODE_SYS_GPIO_PULL_NONE);
+    (void)kode_sys_exp_output(KODE_SYS_EXP_IO_FIRST, false);
+    (void)kode_sys_exp_write(KODE_SYS_EXP_IO_FIRST, false);
+    (void)kode_sys_exp_level(KODE_SYS_EXP_IO_FIRST);
+    (void)kode_sys_exp_adc(KODE_SYS_EXP_IO_FIRST, &raw, &mv, &cal);
+    (void)kode_sys_exp_pwm(KODE_SYS_EXP_IO_FIRST, KODE_SYS_EXP_PWM_HZ_MIN, 0U);
+    (void)kode_sys_exp_irq(KODE_SYS_EXP_IO_FIRST, KODE_SYS_GPIO_IRQ_ANY_EDGE, link_irq, NULL);
+    kode_sys_exp_irq_enable(KODE_SYS_EXP_IO_FIRST);
+    (void)kode_sys_exp_release(KODE_SYS_EXP_IO_FIRST);
     (void)kode_sys_exp_lend(pos, 1U, "x", gpio);
     (void)kode_sys_exp_ctrl(KODE_SYS_EXP_I2C, "x", &id);
     (void)kode_sys_exp_return("x");

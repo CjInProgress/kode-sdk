@@ -20,7 +20,7 @@ static void exp_fresh(void)
     Mockkhal_exp_port_Init();
     Mockkhal_pwm_Init();
     /* init() puts every pin to high-Z and undoes whatever the case before
-     * this one left in the table - s_pos is static across the binary - so
+     * this one left in the table - s_pin is static across the binary - so
      * fourteen releases in any order, plus whatever ADC channel or PWM slot
      * has to be closed on the way. Ignored here and only here: a case that
      * goes on to expect one of these wants its argument checked, and ignore
@@ -112,8 +112,8 @@ TEST_CASE("a position out of range is refused before anything is touched",
 {
     exp_fresh();
     TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_input(0U, KHAL_GPIO_PULL_NONE));
-    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_output(15U, true));
-    TEST_ASSERT_FALSE(khal_exp_level(15U));
+    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_output(22U, true));
+    TEST_ASSERT_FALSE(khal_exp_level(22U));
     exp_done();
 }
 
@@ -123,22 +123,22 @@ TEST_CASE("an input is configured on the position's GPIO with its pull",
     khal_exp_info_t info;
 
     exp_fresh();
-    khal_gpio_input_ExpectAndReturn(8U, KHAL_GPIO_PULL_UP, KODE_OK);   /* EXP1 */
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_input(1U, KHAL_GPIO_PULL_UP));
-    khal_exp_info(1U, &info);
+    khal_gpio_input_ExpectAndReturn(8U, KHAL_GPIO_PULL_UP, KODE_OK);   /* IO8 */
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_input(8U, KHAL_GPIO_PULL_UP));
+    khal_exp_info(8U, &info);
     TEST_ASSERT_EQUAL(KHAL_EXP_IN, info.mode);
     TEST_ASSERT_EQUAL_UINT8(8U, info.gpio);
 
     khal_gpio_level_ExpectAndReturn(8U, true);
-    TEST_ASSERT_TRUE(khal_exp_level(1U));
+    TEST_ASSERT_TRUE(khal_exp_level(8U));
     exp_done();
 }
 
 TEST_CASE("an ADC is refused on a position without a channel", "[khal_exp]")
 {
     exp_fresh();
-    /* EXP1 is GPIO8: digital, LP, no ADC1 channel. The port is not called. */
-    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_adc(1U));
+    /* IO8 is GPIO8: digital, LP, no ADC1 channel. The port is not called. */
+    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_adc(8U));
     exp_done();
 }
 
@@ -153,8 +153,8 @@ TEST_CASE("an ADC position opens its channel and reads through the port",
     static bool     port_cal = true;
 
     exp_fresh();
-    khal_exp_port_adc_open_ExpectAndReturn(0U, KODE_OK);   /* EXP14 = GPIO16 = ch0 */
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_adc(14U));
+    khal_exp_port_adc_open_ExpectAndReturn(0U, KODE_OK);   /* IO16 = GPIO16 = ch0 */
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_adc(16U));
 
     khal_exp_port_adc_read_ExpectAndReturn(0U, NULL, NULL, NULL, KODE_OK);
     khal_exp_port_adc_read_IgnoreArg_raw();
@@ -163,33 +163,33 @@ TEST_CASE("an ADC position opens its channel and reads through the port",
     khal_exp_port_adc_read_ReturnThruPtr_raw(&port_raw);
     khal_exp_port_adc_read_ReturnThruPtr_mv(&port_mv);
     khal_exp_port_adc_read_ReturnThruPtr_calibrated(&port_cal);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_adc_read(14U, &raw, &mv, &cal));
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_adc_read(16U, &raw, &mv, &cal));
     TEST_ASSERT_EQUAL_UINT16(2048U, raw);
     TEST_ASSERT_EQUAL_INT32(1650, mv);
     TEST_ASSERT_TRUE(cal);
 
     /* Reading a position that is not ADC touches nothing. */
-    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_adc_read(1U, &raw, &mv, &cal));
+    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_adc_read(8U, &raw, &mv, &cal));
     exp_done();
 }
 
 TEST_CASE("a mode change closes what the old mode opened", "[khal_exp]")
 {
     exp_fresh();
-    khal_exp_port_adc_open_ExpectAndReturn(5U, KODE_OK);   /* EXP8 = GPIO21 = ch5 */
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_adc(8U));
+    khal_exp_port_adc_open_ExpectAndReturn(5U, KODE_OK);   /* IO21 = GPIO21 = ch5 */
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_adc(21U));
     /* ADC to OUT: the channel is closed before the pin is driven. */
     khal_exp_port_adc_close_Expect(5U);
     khal_gpio_output_ExpectAndReturn(21U, false, KODE_OK);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_output(8U, false));
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_output(21U, false));
     /* OUT to PWM: nothing to close; a channel opens. */
     pwm_opens(KODE_OK, 3U);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(8U, 1000U, 250U));
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(21U, 1000U, 250U));
     TEST_ASSERT_EQUAL_UINT32(1U, s_open_calls);
     /* PWM to IN: the channel closes before the pin is an input. */
     khal_pwm_close_Expect(3U);
     khal_gpio_input_ExpectAndReturn(21U, KHAL_GPIO_PULL_DOWN, KODE_OK);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_input(8U, KHAL_GPIO_PULL_DOWN));
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_input(21U, KHAL_GPIO_PULL_DOWN));
     exp_done();
 }
 
@@ -197,11 +197,11 @@ TEST_CASE("pwm opens a shared channel at the widest bits", "[khal_exp]")
 {
     exp_fresh();
     pwm_opens(KODE_OK, 3U);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(8U, 1000U, 250U));   /* EXP8 = GPIO21 */
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(21U, 1000U, 250U));   /* IO21 = GPIO21 */
     assert_opened(21U, 1000U, 250U);
     /* A PWM position retunes its own channel: nothing opens. */
     khal_pwm_set_ExpectAndReturn(3U, 2000U, 500U, KODE_OK);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(8U, 2000U, 500U));
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(21U, 2000U, 500U));
     TEST_ASSERT_EQUAL_UINT32(1U, s_open_calls);
     exp_done();
 }
@@ -212,10 +212,10 @@ TEST_CASE("no channel from khal_pwm leaves the position as it was", "[khal_exp]"
 
     exp_fresh();
     khal_gpio_output_ExpectAndReturn(21U, true, KODE_OK);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_output(8U, true));
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_output(21U, true));
     pwm_opens(KODE_NO_RESOURCES, KHAL_PWM_NONE);
-    TEST_ASSERT_EQUAL(KODE_NO_RESOURCES, khal_exp_pwm(8U, 1000U, 250U));
-    khal_exp_info(8U, &info);
+    TEST_ASSERT_EQUAL(KODE_NO_RESOURCES, khal_exp_pwm(21U, 1000U, 250U));
+    khal_exp_info(21U, &info);
     TEST_ASSERT_EQUAL(KHAL_EXP_OUT, info.mode);
     exp_done();
 }
@@ -226,15 +226,15 @@ TEST_CASE("a refused retune keeps the position pwm", "[khal_exp]")
 
     exp_fresh();
     pwm_opens(KODE_OK, 3U);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(8U, 1000U, 250U));
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(21U, 1000U, 250U));
     khal_pwm_set_ExpectAndReturn(3U, 5000U, 250U, KODE_NO_RESOURCES);
-    TEST_ASSERT_EQUAL(KODE_NO_RESOURCES, khal_exp_pwm(8U, 5000U, 250U));
-    khal_exp_info(8U, &info);
+    TEST_ASSERT_EQUAL(KODE_NO_RESOURCES, khal_exp_pwm(21U, 5000U, 250U));
+    khal_exp_info(21U, &info);
     TEST_ASSERT_EQUAL(KHAL_EXP_PWM, info.mode);
     /* The same channel is the one handed back. */
     khal_pwm_close_Expect(3U);
     khal_gpio_release_Expect(21U);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_release(8U));
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_release(21U));
     exp_done();
 }
 
@@ -242,9 +242,9 @@ TEST_CASE("init closes every pwm position", "[khal_exp]")
 {
     exp_fresh();
     pwm_opens(KODE_OK, 3U);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(1U, 1000U, 250U));
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(8U, 1000U, 250U));
     pwm_opens(KODE_OK, 5U);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(2U, 2000U, 250U));
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(9U, 2000U, 250U));
     khal_pwm_close_Expect(3U);
     khal_pwm_close_Expect(5U);
     khal_gpio_release_Ignore();
@@ -256,47 +256,47 @@ TEST_CASE("init closes every pwm position", "[khal_exp]")
 TEST_CASE("a PWM outside its ranges is refused", "[khal_exp]")
 {
     exp_fresh();
-    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_pwm(1U, 0U, 100U));
-    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_pwm(1U, 40001U, 100U));
-    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_pwm(1U, 1000U, 1001U));
+    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_pwm(8U, 0U, 100U));
+    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_pwm(8U, 40001U, 100U));
+    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_pwm(8U, 1000U, 1001U));
     exp_done();
 }
 
 TEST_CASE("a loan is all or nothing and returns by tag", "[khal_exp]")
 {
-    static const uint8_t four[4] = { 1U, 2U, 3U, 4U };
-    static const uint8_t two[2]  = { 5U, 6U };
+    static const uint8_t four[4] = { 8U, 9U, 10U, 11U };
+    static const uint8_t two[2]  = { 12U, 13U };
     uint8_t gpio[4] = { 0U };
     khal_exp_info_t info;
 
     exp_fresh();
     /* The third of four is OUT: the whole set is refused, nothing marked. */
-    khal_gpio_output_ExpectAndReturn(10U, true, KODE_OK);   /* EXP3 */
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_output(3U, true));
+    khal_gpio_output_ExpectAndReturn(10U, true, KODE_OK);   /* IO10 */
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_output(10U, true));
     TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_lend(four, 4U, "x", gpio));
-    khal_exp_info(1U, &info);
+    khal_exp_info(8U, &info);
     TEST_ASSERT_EQUAL(KHAL_EXP_FREE, info.mode);
 
     /* Two free ones under "y", GPIOs back in the caller's order. */
     TEST_ASSERT_EQUAL(KODE_OK, khal_exp_lend(two, 2U, "y", gpio));
-    TEST_ASSERT_EQUAL_UINT8(12U, gpio[0]);   /* EXP5 */
-    TEST_ASSERT_EQUAL_UINT8(13U, gpio[1]);   /* EXP6 */
-    khal_exp_info(5U, &info);
+    TEST_ASSERT_EQUAL_UINT8(12U, gpio[0]);   /* IO12 */
+    TEST_ASSERT_EQUAL_UINT8(13U, gpio[1]);   /* IO13 */
+    khal_exp_info(12U, &info);
     TEST_ASSERT_EQUAL(KHAL_EXP_LENT, info.mode);
     TEST_ASSERT_EQUAL_STRING("y", info.tag);
 
     /* A pin function on a lent position is refused; release too. */
-    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_input(5U, KHAL_GPIO_PULL_NONE));
-    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_release(5U));
+    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_input(12U, KHAL_GPIO_PULL_NONE));
+    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_release(12U));
 
-    /* Returning "x" frees nothing; returning "y" frees exactly EXP5 and EXP6. */
+    /* Returning "x" frees nothing; returning "y" frees exactly IO12 and IO13. */
     TEST_ASSERT_EQUAL(KODE_OK, khal_exp_return("x"));
-    khal_exp_info(5U, &info);
+    khal_exp_info(12U, &info);
     TEST_ASSERT_EQUAL(KHAL_EXP_LENT, info.mode);
     khal_gpio_release_Expect(12U);
     khal_gpio_release_Expect(13U);
     TEST_ASSERT_EQUAL(KODE_OK, khal_exp_return("y"));
-    khal_exp_info(6U, &info);
+    khal_exp_info(13U, &info);
     TEST_ASSERT_EQUAL(KHAL_EXP_FREE, info.mode);
     TEST_ASSERT_NULL(info.tag);
     exp_done();
@@ -307,16 +307,16 @@ TEST_CASE("an interrupt needs an input first, and re-arms by position",
 {
     exp_fresh();
     TEST_ASSERT_EQUAL(KODE_DENIED,
-                      khal_exp_irq_attach(2U, KHAL_GPIO_IRQ_ANY_EDGE, NULL, NULL));
-    khal_gpio_input_ExpectAndReturn(9U, KHAL_GPIO_PULL_UP, KODE_OK);   /* EXP2 */
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_input(2U, KHAL_GPIO_PULL_UP));
+                      khal_exp_irq_attach(9U, KHAL_GPIO_IRQ_ANY_EDGE, NULL, NULL));
+    khal_gpio_input_ExpectAndReturn(9U, KHAL_GPIO_PULL_UP, KODE_OK);   /* IO9 */
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_input(9U, KHAL_GPIO_PULL_UP));
     khal_gpio_irq_attach_ExpectAndReturn(9U, KHAL_GPIO_IRQ_ANY_EDGE, NULL, NULL, KODE_OK);
     khal_gpio_irq_attach_IgnoreArg_cb();
     TEST_ASSERT_EQUAL(KODE_OK,
-                      khal_exp_irq_attach(2U, KHAL_GPIO_IRQ_ANY_EDGE,
+                      khal_exp_irq_attach(9U, KHAL_GPIO_IRQ_ANY_EDGE,
                                           (khal_gpio_cb_t)0x1, NULL));
     khal_gpio_irq_enable_Expect(9U);
-    khal_exp_irq_enable(2U);
+    khal_exp_irq_enable(9U);
     exp_done();
 }
 
@@ -327,30 +327,30 @@ TEST_CASE("the info says an input's pull and whether an interrupt is attached, u
     khal_exp_info_t info;
 
     exp_fresh();
-    khal_gpio_input_ExpectAndReturn(9U, KHAL_GPIO_PULL_DOWN, KODE_OK);   /* EXP2 */
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_input(2U, KHAL_GPIO_PULL_DOWN));
-    khal_exp_info(2U, &info);
+    khal_gpio_input_ExpectAndReturn(9U, KHAL_GPIO_PULL_DOWN, KODE_OK);   /* IO9 */
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_input(9U, KHAL_GPIO_PULL_DOWN));
+    khal_exp_info(9U, &info);
     TEST_ASSERT_EQUAL(KHAL_GPIO_PULL_DOWN, info.pulled);
     TEST_ASSERT_FALSE(info.irq);
 
     khal_gpio_irq_attach_ExpectAndReturn(9U, KHAL_GPIO_IRQ_ANY_EDGE, NULL, NULL, KODE_ERROR);
     khal_gpio_irq_attach_IgnoreArg_cb();
-    TEST_ASSERT_EQUAL(KODE_ERROR, khal_exp_irq_attach(2U, KHAL_GPIO_IRQ_ANY_EDGE,
+    TEST_ASSERT_EQUAL(KODE_ERROR, khal_exp_irq_attach(9U, KHAL_GPIO_IRQ_ANY_EDGE,
                                                       (khal_gpio_cb_t)0x1, NULL));
-    khal_exp_info(2U, &info);
+    khal_exp_info(9U, &info);
     TEST_ASSERT_FALSE_MESSAGE(info.irq, "an interrupt that did not attach is not one");
 
     khal_gpio_irq_attach_ExpectAndReturn(9U, KHAL_GPIO_IRQ_ANY_EDGE, NULL, NULL, KODE_OK);
     khal_gpio_irq_attach_IgnoreArg_cb();
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_irq_attach(2U, KHAL_GPIO_IRQ_ANY_EDGE,
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_irq_attach(9U, KHAL_GPIO_IRQ_ANY_EDGE,
                                                    (khal_gpio_cb_t)0x1, NULL));
-    khal_exp_info(2U, &info);
+    khal_exp_info(9U, &info);
     TEST_ASSERT_TRUE(info.irq);
     TEST_ASSERT_EQUAL(KHAL_GPIO_PULL_DOWN, info.pulled);
 
     khal_gpio_release_Expect(9U);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_release(2U));
-    khal_exp_info(2U, &info);
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_release(9U));
+    khal_exp_info(9U, &info);
     TEST_ASSERT_FALSE(info.irq);
     TEST_ASSERT_EQUAL(KHAL_GPIO_PULL_NONE, info.pulled);
     exp_done();
@@ -366,8 +366,8 @@ TEST_CASE("an uncalibrated port still fills the raw count", "[khal_exp]")
     static bool     port_cal = false;
 
     exp_fresh();
-    khal_exp_port_adc_open_ExpectAndReturn(1U, KODE_OK);   /* EXP11 = GPIO17 = ch1 */
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_adc(11U));
+    khal_exp_port_adc_open_ExpectAndReturn(1U, KODE_OK);   /* IO17 = GPIO17 = ch1 */
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_adc(17U));
     khal_exp_port_adc_read_ExpectAndReturn(1U, NULL, NULL, NULL, KODE_OK);
     khal_exp_port_adc_read_IgnoreArg_raw();
     khal_exp_port_adc_read_IgnoreArg_mv();
@@ -375,7 +375,7 @@ TEST_CASE("an uncalibrated port still fills the raw count", "[khal_exp]")
     khal_exp_port_adc_read_ReturnThruPtr_raw(&port_raw);
     khal_exp_port_adc_read_ReturnThruPtr_mv(&port_mv);
     khal_exp_port_adc_read_ReturnThruPtr_calibrated(&port_cal);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_adc_read(11U, &raw, &mv, &cal));
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_adc_read(17U, &raw, &mv, &cal));
     TEST_ASSERT_EQUAL_UINT16(100U, raw);
     TEST_ASSERT_FALSE(cal);
     exp_done();
@@ -394,9 +394,9 @@ TEST_CASE("a refused read still leaves its three outputs defined", "[khal_exp]")
     bool     cal = true;
 
     exp_fresh();
-    /* EXP1 is GPIO8 and has no ADC1 channel, so it is never in ADC mode and
+    /* IO8 is GPIO8 and has no ADC1 channel, so it is never in ADC mode and
      * the port is not reached. */
-    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_adc_read(1U, &raw, &mv, &cal));
+    TEST_ASSERT_EQUAL(KODE_DENIED, khal_exp_adc_read(8U, &raw, &mv, &cal));
     TEST_ASSERT_EQUAL_UINT16(0U, raw);
     TEST_ASSERT_EQUAL_INT32(0, mv);
     TEST_ASSERT_FALSE(cal);
@@ -411,15 +411,15 @@ TEST_CASE("a refused read still leaves its three outputs defined", "[khal_exp]")
  */
 TEST_CASE("a second init undoes every mode and voids every loan", "[khal_exp]")
 {
-    static const uint8_t two[2] = { 5U, 6U };
+    static const uint8_t two[2] = { 12U, 13U };
     uint8_t gpio[2] = { 0U };
     khal_exp_info_t info;
 
     exp_fresh();
-    khal_exp_port_adc_open_ExpectAndReturn(0U, KODE_OK);   /* EXP14 = GPIO16 = ch0 */
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_adc(14U));
+    khal_exp_port_adc_open_ExpectAndReturn(0U, KODE_OK);   /* IO16 = GPIO16 = ch0 */
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_adc(16U));
     pwm_opens(KODE_OK, 0U);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(1U, 500U, 500U));   /* EXP1 */
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(8U, 500U, 500U));   /* IO8 */
     TEST_ASSERT_EQUAL(KODE_OK, khal_exp_lend(two, 2U, "cam", gpio));
 
     /* The ADC channel and the PWM channel are closed, each named. */
@@ -429,18 +429,18 @@ TEST_CASE("a second init undoes every mode and voids every loan", "[khal_exp]")
     TEST_ASSERT_EQUAL(KODE_OK, khal_exp_init());
     khal_gpio_release_StopIgnore();
 
-    khal_exp_info(14U, &info);
+    khal_exp_info(16U, &info);
     TEST_ASSERT_EQUAL(KHAL_EXP_FREE, info.mode);
-    khal_exp_info(1U, &info);
+    khal_exp_info(8U, &info);
     TEST_ASSERT_EQUAL(KHAL_EXP_FREE, info.mode);
     /* The loan is gone, and its tenant was not asked. */
-    khal_exp_info(5U, &info);
+    khal_exp_info(12U, &info);
     TEST_ASSERT_EQUAL(KHAL_EXP_FREE, info.mode);
     TEST_ASSERT_NULL(info.tag);
 
-    /* EXP1 is free again: EXP2 opens a channel of its own. */
+    /* IO8 is free again: IO9 opens a channel of its own. */
     pwm_opens(KODE_OK, 0U);
-    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(2U, 500U, 500U));   /* EXP2 = GPIO9 */
+    TEST_ASSERT_EQUAL(KODE_OK, khal_exp_pwm(9U, 500U, 500U));   /* IO9 = GPIO9 */
     assert_opened(9U, 500U, 500U);
     exp_done();
 }

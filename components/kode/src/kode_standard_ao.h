@@ -133,7 +133,7 @@ bool kode_standard_ao_touch_listen(kode_owner_subscribe_t subscribe);
  * pin_<n>_changed when it differs from the last one it pushed. Call it once
  * kode_standard_ao_ensure() has answered true.
  *
- * @param pin The pin, KODE_PIN_POS_FIRST to KODE_PIN_POS_LAST.
+ * @param pin The pin, KODE_PIN_FIRST to KODE_PIN_LAST.
  * @return true when the interrupt is armed and the Active Object told; false
  *         with the task's error set ("no memory for the pins' settle
  *         timers", "pin 5's interrupt could not be attached", or the layer
@@ -241,7 +241,7 @@ const char *kode_event_button_name(uint8_t id, kode_button_edge_t edge);
 /**
  * @brief The name of the event a J3 pin sends, from the pin events' table.
  *
- * @param pin The pin, KODE_PIN_POS_FIRST to KODE_PIN_POS_LAST.
+ * @param pin The pin, KODE_PIN_FIRST to KODE_PIN_LAST.
  * @return A KODE_EVENT_PIN_<N>_CHANGED constant; NULL for any other number.
  */
 const char *kode_event_pin_name(uint8_t pin);

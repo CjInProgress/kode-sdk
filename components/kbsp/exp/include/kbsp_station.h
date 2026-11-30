@@ -33,7 +33,7 @@ extern "C" {
 #define KBSP_CAM_MAP_V11_UPRIGHT  2U  /**< v1.1, plugged upright.  */
 #define KBSP_CAM_MAP_V11_TURNED   3U  /**< v1.1, plugged turned.   */
 
-/** @brief Where each of the camera's lines sits, as J3 positions (1..KBSP_EXP_COUNT). */
+/** @brief Where each of the camera's lines sits, as J3 IO numbers (KBSP_EXP_IO_FIRST..KBSP_EXP_IO_LAST). */
 typedef struct {
     uint8_t scl;                        /**< SCCB clock.                         */
     uint8_t sda;                        /**< SCCB data.                          */

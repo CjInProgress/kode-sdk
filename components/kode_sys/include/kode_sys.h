@@ -565,8 +565,8 @@ kode_status_t kode_sys_power_off(void);
 /** @brief What ends the CPU part of a rest, besides the buttons. */
 typedef struct {
     bool     touch;     /**< A touch; refused with the touch or the panel at rest.          */
-    uint8_t  pin;       /**< A position of the expansion header, KODE_SYS_EXP_POS_MIN to
-                         *   KODE_SYS_EXP_POS_MAX; 0 for none. It must be free or an input
+    uint8_t  pin;       /**< A J3 pin by its IO number, KODE_SYS_EXP_IO_FIRST to
+                         *   KODE_SYS_EXP_IO_LAST; 0 for none. It must be free or an input
                          *   with no interrupt attached: an output, a PWM, an analog input, a
                          *   loan or an input somebody listens to refuses the request,
                          *   `pin: in use`. It becomes an input pulled toward the other level;
@@ -2470,13 +2470,14 @@ kode_status_t kode_sys_battery_read(kode_sys_battery_t *out);
  */
 typedef PowerCriticalEvt kode_sys_battery_critical_t;
 
-/* ---- The expansion header J3: positions 1..14 in the connector's order ----
- * The first call below claims J3 for the app. None switches the module's
- * supply: that is kode_sys_exp_power(), a command.
+/* ---- The expansion header J3: pins IO8 to IO21 ----------------------------
+ * A pin is named by the IO number the case prints next to its hole, which is
+ * the P4 GPIO behind it: IO8 is 8. The first call below claims J3 for the app.
+ * None switches the module's supply: that is kode_sys_exp_power(), a command.
  */
 
-#define KODE_SYS_EXP_POS_MIN        1U      /**< First position, IO8's; apps use IO numbers.  */
-#define KODE_SYS_EXP_POS_MAX        14U     /**< Last position, IO16's.                         */
+#define KODE_SYS_EXP_IO_FIRST       8U      /**< IO8, the first pin.                           */
+#define KODE_SYS_EXP_IO_LAST        21U     /**< IO21, the last pin.                           */
 #define KODE_SYS_EXP_PWM_HZ_MIN     1U      /**< Lowest PWM frequency, Hz.                     */
 #define KODE_SYS_EXP_PWM_HZ_MAX     40000U  /**< Highest PWM frequency, Hz.                    */
 #define KODE_SYS_EXP_PWM_DUTY_MAX   1000U   /**< Full duty, in tenths of a percent.            */
@@ -2498,7 +2499,7 @@ typedef enum {
 /** @brief An interrupt callback. Runs in interrupt context. */
 typedef void (*kode_sys_gpio_cb_t)(void *arg);
 
-/** @brief What a position is doing. */
+/** @brief What a pin is doing. */
 typedef enum {
     KODE_SYS_EXP_FREE = 0,  /**< High-Z, nobody's.                       */
     KODE_SYS_EXP_IN,        /**< Digital input, with or without a pull.  */
@@ -2508,9 +2509,9 @@ typedef enum {
     KODE_SYS_EXP_LENT,      /**< Handed to a peripheral driver, by tag.  */
 } kode_sys_exp_mode_t;
 
-/** @brief What a position is. */
+/** @brief What a pin is. */
 typedef struct {
-    uint8_t             gpio;  /**< The GPIO behind the position.        */
+    uint8_t             gpio;  /**< The GPIO behind the pin: its IO number. */
     bool                adc;   /**< It has an ADC channel.               */
     bool                lp;    /**< It is an LP pin.                     */
     kode_sys_exp_mode_t mode;  /**< What it is doing.                    */
@@ -2525,113 +2526,113 @@ typedef enum {
 } kode_sys_exp_bus_t;
 
 /**
- * @brief Make @p pos a digital input, pulled as @p bias says.
- * @param pos  The position.
+ * @brief Make @p io a digital input, pulled as @p bias says.
+ * @param io   The pin, by IO number.
  * @param bias The pull-up or pull-down, or none.
  * @return KODE_OK. KODE_EXISTS when something else in this image owns J3 (`ps`
  *         says who; the console's `exp` takes it for the boot). KODE_DENIED when
- *         @p pos is out of range or lent. KODE_ERROR when the pin refused.
+ *         @p io is out of range or lent. KODE_ERROR when the pin refused.
  */
-kode_status_t kode_sys_exp_input(uint8_t pos, kode_sys_gpio_pull_t bias);
+kode_status_t kode_sys_exp_input(uint8_t io, kode_sys_gpio_pull_t bias);
 
 /**
- * @brief Make @p pos an output driven to @p level.
- * @param pos   The position.
+ * @brief Make @p io an output driven to @p level.
+ * @param io    The pin, by IO number.
  * @param level The level to drive.
  * @return As kode_sys_exp_input().
  */
-kode_status_t kode_sys_exp_output(uint8_t pos, bool level);
+kode_status_t kode_sys_exp_output(uint8_t io, bool level);
 
 /**
- * @brief Drive @p pos, which must already be an output.
- * @param pos   The position.
+ * @brief Drive @p io, which must already be an output.
+ * @param io    The pin, by IO number.
  * @param level The level to drive.
- * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p pos is
+ * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p io is
  *         out of range or not an output. Otherwise what the pin answered.
  */
-kode_status_t kode_sys_exp_write(uint8_t pos, bool level);
+kode_status_t kode_sys_exp_write(uint8_t io, bool level);
 
 /**
- * @brief The level of an input or output position.
- * @param pos The position.
- * @return The level; false for any other position, and when J3 is not the app's.
+ * @brief The level of an input or output pin.
+ * @param io The pin, by IO number.
+ * @return The level; false for any other pin, and when J3 is not the app's.
  */
-bool kode_sys_exp_level(uint8_t pos);
+bool kode_sys_exp_level(uint8_t io);
 
 /**
- * @brief Read an analog position, configuring it on the first call.
- * @param pos        The position.
+ * @brief Read an analog pin, configuring it on the first call.
+ * @param io        The pin, by IO number.
  * @param raw        Out: the 12-bit count.
  * @param mv         Out: millivolts.
  * @param calibrated Out: whether @p mv came through the chip's calibration.
- * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p pos has
+ * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p io has
  *         no ADC channel or is lent, or a pointer is NULL. Otherwise what the
  *         conversion answered.
  */
-kode_status_t kode_sys_exp_adc(uint8_t pos, uint16_t *raw, int32_t *mv, bool *calibrated);
+kode_status_t kode_sys_exp_adc(uint8_t io, uint16_t *raw, int32_t *mv, bool *calibrated);
 
 /**
- * @brief Make @p pos a PWM output, or retune one that already is.
- * @param pos      The position.
+ * @brief Make @p io a PWM output, or retune one that already is.
+ * @param io       The pin, by IO number.
  * @param hz       The frequency.
  * @param duty_x10 The duty in tenths of a percent.
  * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED for an
- *         argument out of range or a lent position. KODE_NO_RESOURCES when no
+ *         argument out of range or a lent pin. KODE_NO_RESOURCES when no
  *         channel or timer is free. KODE_ERROR when the PWM refused.
  */
-kode_status_t kode_sys_exp_pwm(uint8_t pos, uint32_t hz, uint16_t duty_x10);
+kode_status_t kode_sys_exp_pwm(uint8_t io, uint32_t hz, uint16_t duty_x10);
 
 /**
- * @brief Attach an interrupt to a position that is already an input.
- * @param pos  The position.
+ * @brief Attach an interrupt to a pin that is already an input.
+ * @param io   The pin, by IO number.
  * @param kind What the interrupt reacts to.
  * @param cb   Runs in interrupt context: it may post a static event with kqp_post_from_isr() or give a semaphore, nothing else.
  * @param arg  Handed back to @p cb.
- * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p pos is
+ * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p io is
  *         not an input or @p cb is NULL.
  */
-kode_status_t kode_sys_exp_irq(uint8_t pos, kode_sys_gpio_irq_t kind, kode_sys_gpio_cb_t cb,
+kode_status_t kode_sys_exp_irq(uint8_t io, kode_sys_gpio_irq_t kind, kode_sys_gpio_cb_t cb,
                                void *arg);
 
 /**
- * @brief Re-enable @p pos's interrupt once it has been served.
+ * @brief Re-enable @p io's interrupt once it has been served.
  * @note Does nothing when J3 is not the app's.
- * @param pos The position.
+ * @param io The pin, by IO number.
  */
-void kode_sys_exp_irq_enable(uint8_t pos);
+void kode_sys_exp_irq_enable(uint8_t io);
 
 /**
- * @brief Put @p pos back to free and high-Z.
- * @param pos The position.
- * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p pos is
+ * @brief Put @p io back to free and high-Z.
+ * @param io The pin, by IO number.
+ * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED when @p io is
  *         out of range or lent.
  */
-kode_status_t kode_sys_exp_release(uint8_t pos);
+kode_status_t kode_sys_exp_release(uint8_t io);
 
 /**
- * @brief What @p pos is: its GPIO, capabilities, mode and, when lent, who holds it.
- * @param pos The position, 1..14.
+ * @brief What @p io is: its GPIO, capabilities, mode and, when lent, who holds it.
+ * @param io The pin, KODE_SYS_EXP_IO_FIRST to KODE_SYS_EXP_IO_LAST.
  * @param out Filled; untouched when this does not return KODE_OK.
- * @return KODE_OK; KODE_DENIED when @p pos is not on the header or @p out is NULL;
+ * @return KODE_OK; KODE_DENIED when @p io is not on the header or @p out is NULL;
  *         KODE_EXISTS while something else in the image owns the header.
  */
-kode_status_t kode_sys_exp_info(uint8_t pos, kode_sys_exp_info_t *out);
+kode_status_t kode_sys_exp_info(uint8_t io, kode_sys_exp_info_t *out);
 
 /**
- * @brief Take positions for a peripheral you drive with ESP-IDF yourself.
- * @note The other kode_sys_exp_* calls on lent positions are refused.
+ * @brief Take pins for a peripheral you drive with ESP-IDF yourself.
+ * @note The other kode_sys_exp_* calls on lent pins are refused.
  * @note A UART on lent pins loses bytes during flash writes unless the image sets CONFIG_UART_ISR_IN_IRAM.
- * @param pos  The positions.
+ * @param io  The pins.
  * @param n    How many.
  * @param tag  The module's name; a string that outlives the loan.
- * @param gpio Out: the GPIO numbers, one per position, in the same order.
+ * @param gpio Out: the GPIO numbers, one per pin, in the same order.
  * @return KODE_OK. KODE_EXISTS as kode_sys_exp_input(). KODE_DENIED for a bad
- *         argument or a position that is not free; nothing is lent then.
+ *         argument or a pin that is not free; nothing is lent then.
  */
-kode_status_t kode_sys_exp_lend(const uint8_t *pos, size_t n, const char *tag, uint8_t *gpio);
+kode_status_t kode_sys_exp_lend(const uint8_t *io, size_t n, const char *tag, uint8_t *gpio);
 
 /**
- * @brief Give back every position lent under @p tag, and every controller taken under it (kode_sys_exp_ctrl()).
+ * @brief Give back every pin lent under @p tag, and every controller taken under it (kode_sys_exp_ctrl()).
  * @param tag The loan's name.
  * @return KODE_OK, also when @p tag holds nothing. KODE_EXISTS as
  *         kode_sys_exp_input(). KODE_DENIED for a NULL @p tag.

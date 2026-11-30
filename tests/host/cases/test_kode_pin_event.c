@@ -34,11 +34,11 @@
 #include "qf_support.h"
 #include "standard_ao_support.h"
 
-#define PIN_POS        5U               /**< The pin the cases listen to: EXP5.      */
+#define PIN_POS        12U              /**< The pin the cases listen to, IO12.      */
 #define PIN_GPIO       12U              /**< The GPIO behind it.                     */
 #define PIN_IO         12U              /**< Its IO number, the one an app types.    */
 #define PIN_EVENT      "pin_12_changed" /**< Its event.                              */
-#define PIN_OTHER      6U               /**< A second pin: EXP6.                     */
+#define PIN_OTHER      13U              /**< A second pin, IO13.                     */
 #define PIN_OTHER_GPIO 13U              /**< The GPIO behind it.                     */
 #define PIN_OTHER_IO   13U              /**< Its IO number.                          */
 #define PIN_LENT_TAG   "i2c"            /**< Who holds the pin in the lent case.     */
@@ -409,8 +409,7 @@ TEST_CASE("a listened pin refuses a write, PWM, an analog read and a bus, and re
     TEST_ASSERT_EQUAL_STRING("pin 12 is listened to", kode_error());
     TEST_ASSERT_TRUE(kode_pin_lock_take("kode_i2c_begin"));
     const uint8_t pins[] = { PIN_OTHER_IO, PIN_IO };
-    uint8_t       pos_out[sizeof(pins)] = { 0U, 0U };
-    const bool ready = kode_pin_ready_for_bus(pins, pos_out, sizeof(pins));
+    const bool ready = kode_pin_ready_for_bus(pins, sizeof(pins));
     kode_pin_lock_give();
     TEST_ASSERT_FALSE(ready);
     TEST_ASSERT_EQUAL_STRING("pin 12 is listened to", kode_error());
@@ -487,23 +486,23 @@ TEST_CASE("pin_7_changed, pin_22_changed and other near names are refused as unk
 
 /** @brief A pin and the constant of its event. */
 typedef struct {
-    uint8_t     pos;    /**< The position, KODE_PIN_POS_FIRST to _LAST. */
+    uint8_t     pin;    /**< The pin, KODE_PIN_FIRST to KODE_PIN_LAST. */
     const char *name;   /**< Its event's constant.                      */
 } pin_name_row_t;
 
-TEST_CASE("each position pushes the event of its IO number: EXP1 pin_8_changed, EXP8 pin_21_changed, EXP14 pin_16_changed",
+TEST_CASE("each pin pushes the event of its own number: IO8 pin_8_changed, IO21 pin_21_changed, IO16 pin_16_changed",
           "[kode_pin_event]")
 {
     static const pin_name_row_t rows[] = {
-        { KODE_PIN_POS_FIRST, KODE_EVENT_PIN_8_CHANGED },
-        { 8U, KODE_EVENT_PIN_21_CHANGED },
-        { KODE_PIN_POS_LAST, KODE_EVENT_PIN_16_CHANGED },
+        { KODE_PIN_FIRST, KODE_EVENT_PIN_8_CHANGED },
+        { KODE_PIN_LAST, KODE_EVENT_PIN_21_CHANGED },
+        { 16U, KODE_EVENT_PIN_16_CHANGED },
     };
 
     pin_event_fresh();
     for ( uint32_t i = 0U; (sizeof(rows) / sizeof(rows[0])) > i; i++ )
     {
-        const uint8_t gpio = KBSP_EXP[rows[i].pos - KODE_PIN_POS_FIRST].gpio;
+        const uint8_t gpio = rows[i].pin;
 
         TEST_ASSERT_TRUE_MESSAGE(kode_event_add_listener(rows[i].name, &listener_rec), kode_error());
         atomic_store(&s_level[gpio], true);

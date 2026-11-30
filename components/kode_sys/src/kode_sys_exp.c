@@ -11,8 +11,8 @@
 
 #include <string.h>
 
-_Static_assert(KODE_SYS_EXP_POS_MIN == KHAL_EXP_POS_MIN, "the first position is the header's");
-_Static_assert(KODE_SYS_EXP_POS_MAX == KHAL_EXP_POS_MAX, "the last position is the header's");
+_Static_assert(KODE_SYS_EXP_IO_FIRST == KHAL_EXP_IO_FIRST, "the first pin is the header's");
+_Static_assert(KODE_SYS_EXP_IO_LAST == KHAL_EXP_IO_LAST, "the last pin is the header's");
 _Static_assert(KODE_SYS_EXP_PWM_HZ_MIN == KHAL_EXP_PWM_HZ_MIN, "the lowest frequency is the header's");
 _Static_assert(KODE_SYS_EXP_PWM_HZ_MAX == KHAL_EXP_PWM_HZ_MAX, "the highest frequency is the header's");
 _Static_assert(KODE_SYS_EXP_PWM_DUTY_MAX == KHAL_EXP_PWM_DUTY_MAX, "full duty is the header's");
@@ -22,12 +22,12 @@ _Static_assert((uint32_t)KHAL_GPIO_PULL_DOWN == (uint32_t)KODE_SYS_GPIO_PULL_DOW
 _Static_assert((uint32_t)KHAL_GPIO_IRQ_LOW_LEVEL == (uint32_t)KODE_SYS_GPIO_IRQ_LOW_LEVEL, "interrupt kinds follow khal's");
 _Static_assert((uint32_t)KHAL_GPIO_IRQ_ANY_EDGE == (uint32_t)KODE_SYS_GPIO_IRQ_ANY_EDGE, "interrupt kinds follow khal's");
 _Static_assert((uint32_t)KHAL_GPIO_IRQ_HIGH_LEVEL == (uint32_t)KODE_SYS_GPIO_IRQ_HIGH_LEVEL, "interrupt kinds follow khal's");
-_Static_assert((uint32_t)KHAL_EXP_FREE == (uint32_t)KODE_SYS_EXP_FREE, "position modes follow khal's");
-_Static_assert((uint32_t)KHAL_EXP_IN == (uint32_t)KODE_SYS_EXP_IN, "position modes follow khal's");
-_Static_assert((uint32_t)KHAL_EXP_OUT == (uint32_t)KODE_SYS_EXP_OUT, "position modes follow khal's");
-_Static_assert((uint32_t)KHAL_EXP_ADC == (uint32_t)KODE_SYS_EXP_ADC, "position modes follow khal's");
-_Static_assert((uint32_t)KHAL_EXP_PWM == (uint32_t)KODE_SYS_EXP_PWM, "position modes follow khal's");
-_Static_assert((uint32_t)KHAL_EXP_LENT == (uint32_t)KODE_SYS_EXP_LENT, "position modes follow khal's");
+_Static_assert((uint32_t)KHAL_EXP_FREE == (uint32_t)KODE_SYS_EXP_FREE, "pin modes follow khal's");
+_Static_assert((uint32_t)KHAL_EXP_IN == (uint32_t)KODE_SYS_EXP_IN, "pin modes follow khal's");
+_Static_assert((uint32_t)KHAL_EXP_OUT == (uint32_t)KODE_SYS_EXP_OUT, "pin modes follow khal's");
+_Static_assert((uint32_t)KHAL_EXP_ADC == (uint32_t)KODE_SYS_EXP_ADC, "pin modes follow khal's");
+_Static_assert((uint32_t)KHAL_EXP_PWM == (uint32_t)KODE_SYS_EXP_PWM, "pin modes follow khal's");
+_Static_assert((uint32_t)KHAL_EXP_LENT == (uint32_t)KODE_SYS_EXP_LENT, "pin modes follow khal's");
 _Static_assert((uint32_t)KBSP_EXP_I2C == (uint32_t)KODE_SYS_EXP_I2C, "controller kinds follow kbsp's");
 _Static_assert((uint32_t)KBSP_EXP_SPI == (uint32_t)KODE_SYS_EXP_SPI, "controller kinds follow kbsp's");
 _Static_assert((uint32_t)KBSP_EXP_UART == (uint32_t)KODE_SYS_EXP_UART, "controller kinds follow kbsp's");
@@ -43,79 +43,79 @@ static bool exp_claim(void)
     return kbsp_claim(KBSP_RES_EXP, &s_exp_token, "app (kode facade)");
 }
 
-kode_status_t kode_sys_exp_input(uint8_t pos, kode_sys_gpio_pull_t bias)
+kode_status_t kode_sys_exp_input(uint8_t io, kode_sys_gpio_pull_t bias)
 {
     if ( !exp_claim() )
     {
         return KODE_EXISTS;
     }
-    return khal_exp_input(pos, (khal_gpio_pull_t)bias);
+    return khal_exp_input(io, (khal_gpio_pull_t)bias);
 }
 
-kode_status_t kode_sys_exp_output(uint8_t pos, bool level)
+kode_status_t kode_sys_exp_output(uint8_t io, bool level)
 {
     if ( !exp_claim() )
     {
         return KODE_EXISTS;
     }
-    return khal_exp_output(pos, level);
+    return khal_exp_output(io, level);
 }
 
-kode_status_t kode_sys_exp_write(uint8_t pos, bool level)
+kode_status_t kode_sys_exp_write(uint8_t io, bool level)
 {
     if ( !exp_claim() )
     {
         return KODE_EXISTS;
     }
-    return khal_exp_write(pos, level);
+    return khal_exp_write(io, level);
 }
 
-bool kode_sys_exp_level(uint8_t pos)
+bool kode_sys_exp_level(uint8_t io)
 {
     if ( !exp_claim() )
     {
         return false;
     }
-    return khal_exp_level(pos);
+    return khal_exp_level(io);
 }
 
-kode_status_t kode_sys_exp_pwm(uint8_t pos, uint32_t hz, uint16_t duty_x10)
+kode_status_t kode_sys_exp_pwm(uint8_t io, uint32_t hz, uint16_t duty_x10)
 {
     if ( !exp_claim() )
     {
         return KODE_EXISTS;
     }
-    return khal_exp_pwm(pos, hz, duty_x10);
+    return khal_exp_pwm(io, hz, duty_x10);
 }
 
-kode_status_t kode_sys_exp_irq(uint8_t pos, kode_sys_gpio_irq_t kind, kode_sys_gpio_cb_t cb,
+kode_status_t kode_sys_exp_irq(uint8_t io, kode_sys_gpio_irq_t kind, kode_sys_gpio_cb_t cb,
                                void *arg)
 {
     if ( !exp_claim() )
     {
         return KODE_EXISTS;
     }
-    return khal_exp_irq_attach(pos, (khal_gpio_irq_t)kind, cb, arg);
+    return khal_exp_irq_attach(io, (khal_gpio_irq_t)kind, cb, arg);
 }
 
-void kode_sys_exp_irq_enable(uint8_t pos)
+void kode_sys_exp_irq_enable(uint8_t io)
 {
     if ( exp_claim() )
     {
-        khal_exp_irq_enable(pos);
+        khal_exp_irq_enable(io);
     }
 }
 
-kode_status_t kode_sys_exp_release(uint8_t pos)
+kode_status_t kode_sys_exp_release(uint8_t io)
 {
     if ( !exp_claim() )
     {
         return KODE_EXISTS;
     }
-    return khal_exp_release(pos);
+    return khal_exp_release(io);
 }
 
-kode_status_t kode_sys_exp_info(uint8_t pos, kode_sys_exp_info_t *out)
+kode_status_t kode_sys_exp_info(uint8_t io, kode_sys_exp_info_t *out)
 {
     khal_exp_info_t info;
 
@@ -123,11 +123,11 @@ kode_status_t kode_sys_exp_info(uint8_t pos, kode_sys_exp_info_t *out)
     {
         return KODE_EXISTS;
     }
-    if ( (NULL == out) || (KHAL_EXP_POS_MIN > pos) || (KHAL_EXP_POS_MAX < pos) )
+    if ( (NULL == out) || (KHAL_EXP_IO_FIRST > io) || (KHAL_EXP_IO_LAST < io) )
     {
         return KODE_DENIED;
     }
-    khal_exp_info(pos, &info);
+    khal_exp_info(io, &info);
     out->gpio = info.gpio;
     out->adc  = info.adc;
     out->lp   = info.lp;
@@ -136,14 +136,14 @@ kode_status_t kode_sys_exp_info(uint8_t pos, kode_sys_exp_info_t *out)
     return KODE_OK;
 }
 
-kode_status_t kode_sys_exp_lend(const uint8_t *pos, size_t n, const char *tag,
+kode_status_t kode_sys_exp_lend(const uint8_t *io, size_t n, const char *tag,
                             uint8_t *gpio)
 {
     if ( !exp_claim() )
     {
         return KODE_EXISTS;
     }
-    return khal_exp_lend(pos, n, tag, gpio);
+    return khal_exp_lend(io, n, tag, gpio);
 }
 
 kode_status_t kode_sys_exp_return(const char *tag)
@@ -165,8 +165,8 @@ kode_status_t kode_sys_exp_ctrl(kode_sys_exp_bus_t bus, const char *tag, uint8_t
     return khal_exp_ctrl((kbsp_exp_bus_t)bus, tag, id);
 }
 
-/* khal_exp_adc_read() refuses a position that is not analog, so configure it here on the first call. */
-kode_status_t kode_sys_exp_adc(uint8_t pos, uint16_t *raw, int32_t *mv,
+/* khal_exp_adc_read() refuses a pin that is not analog, so configure it here on the first call. */
+kode_status_t kode_sys_exp_adc(uint8_t io, uint16_t *raw, int32_t *mv,
                            bool *calibrated)
 {
     khal_exp_info_t info;
@@ -175,16 +175,16 @@ kode_status_t kode_sys_exp_adc(uint8_t pos, uint16_t *raw, int32_t *mv,
     {
         return KODE_EXISTS;
     }
-    /* Zeroed (KHAL_EXP_FREE): khal_exp_info() leaves it untouched for a position off the connector. */
+    /* Zeroed (KHAL_EXP_FREE): khal_exp_info() leaves it untouched for a pin off the connector. */
     (void)memset(&info, 0, sizeof(info));
-    khal_exp_info(pos, &info);
+    khal_exp_info(io, &info);
     if ( KHAL_EXP_ADC != info.mode )
     {
-        kode_status_t const rc = khal_exp_adc(pos);
+        kode_status_t const rc = khal_exp_adc(io);
         if ( KODE_OK != rc )
         {
             return rc;
         }
     }
-    return khal_exp_adc_read(pos, raw, mv, calibrated);
+    return khal_exp_adc_read(io, raw, mv, calibrated);
 }

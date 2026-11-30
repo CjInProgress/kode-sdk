@@ -112,7 +112,7 @@ TEST_CASE("a line the header does not have is refused", "[lowpower_part]")
     lowpower_part_ask_t ask = PLAIN;
 
     ask.wake_pin = true;
-    refused(KODE_LP_PART_CPU | KODE_LP_PART_SCREEN, &ask, "pin: no such position");
+    refused(KODE_LP_PART_CPU | KODE_LP_PART_SCREEN, &ask, "pin: not on J3, use IO8 to IO21");
     ask.pin_known = true;
     ask.pin_free  = true;
     stands(KODE_LP_PART_CPU | KODE_LP_PART_SCREEN, &ask,

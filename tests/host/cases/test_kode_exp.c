@@ -27,7 +27,7 @@ static int s_tenant;
  * @brief Put the position table back to FREE, whatever the last file left.
  *
  * The same arrangement, and the same three ignores, that test_khal_exp.c's
- * exp_fresh() uses: s_pos is static across the binary, so khal_exp_init()
+ * exp_fresh() uses: s_pin is static across the binary, so khal_exp_init()
  * has to close whatever ADC channel or PWM slot is still open before it can
  * say every position is free. Ignored around the init and only there - a
  * case that goes on to expect one of these wants its argument checked.
@@ -55,8 +55,8 @@ TEST_CASE("a facade call is KODE_EXISTS while an AO owns the header", "[kode_exp
     /* test_console_exp.c may already have claimed for the bench; either way
      * the holder is not the facade's token, which is what matters here. */
     (void)kbsp_claim(KBSP_RES_EXP, &s_tenant, "AO_Tenant");
-    TEST_ASSERT_EQUAL(KODE_EXISTS, kode_sys_exp_output(1U, true));
-    TEST_ASSERT_EQUAL(KODE_EXISTS, kode_sys_exp_info(1U, &info));
+    TEST_ASSERT_EQUAL(KODE_EXISTS, kode_sys_exp_output(8U, true));
+    TEST_ASSERT_EQUAL(KODE_EXISTS, kode_sys_exp_info(8U, &info));
     kbsp_release(KBSP_RES_EXP, &s_tenant);
     Mockkhal_gpio_Verify();   /* nothing touched the pin */
     Mockkhal_gpio_Destroy();
@@ -92,7 +92,7 @@ TEST_CASE("the first facade call claims the header for the app", "[kode_exp]")
     exp_fresh();
     /* Nobody holds it: the facade's own token gets it. */
     khal_gpio_output_ExpectAndReturn(8U, true, KODE_OK);
-    TEST_ASSERT_EQUAL(KODE_OK, kode_sys_exp_output(1U, true));
+    TEST_ASSERT_EQUAL(KODE_OK, kode_sys_exp_output(8U, true));
     TEST_ASSERT_EQUAL_STRING("app (kode facade)", kbsp_owner_name(KBSP_RES_EXP));
     Mockkhal_gpio_Verify();
     Mockkhal_gpio_Destroy();
@@ -118,7 +118,7 @@ TEST_CASE("kode_sys_exp_adc configures on first read and reads after", "[kode_ex
     khal_exp_port_adc_read_ReturnThruPtr_raw(&port_raw);
     khal_exp_port_adc_read_ReturnThruPtr_mv(&port_mv);
     khal_exp_port_adc_read_ReturnThruPtr_calibrated(&port_cal);
-    TEST_ASSERT_EQUAL(KODE_OK, kode_sys_exp_adc(14U, &raw, &mv, &cal));
+    TEST_ASSERT_EQUAL(KODE_OK, kode_sys_exp_adc(16U, &raw, &mv, &cal));
     Mockkhal_exp_port_Verify();
     Mockkhal_pwm_Verify();
     Mockkhal_gpio_Destroy();
@@ -132,7 +132,7 @@ TEST_CASE("kode_sys_exp_info reports a position and refuses what is not one", "[
     kode_sys_exp_info_t kept;
 
     exp_fresh();
-    TEST_ASSERT_EQUAL(KODE_OK, kode_sys_exp_info(8U, &info));
+    TEST_ASSERT_EQUAL(KODE_OK, kode_sys_exp_info(21U, &info));
     TEST_ASSERT_EQUAL_UINT8(21U, info.gpio);
     TEST_ASSERT_TRUE(info.adc);
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_FREE, info.mode);
@@ -142,9 +142,9 @@ TEST_CASE("kode_sys_exp_info reports a position and refuses what is not one", "[
     (void)memset(&kept, 0x5A, sizeof(kept));
     info = kept;
     TEST_ASSERT_EQUAL(KODE_DENIED, kode_sys_exp_info(0U, &info));
-    TEST_ASSERT_EQUAL(KODE_DENIED, kode_sys_exp_info(15U, &info));
+    TEST_ASSERT_EQUAL(KODE_DENIED, kode_sys_exp_info(22U, &info));
     TEST_ASSERT_EQUAL_MEMORY(&kept, &info, sizeof(info));
-    TEST_ASSERT_EQUAL(KODE_DENIED, kode_sys_exp_info(1U, NULL));
+    TEST_ASSERT_EQUAL(KODE_DENIED, kode_sys_exp_info(8U, NULL));
     Mockkhal_gpio_Destroy();
     Mockkhal_exp_port_Destroy();
     Mockkhal_pwm_Destroy();
