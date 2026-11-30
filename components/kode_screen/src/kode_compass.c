@@ -15,10 +15,15 @@
 
 #define TAG "kode.compass"
 
-#define COMPASS_PERCENT        100U    /**< Progress once every span agrees with the widest.   */
+#define COMPASS_PERCENT        100U    /**< All of it: every span agrees with the widest, or the compass is ready. */
+#define COMPASS_UNDONE         99U     /**< The most the sheet shows before the sweep is complete. */
 #define COMPASS_ASK            "Turn the Dot in every direction"      /**< What the sheet asks.       */
+#define COMPASS_AWAY           "Keep turning, away from metal and computers" /**< What it asks once the readings are off one sphere. */
 #define COMPASS_DONE           "Compass ready"                        /**< What it says on success. */
 #define COMPASS_AGAIN          "Try again"                            /**< And when it failed.      */
+#define COMPASS_AGAIN_MORE     "Try again, in more directions"        /**< After a thin sweep.        */
+#define COMPASS_AGAIN_FAST     "Try again, a bit faster"              /**< After one still growing.   */
+#define COMPASS_AGAIN_AWAY     "Try again, away from metal and computers" /**< After one off one sphere. */
 #define COMPASS_NOT_ENOUGH     "not enough directions were covered"   /**< The error of a thin sweep. */
 #define COMPASS_UNSETTLED      "the Dot was still reaching new directions when the time ran out; keep turning it" /**< Still growing at the limit. */
 #define COMPASS_NOT_ROUND      "the readings did not form a sphere: turn the Dot in every direction, away from metal and computers" /**< Spans complete, readings off one sphere. */
@@ -42,6 +47,7 @@ typedef struct {
     uint32_t n;                         /**< Readings kept, up to KODE_COMPASS_READS_MAX. */
     uint32_t shown;                     /**< The progress on the sheet, per cent.    */
     bool     unround;                   /**< Complete spans have met readings off one sphere. */
+    const char *again;                  /**< What the sheet says if the sweep fails. */
 } sweep_t;
 
 /** @brief Start a sweep that has seen nothing. */
@@ -57,6 +63,7 @@ static void sweep_start(sweep_t *s, uint32_t now)
     s->n       = 0U;
     s->shown   = 0U;
     s->unround = false;
+    s->again   = COMPASS_AGAIN;
 }
 
 /** @brief The range axis @p i has covered, mG; 0 before its first reading. */
@@ -224,6 +231,62 @@ static bool sweep_round(const sweep_t *s)
 }
 
 /**
+ * @brief How far along the sweep is, per cent: COMPASS_UNDONE at most.
+ *
+ * The spans' agreement gives up to KODE_COMPASS_COVER_PCT; once they agree, the
+ * time since one last grew gives the rest.
+ *
+ * @param s   The sweep.
+ * @param now kode_uptime_ms().
+ * @return The progress; it falls back when a span grows.
+ */
+static uint32_t sweep_progress(const sweep_t *s, uint32_t now)
+{
+    const uint32_t agree = sweep_percent(s);
+    uint32_t       pct   = (agree * KODE_COMPASS_COVER_PCT) / COMPASS_PERCENT;
+
+    if ( COMPASS_PERCENT == agree )
+    {
+        pct += ((now - s->grew_ms) * (COMPASS_PERCENT - KODE_COMPASS_COVER_PCT)) / KODE_COMPASS_SETTLE_MS;
+    }
+    if ( COMPASS_UNDONE < pct )
+    {
+        pct = COMPASS_UNDONE;
+    }
+    return pct;
+}
+
+/**
+ * @brief Show the sweep's progress, which never falls, and what to do.
+ * @param s     The sweep.
+ * @param now   kode_uptime_ms().
+ * @param words What to do has changed: show it even if the progress did not grow.
+ */
+static void sheet_progress(sweep_t *s, uint32_t now, bool words)
+{
+    const uint32_t pct   = sweep_progress(s, now);
+    bool           fresh = words;
+
+    if ( pct > s->shown )
+    {
+        s->shown = pct;
+        fresh    = true;
+    }
+    if ( fresh && s->unround )
+    {
+        (void)kode_screen_compass(COMPASS_AWAY, s->shown);
+    }
+    else if ( fresh )
+    {
+        (void)kode_screen_compass(COMPASS_ASK, s->shown);
+    }
+    else
+    {
+        /* the sheet says it already */
+    }
+}
+
+/**
  * @brief Read the field until the spans agree and have settled and the readings
  *        lie on one sphere, or the time is up.
  * @param io   The readings.
@@ -245,25 +308,21 @@ static bool sweep_collect(const kode_compass_io_t *io, sweep_t *s, bool *done)
         ok = io->read(mg);
         if ( ok )
         {
-            const uint32_t now = kode_uptime_ms();
-            uint32_t       pct;
+            const uint32_t now   = kode_uptime_ms();
+            bool           words = false;
 
             sweep_add(s, mg, now);
-            pct = sweep_percent(s);
-            if ( pct != s->shown )
-            {
-                s->shown = pct;
-                (void)kode_screen_compass(COMPASS_ASK, pct);
-            }
             *done = false;
-            if ( (COMPASS_PERCENT == pct) && ((now - s->grew_ms) >= KODE_COMPASS_SETTLE_MS) )
+            if ( (COMPASS_PERCENT == sweep_percent(s)) && ((now - s->grew_ms) >= KODE_COMPASS_SETTLE_MS) )
             {
                 *done = sweep_round(s);
                 if ( !*done )
                 {
+                    words      = !s->unround;
                     s->unround = true;
                 }
             }
+            sheet_progress(s, now, words);
             more  = (!*done) && ((now - start) < KODE_MAG_CALIBRATE_MS) && (KODE_COMPASS_READS_MAX > s->n);
             if ( more )
             {
@@ -277,11 +336,11 @@ static bool sweep_collect(const kode_compass_io_t *io, sweep_t *s, bool *done)
 /**
  * @brief Keep what a complete sweep gives, or say why the sweep was not.
  * @param io   The store.
- * @param s    The sweep.
+ * @param s    The sweep; what the sheet says of it when it was not complete.
  * @param done The sweep was complete in time.
  * @return false with the error set when it was not, or the fit or the store refused.
  */
-static bool sweep_keep(const kode_compass_io_t *io, const sweep_t *s, bool done)
+static bool sweep_keep(const kode_compass_io_t *io, sweep_t *s, bool done)
 {
     kdrv_qmc5883p_cal_t corr;
     bool                ok = false;
@@ -291,14 +350,17 @@ static bool sweep_keep(const kode_compass_io_t *io, const sweep_t *s, bool done)
         if ( sweep_percent(s) < COMPASS_PERCENT )
         {
             kode_err_set(COMPASS_NOT_ENOUGH);
+            s->again = COMPASS_AGAIN_MORE;
         }
         else if ( s->unround )
         {
             kode_err_set(COMPASS_NOT_ROUND);
+            s->again = COMPASS_AGAIN_AWAY;
         }
         else
         {
             kode_err_set(COMPASS_UNSETTLED);
+            s->again = COMPASS_AGAIN_FAST;
         }
     }
     else if ( kdrv_qmc5883p_cal_fit(s->lo, s->hi, &corr) != KODE_OK )
@@ -313,14 +375,15 @@ static bool sweep_keep(const kode_compass_io_t *io, const sweep_t *s, bool done)
 }
 
 /**
- * @brief Leave the sheet's last words up for a moment, then take it down.
+ * @brief Leave the sheet's last words up for a while, then take it down.
  * @param words What it says.
  * @param pct   The progress, per cent.
+ * @param ms    How long it says it, ms.
  */
-static void sheet_end(const char *words, uint32_t pct)
+static void sheet_end(const char *words, uint32_t pct, uint32_t ms)
 {
     (void)kode_screen_compass(words, pct);
-    kode_delay(KODE_COMPASS_RESULT_MS);
+    kode_delay(ms);
     if ( !kode_screen_compass(COMPASS_GONE, 0U) )
     {
         KLOG_W(TAG, "the calibration's sheet stays up: %s", kode_error());
@@ -354,12 +417,12 @@ bool kode_compass_run(const kode_compass_io_t *io)
         (void)snprintf(why, sizeof(why), "%s", kode_error());
         if ( ok )
         {
-            sheet_end(COMPASS_DONE, sweep.shown);
+            sheet_end(COMPASS_DONE, COMPASS_PERCENT, KODE_COMPASS_RESULT_MS);
             (void)kode_enter(KODE_COMPASS_WHO);   /* the call worked: no error, whatever the words met */
         }
         else
         {
-            sheet_end(COMPASS_AGAIN, sweep.shown);
+            sheet_end(sweep.again, sweep.shown, KODE_COMPASS_WHY_MS);
             kode_err_set("%s", why);
         }
     }

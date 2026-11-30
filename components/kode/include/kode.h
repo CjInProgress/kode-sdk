@@ -886,12 +886,15 @@ bool kode_mag_clear_calibration(void);
  * @brief Guide the user to calibrate the compass, and store the result.
  *
  * Takes the glass: a sheet asks the user to turn the Dot in every direction
- * and shows how far along they are. Blocks until the readings cover every
- * direction and lie on one sphere, or KODE_MAG_CALIBRATE_MS have passed; metal
- * or a computer near the Dot bends the field off that sphere, and the sweep then
- * runs out of time. The sheet then says how it went for a second and a half, and
- * the app's screen is back: its widgets and canvases are the app's throughout,
- * hidden while the sheet is up. One calibration runs at a time; if two
+ * and shows how far along they are; the number never falls, and is 100 only once
+ * the compass is ready. Blocks until the readings cover every direction and lie
+ * on one sphere, or KODE_MAG_CALIBRATE_MS have passed; metal or a computer near
+ * the Dot bends the field off that sphere: the sheet then asks to keep turning
+ * away from them, and the sweep may run out of time. The Dot keeps turning until
+ * the sheet says how it went: a second and a half when the compass is ready,
+ * three seconds and what to do differently when it is not. Then the app's screen
+ * is back: its widgets and canvases are the app's throughout, hidden while the
+ * sheet is up. One calibration runs at a time; if two
  * overlap, the last one stored wins. Needs the kode_screen component, and is
  * not available in the kodeOS image.
  *
