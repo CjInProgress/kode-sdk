@@ -240,6 +240,7 @@ static struct {
      * not this firmware carries a console. */
     uint16_t           conn;        /**< BLE_HS_CONN_HANDLE_NONE when idle. */
     uint32_t           links;       /**< Connections opened since boot; wraps. */
+    bool               asked;       /**< This link was asked for the awake set. */
     bool               secure;      /**< The last link got encrypted, by a bond or a pairing. */
     bool               hearing;     /**< kdrv_ble_hear() has a passive scan
                                      *   running; written by the worker, read
@@ -4240,6 +4241,31 @@ static int ble_conn_ask(uint16_t conn, bool rest)
 }
 
 /**
+ * @brief Ask the central of @p conn for the awake set, once a link.
+ *
+ * 12 units of 1.25 ms, 15 ms, against the 30 ms most centrals offer: the link
+ * is rationed by packets per connection event. 15 ms is the floor, macOS
+ * refuses less and stays where it was. A central that declines keeps its own
+ * interval, which is no failure.
+ *
+ * Where the link is to be encrypted it is asked once that is done: a request
+ * that crosses the start of the encryption ends the link with a MIC failure.
+ *
+ * @param conn The connection.
+ */
+static void ble_conn_ask_once(uint16_t conn)
+{
+    if ( !s_ble.asked )
+    {
+        s_ble.asked = true;
+        if ( ble_conn_ask(conn, false) != 0 )
+        {
+            KLOG_D(TAG, "the central kept its own interval");
+        }
+    }
+}
+
+/**
  * @brief The GAP callback of every scan, advert and connection. Runs on NimBLE's host task.
  * @param event What happened.
  * @param arg   Unused.
@@ -4317,45 +4343,14 @@ static int ble_gap_event(struct ble_gap_event *event, void *arg)
                 kdrv_ble_hid_kick();
 #endif
                 ble_set_state(KDRV_BLE_CONNECTED);
-                /* What a central offers by default is 30 ms, and this link is
-                 * rationed by packets per connection event rather than by
-                 * air time - so a shorter interval SHOULD buy throughput on
-                 * a link rationed this way, for one call made once per
-                 * connect. On the console path it did not measurably; see
-                 * below. The call stays: it is still the correct thing to
-                 * ask for on a packet-rationed link, and costs nothing extra
-                 * to make once at connect time even where it does not move
-                 * the number.
-                 *
-                 * 12 units is 1.25 ms units, i.e. 15 ms, and 15 ms is the
-                 * floor: macOS silently refuses anything shorter and stays
-                 * where it was, so asking for less buys a negotiation and no
-                 * bandwidth.
-                 *
-                 * Measured 2026-08-28 on the console path, over a bonded
-                 * link with the security manager and AO_Log both live: the
-                 * mean is a few percent faster than baseline, but the spread
-                 * runs from 20 s to 38.7 s on a screenshot that took 32-33.5 s
-                 * before this call existed, and that slowest trial landed
-                 * slower than either baseline run - so this is not a
-                 * guaranteed per-run improvement, it is a mean that moved
-                 * inside its own noise. Two changes tried alongside
-                 * this one, a larger preferred MTU and a matching notify
-                 * chunk size, made that transfer fail outright three trials
-                 * in four - a security-manager timeout on this already
-                 * bonded peer, the link stalling mid-transfer rather than
-                 * finishing slow - and are not in this file; see the commit
-                 * history for why. That timeout is most likely the security
-                 * request below asked of a link the bonded central had
-                 * encrypted already, a request the board does not make
-                 * (ble_link_encrypted()). */
-                if ( ble_conn_ask(event->connect.conn_handle, false) != 0 )
+#if CONFIG_KODEOS_BLE_CONSOLE_PAIRING
+                if ( encrypted )
                 {
-                    /* Not fatal, and not worth a warning either: a central
-                     * that declines simply keeps its own interval, which is
-                     * what happened before this call existed. */
-                    KLOG_D(TAG, "the central kept its own interval");
+                    ble_conn_ask_once(event->connect.conn_handle);
                 }
+#else
+                ble_conn_ask_once(event->connect.conn_handle);
+#endif
 #if CONFIG_KODEOS_BLE_CONSOLE_PAIRING
                 /* Ask for security now rather than letting the first
                  * protected access provoke it, and the reason is not
@@ -4398,6 +4393,7 @@ static int ble_gap_event(struct ble_gap_event *event, void *arg)
                                 event->disconnect.reason);
 #endif
             s_ble.conn       = BLE_HS_CONN_HANDLE_NONE;
+            s_ble.asked      = false;
 #if CONFIG_KODEOS_BLE_PAIRING_PASSKEY
             /* Still in flight means the peer left with a code on the glass:
              * nobody here ended this, so the card has to say the device went
@@ -4543,6 +4539,7 @@ static int ble_gap_event(struct ble_gap_event *event, void *arg)
             else if ( 0 == event->enc_change.status )
             {
                 KLOG_N(TAG, "bonded");
+                ble_conn_ask_once(event->enc_change.conn_handle);
                 hid_host_check(event->enc_change.conn_handle);
             }
             else
