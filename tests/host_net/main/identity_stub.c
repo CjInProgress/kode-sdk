@@ -48,7 +48,6 @@ void psram_stub_refuse(bool refuse)
     s_psram_refuse = refuse;
 }
 
-
 void *khal_alloc_psram(size_t align, size_t size)
 {
     (void)align;

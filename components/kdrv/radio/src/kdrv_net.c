@@ -187,7 +187,9 @@ _Static_assert((NET_FEED_PIECE + NET_TLS_RECORD_EXTRA) <= (uint32_t)TCP_SNDLOWAT
                "a piece of a part fits what the poll before it waits for");
 #endif
 
-/** The first status that is an answer: a 1xx comes before one. */
+/** The first 1xx, which comes before an answer. */
+#define NET_STATUS_INTERIM_MIN 100
+/** The first status past the 1xx. */
 #define NET_STATUS_FINAL_MIN   200
 
 /** The last job's results. Written by the job, read by AO_Net between the
@@ -1848,13 +1850,13 @@ static feed_look_t feed_read(uint32_t ms)
             {
                 int const status = esp_http_client_get_status_code(s_feed_h);
 
-                if ( NET_STATUS_FINAL_MIN <= status )
+                if ( (NET_STATUS_INTERIM_MIN <= status) && (NET_STATUS_FINAL_MIN > status) )
                 {
-                    look = FEED_ANSWER;
+                    look = FEED_INTERIM;
                 }
                 else if ( 0 < status )
                 {
-                    look = FEED_INTERIM;
+                    look = FEED_ANSWER;
                 }
                 else
                 {

@@ -76,7 +76,7 @@ extern "C" {
 /* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c and AO_Net, no twin */
 #define KDRV_NET_PUT_URL_MAX  260U
 /** The Authorization header's value, terminator included: "Bearer " and a JWT
- *  of up to 511 characters (the Kode channel's measures 379). */
+ *  of up to 512 characters (the Kode channel's measures 379). */
 /* cppcheck-suppress misra-c2012-2.5 ; read by kdrv_net.c alone, no twin */
 #define KDRV_NET_AUTH_MAX     520U
 /** A PUT's or a feed's content type, terminator included. */
@@ -397,7 +397,9 @@ typedef enum {
                                 *   (a 1xx is no answer);
                                 *   KODE_ERROR: the connection failed, the
                                 *   request was over or not open, or no part
-                                *   was there.                               */
+                                *   was there;
+                                *   KODE_NO_RESOURCES: no result table, and
+                                *   nothing was written.                     */
     KDRV_NET_JOB_FEED_CLOSE    /**< End the request and let go of it, and of
                                 *   what was stored for it: KODE_OK, also
                                 *   when none is open. Waits a second to

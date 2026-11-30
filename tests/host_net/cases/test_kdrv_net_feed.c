@@ -923,6 +923,25 @@ TEST_CASE("an answer with no body is an answer", "[kdrv_net][feed]")
     feed_done();
 }
 
+TEST_CASE("a status under 100 is no 1xx: it ends the request as an answer does", "[kdrv_net][feed]")
+{
+    static const int under[] = { 1, 99 };
+
+    for ( unsigned i = 0U; 2U > i; ++i )
+    {
+        feed_up();
+        peer_says();
+        s_f.fetch_rc = 0;
+        s_f.status   = under[i];
+        TEST_ASSERT_EQUAL_INT(KODE_OK, part(1000U));
+        TEST_ASSERT_EQUAL_UINT16((uint16_t)under[i], status_now());
+        TEST_ASSERT_EQUAL_UINT(1U, s_f.fetches);
+        TEST_ASSERT_EQUAL_UINT(0U, s_wire_len);
+        TEST_ASSERT_EQUAL_INT(KODE_ERROR, part(1000U));
+        feed_done();
+    }
+}
+
 TEST_CASE("an answer with no status is none, and the request is over", "[kdrv_net][feed]")
 {
     static const int none[] = { -1, 0 };
