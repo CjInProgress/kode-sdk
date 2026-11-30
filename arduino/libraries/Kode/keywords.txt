@@ -53,6 +53,7 @@ display	KEYWORD2
 drawCircle	KEYWORD2
 drawLine	KEYWORD2
 drawPixel	KEYWORD2
+drawPixels	KEYWORD2
 drawPng	KEYWORD2
 drawRect	KEYWORD2
 drawText	KEYWORD2

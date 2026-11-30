@@ -435,6 +435,30 @@ public:
         return kode_draw_png(handle, x, y, path);
     }
 
+    /**
+     * @brief kode_draw_pixels(): Copy a block of pixels the app already holds onto a canvas.
+     *
+     * The pixels are RGB565, as the glass takes them (red in the top five bits,
+     * green in six, blue in the low five), and replace what is there: no
+     * transparency. The top-left one lands at (x, y) and only the part on the
+     * canvas shows. They are copied before the call returns, so the buffer can be
+     * written again at once.
+     *
+     * @param x         Column of the block's left edge.
+     * @param y         Row of its top edge.
+     * @param w         Width in pixels; 0 draws nothing.
+     * @param h         Height in pixels; 0 draws nothing.
+     * @param rgb565    @p h rows of @p w pixels, top to bottom, not NULL.
+     * @param stride_px Pixels from the start of a row to the start of the next, at
+     *                  least @p w; those past @p w are not read.
+     * @return true when drawn; false as canvas.drawRect(), also for a NULL buffer
+     *         or a stride under the width.
+     */
+    bool drawPixels(int32_t x, int32_t y, int32_t w, int32_t h, const uint16_t *rgb565, size_t stride_px) const
+    {
+        return kode_draw_pixels(handle, x, y, w, h, rgb565, stride_px);
+    }
+
 private:
     kode_canvas_t handle; /**< What kode.h knows it by. */
 };
