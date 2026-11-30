@@ -15,47 +15,13 @@
 #include <stdint.h>
 
 #include "kode.h"
-#include "kode_sys.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/*
- * Two numbers for one contact. An app names a pin by its GPIO, the number the
- * case prints next to the hole (IO8 is 8): KODE_PIN_FIRST to KODE_PIN_LAST.
- * Below the facade a pin is its position on J3, 1 to 14, the number kode_sys
- * takes. The public calls translate on the way in with kode_pin_pos(); every
- * other pin in this layer, and every one in this header, is a position.
- */
-
-/** @brief The first position on J3, the one kode_sys counts from. */
-#define KODE_PIN_POS_FIRST KODE_SYS_EXP_POS_MIN
-/** @brief The last position on J3. */
-#define KODE_PIN_POS_LAST  KODE_SYS_EXP_POS_MAX
-/** @brief The pins on the connector: as many GPIO numbers as positions. */
-#define KODE_PIN_COUNT ((KODE_PIN_POS_LAST - KODE_PIN_POS_FIRST) + 1U)
-
-/**
- * @brief The position on J3 of the pin an app named.
- * @param pin The GPIO the case prints, as the caller typed it.
- * @return KODE_PIN_POS_FIRST to KODE_PIN_POS_LAST; 0 when @p pin is not on J3.
- */
-uint8_t kode_pin_pos(uint8_t pin);
-
-/**
- * @brief The pin an app names for a position on J3: the GPIO the case prints.
- * @param pos KODE_PIN_POS_FIRST to KODE_PIN_POS_LAST.
- * @return The GPIO; 0 for a position off the connector.
- */
-uint8_t kode_pin_io(uint8_t pos);
-
-/**
- * @brief kode_pin_pos(), with the error set when @p pin is not on J3.
- * @param pin The pin as the caller typed it.
- * @return The position; 0 with the error set ("pin 5 does not exist: use 8 to 21").
- */
-uint8_t kode_pin_pos_judged(uint8_t pin);
+/** @brief The pins on the connector, KODE_PIN_FIRST to KODE_PIN_LAST. */
+#define KODE_PIN_COUNT ((KODE_PIN_LAST - KODE_PIN_FIRST) + 1U)
 
 /**
  * @brief The prologue of every pin and bus call: kode_enter(), then the pins
@@ -78,13 +44,12 @@ void kode_pin_lock_give(void);
  * and not lent; all are judged before any is touched. Then every pin the app
  * made an input, an output, an analog input or a PWM output with kode_pin_*
  * goes back to free and high-Z, ready to be lent. Call it with the lock held.
- * @param pins The pins, as the caller typed them: GPIO numbers.
- * @param pos  Receives each pin's position on J3, in the same order.
+ * @param pins The pins, as the caller typed them.
  * @param n    How many.
  * @return true when every pin is free; false with the error set, naming the
  *         first pin that is not, and no pin touched.
  */
-bool kode_pin_ready_for_bus(const uint8_t *pins, uint8_t *pos, size_t n);
+bool kode_pin_ready_for_bus(const uint8_t *pins, size_t n);
 
 /**
  * @brief What hands a listened pin's interrupt to its Active Object:
@@ -93,7 +58,7 @@ bool kode_pin_ready_for_bus(const uint8_t *pins, uint8_t *pos, size_t n);
  * Called with the pins lock held, once the pin is an input: it attaches the
  * pin's interrupt, enables it and tells the Active Object the level the pin
  * starts at.
- * @param pin The position, KODE_PIN_POS_FIRST to KODE_PIN_POS_LAST.
+ * @param pin The pin, KODE_PIN_FIRST to KODE_PIN_LAST.
  * @return true when the pin is armed; false with the error set.
  */
 typedef bool (*kode_pin_arm_fn_t)(uint8_t pin);
@@ -109,7 +74,7 @@ typedef bool (*kode_pin_arm_fn_t)(uint8_t pin);
  * or wait is over. While the count is above zero, kode_pin_write(),
  * kode_pin_write_pwm(), kode_pin_read_analog() and kode_pin_ready_for_bus() refuse
  * the pin with "pin N is listened to".
- * @param pin The position, KODE_PIN_POS_FIRST to KODE_PIN_POS_LAST.
+ * @param pin The pin, KODE_PIN_FIRST to KODE_PIN_LAST.
  * @param arm kode_standard_ao_pin_arm(); never NULL.
  * @return true when the pin is listened to; false with the error set ("pin 5
  *         is lent to i2c", "pin 5 could not be made an input", what @p arm
@@ -123,7 +88,7 @@ bool kode_pin_listen(uint8_t pin, kode_pin_arm_fn_t arm);
  * Takes the pins lock. When the count reaches zero the pin is no longer
  * listened to and goes back to free and high-Z, its interrupt detached.
  * Does nothing for a pin with no listener.
- * @param pin The position, KODE_PIN_POS_FIRST to KODE_PIN_POS_LAST.
+ * @param pin The pin, KODE_PIN_FIRST to KODE_PIN_LAST.
  */
 void kode_pin_unlisten(uint8_t pin);
 
@@ -133,7 +98,7 @@ void kode_pin_unlisten(uint8_t pin);
  * Read without the pins lock, so the answer may be a moment old: the Active
  * Object asks it before it arms a settle or re-arms the interrupt, and a pin
  * let go meanwhile has its interrupt detached already.
- * @param pin The position.
+ * @param pin The pin.
  * @return true while a listener or a wait holds it; false otherwise and for a
  *         pin off the connector.
  */

@@ -95,8 +95,8 @@ _Static_assert(LP_V_PART_TIMEOUT_MS < KODE_CHAN_LINE_BOUND_MS,
 /* Where `rest`'s keys land in the parsed values. */
 #define LP_REST_ARG_PARTS  0U   /**< `parts`: the mask of KODE_LP_PART_*.            */
 #define LP_REST_ARG_TOUCH  1U   /**< `touch`: a touch ends the CPU part.             */
-#define LP_REST_ARG_PIN    2U   /**< `pin`: the header's position that ends it.      */
-#define LP_REST_ARG_LEVEL  3U   /**< `level`: the level of that position that does.  */
+#define LP_REST_ARG_PIN    2U   /**< `pin`: the J3 pin, by IO number, that ends it. */
+#define LP_REST_ARG_LEVEL  3U   /**< `level`: the level of that pin that does.        */
 #define LP_REST_ARG_AFTER  4U   /**< `after_ms`: the time that ends it.              */
 
 /**
@@ -534,13 +534,13 @@ static const karg_spec_t A_LOWPOWER_INFO[] = {
     { .key = "last", .required = false, .type = KARG_BOOL },
 };
 
-/* `rest parts=<mask> [touch=on] [pin=<position> level=on|off] [after_ms=<ms>]`. */
+/* `rest parts=<mask> [touch=on] [pin=<io> level=on|off] [after_ms=<ms>]`. */
 static const karg_spec_t A_REST[] = {
     { .key = "parts", .required = true, .type = KARG_UINT,
       .min = 1U, .max = KODE_LP_PART_ALL },
     { .key = "touch", .required = false, .type = KARG_BOOL },
     { .key = "pin", .required = false, .type = KARG_UINT,
-      .min = KHAL_EXP_POS_MIN, .max = KHAL_EXP_POS_MAX },
+      .min = KHAL_EXP_IO_FIRST, .max = KHAL_EXP_IO_LAST },
     { .key = "level", .required = false, .type = KARG_BOOL },
     { .key = "after_ms", .required = false, .type = KARG_UINT,
       .min = 1U, .max = LP_V_AFTER_MAX_MS },

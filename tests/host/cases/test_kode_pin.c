@@ -22,12 +22,12 @@
 #include "kode_sys.h"
 #include "kode_sys_priv.h"
 
-#define PIN_OUT_POS   1U      /**< A digital-only pin: EXP1.                      */
+#define PIN_OUT_POS   8U      /**< A digital-only pin, IO8, as kode_sys names it. */
 #define PIN_OUT_GPIO  8U      /**< The GPIO behind it.                            */
-#define PIN_ADC_POS   8U      /**< An analog pin: EXP8.                           */
+#define PIN_ADC_POS   21U     /**< An analog pin, IO21, as kode_sys names it.     */
 #define PIN_ADC_GPIO  21U     /**< The GPIO behind it.                            */
-#define PIN_OUT       8U      /**< EXP1 as an app names it: IO8.              */
-#define PIN_ADC       21U     /**< EXP8 as an app names it: IO21.             */
+#define PIN_OUT       8U      /**< IO8 as an app names it.                        */
+#define PIN_ADC       21U     /**< IO21 as an app names it.                       */
 #define PIN_ADC_CHAN  5U      /**< Its ADC1 channel.                              */
 #define PIN_ADC_RAW   2048U   /**< The count the port answers.                    */
 #define PIN_ADC_MV    1650    /**< The millivolts the port answers.               */
@@ -124,32 +124,20 @@ static void port_reads(int32_t mv, kode_status_t rc)
 
 TEST_CASE("the pin range is the header's", "[kode_pin]")
 {
-    TEST_ASSERT_EQUAL_UINT32(KHAL_EXP_POS_MIN, KODE_PIN_POS_FIRST);
-    TEST_ASSERT_EQUAL_UINT32(KHAL_EXP_POS_MAX, KODE_PIN_POS_LAST);
+    TEST_ASSERT_EQUAL_UINT32(KHAL_EXP_IO_FIRST, KODE_PIN_FIRST);
+    TEST_ASSERT_EQUAL_UINT32(KHAL_EXP_IO_LAST, KODE_PIN_LAST);
     TEST_ASSERT_EQUAL_UINT32(KODE_PIN_COUNT, (KODE_PIN_LAST - KODE_PIN_FIRST) + 1U);
     TEST_ASSERT_EQUAL_UINT32(KHAL_EXP_PWM_HZ_MIN, KODE_PIN_PWM_HZ_MIN);
     TEST_ASSERT_EQUAL_UINT32(KHAL_EXP_PWM_HZ_MAX, KODE_PIN_PWM_HZ_MAX);
 }
 
-TEST_CASE("a pin is the IO number the case prints, the GPIO of its position", "[kode_pin]")
+TEST_CASE("a pin is the IO number the case prints, the GPIO behind it", "[kode_pin]")
 {
-    /* kbsp's table is the board: each position's GPIO is the number an app types for it. */
-    for ( uint8_t pos = KODE_PIN_POS_FIRST; KODE_PIN_POS_LAST >= pos; pos++ )
+    /* kbsp's table is the board, by IO number: each row's GPIO is the number an app types. */
+    for ( uint8_t pin = KODE_PIN_FIRST; KODE_PIN_LAST >= pin; pin++ )
     {
-        const uint8_t gpio = KBSP_EXP[pos - KODE_PIN_POS_FIRST].gpio;
-
-        TEST_ASSERT_EQUAL_UINT8(gpio, kode_pin_io(pos));
-        TEST_ASSERT_EQUAL_UINT8(pos, kode_pin_pos(gpio));
+        TEST_ASSERT_EQUAL_UINT8(pin, KBSP_EXP[pin - KODE_PIN_FIRST].gpio);
     }
-    /* Every number from the first to the last is a pin, and none outside. */
-    for ( uint32_t pin = 0U; 255U >= pin; pin++ )
-    {
-        const bool on = (KODE_PIN_FIRST <= pin) && (KODE_PIN_LAST >= pin);
-
-        TEST_ASSERT_EQUAL(on, 0U != kode_pin_pos((uint8_t)pin));
-    }
-    TEST_ASSERT_EQUAL_UINT8(0U, kode_pin_io(0U));
-    TEST_ASSERT_EQUAL_UINT8(0U, kode_pin_io(KODE_PIN_POS_LAST + 1U));
 }
 
 TEST_CASE("a write makes the pin an output and drives it", "[kode_pin]")
@@ -418,7 +406,6 @@ TEST_CASE("a success clears the error a failure left", "[kode_pin]")
 TEST_CASE("readying pins for a bus releases what kode_pin made them", "[kode_pin]")
 {
     uint8_t const pins[] = { PIN_OUT, PIN_ADC };
-    uint8_t       pos_out[2] = { 0U, 0U };
 
     pin_fresh();
     TEST_ASSERT_TRUE(kode_pin_write_pwm(PIN_OUT, PIN_HZ, PIN_DUTY_PCT));
@@ -431,7 +418,7 @@ TEST_CASE("readying pins for a bus releases what kode_pin made them", "[kode_pin
     khal_exp_port_adc_close_Expect(PIN_ADC_CHAN);
     khal_gpio_release_Expect(PIN_ADC_GPIO);
     TEST_ASSERT_TRUE(kode_pin_lock_take("test_kode_pin"));
-    TEST_ASSERT_TRUE(kode_pin_ready_for_bus(pins, pos_out, 2U));
+    TEST_ASSERT_TRUE(kode_pin_ready_for_bus(pins, 2U));
     kode_pin_lock_give();
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_FREE, pin_mode(PIN_OUT_POS));
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_FREE, pin_mode(PIN_ADC_POS));
@@ -441,7 +428,6 @@ TEST_CASE("readying pins for a bus releases what kode_pin made them", "[kode_pin
 TEST_CASE("readying pins for a bus judges them all before it releases any", "[kode_pin]")
 {
     uint8_t const pins[] = { PIN_OUT, PIN_ADC };
-    uint8_t       pos_out[2] = { 0U, 0U };
     uint8_t       pos    = PIN_ADC_POS;
     uint8_t       gpio   = 0U;
 
@@ -451,7 +437,7 @@ TEST_CASE("readying pins for a bus judges them all before it releases any", "[ko
     TEST_ASSERT_EQUAL(KODE_OK, kode_sys_exp_lend(&pos, 1U, PIN_LENT_TAG, &gpio));
 
     TEST_ASSERT_TRUE(kode_pin_lock_take("test_kode_pin"));
-    TEST_ASSERT_FALSE(kode_pin_ready_for_bus(pins, pos_out, 2U));
+    TEST_ASSERT_FALSE(kode_pin_ready_for_bus(pins, 2U));
     kode_pin_lock_give();
     TEST_ASSERT_EQUAL_STRING("pin 21 is lent to mesh", kode_error());
     TEST_ASSERT_EQUAL(KODE_SYS_EXP_OUT, pin_mode(PIN_OUT_POS));

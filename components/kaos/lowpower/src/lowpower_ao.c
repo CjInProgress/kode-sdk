@@ -254,11 +254,11 @@ typedef struct {
     bool        part_wake_touch;  /**< A touch ends the CPU part.              */
     bool        part_wake_level;  /**< The level of the header's line that ends it. */
     bool        part_pin_armed;   /**< That line is armed as a wake line.      */
-    uint8_t     part_wake_pin;    /**< The header's position; 0 for none.      */
+    uint8_t     part_wake_pin;    /**< The J3 pin, by IO number; 0 for none. */
     uint8_t     part_timers;      /**< One-shots of a wake time out and not yet heard. */
     uint8_t     part_rc;          /**< The last answer's kode_status_t.        */
     uint16_t    part_answers;     /**< Requests for parts answered; it wraps.  */
-    uint32_t    part_gpio;        /**< The P4 pin behind that position.        */
+    uint32_t    part_gpio;        /**< The P4 GPIO behind that pin.            */
     uint32_t    part_after_ms;    /**< The time that ends the CPU part; 0 for none. */
     uint64_t    part_due_us;      /**< khal_time_us() when that time comes; 0 for none. */
     uint64_t    part_hop_us;      /**< khal_time_us() when the last one-shot armed for it comes due. */
@@ -274,7 +274,7 @@ typedef struct {
                                    *   cleared once its answer comes; all of them when the board
                                    *   takes the rest. */
     uint8_t     part_late_who[PART_COUNT]; /**< By the part's bit: the participant that owes its answer. */
-    bool        part_pin_free;    /**< The header's position was free, not an input, before it was armed. */
+    bool        part_pin_free;    /**< The J3 pin was free, not an input, before it was armed. */
     khal_gpio_pull_t part_pin_pulled; /**< The pull that input had: it gets it back. */
     bool        cable_check;      /**< The board woke from ASLEEP or the CPU part's rest, and AWAKE has had
                                    *   no reading since: a cable in that reading came while the cable port
@@ -2861,7 +2861,7 @@ static void part_answer(LowPower * const me, uint8_t src, kode_status_t rc,
 /**
  * @brief Let go of the wake sources the app chose.
  *
- * The header's position goes back, through its owner's table, to what it was
+ * The J3 pin goes back, through its owner's table, to what it was
  * before the wake line took it: free, or an input with the pull it had. An
  * input with an interrupt attached is never taken, so there is none to put
  * back. A one-shot that is out cannot be taken back: its event finds no time
@@ -2887,7 +2887,7 @@ static void part_wakes_off(LowPower * const me)
         }
         if ( KODE_OK != rc )
         {
-            KLOG_W(TAG, "rest: header position %u did not go back to what it was (rc %d)",
+            KLOG_W(TAG, "rest: J3 pin IO%u did not go back to what it was (rc %d)",
                    (unsigned)me->part_wake_pin, (int)rc);
         }
     }
@@ -3037,7 +3037,7 @@ static void part_finish(LowPower * const me, kode_status_t rc, const char *why)
         uint64_t const now = khal_time_us();
 
         KLOG_N(TAG, "rest: the P4 light-sleeps when every task is idle; a button, a cable, "
-                    "the cell at its cut or off_after ends it (touch %u, header position %u, "
+                    "the cell at its cut or off_after ends it (touch %u, J3 pin IO%u, "
                     "after %u ms)",
                (unsigned)me->part_wake_touch, (unsigned)me->part_wake_pin,
                (unsigned)me->part_after_ms);
@@ -3892,7 +3892,7 @@ static void part_request(LowPower * const me, const LowPowerPartReqEvt *r)
         ask.cable      = me->vbus;
         ask.wake_touch = r->wake_touch;
         ask.wake_pin   = (0U != r->wake_pin);
-        ask.pin_known  = (KHAL_EXP_POS_MIN <= r->wake_pin) && (KHAL_EXP_POS_MAX >= r->wake_pin);
+        ask.pin_known  = (KHAL_EXP_IO_FIRST <= r->wake_pin) && (KHAL_EXP_IO_LAST >= r->wake_pin);
         if ( ask.pin_known )
         {
             khal_exp_info(r->wake_pin, &info);

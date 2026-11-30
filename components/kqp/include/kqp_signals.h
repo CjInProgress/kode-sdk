@@ -8162,7 +8162,7 @@ typedef struct {
     bool     end;            /**< true: bring every part back.                  */
     bool     wake_touch;     /**< A touch ends the CPU part.                    */
     bool     wake_level;     /**< The level of @c wake_pin that ends it.        */
-    uint8_t  wake_pin;       /**< A position of the expansion header; 0 for none. */
+    uint8_t  wake_pin;       /**< A J3 pin, by IO number; 0 for none.             */
     uint8_t  src;            /**< Who asked, for the log and the answer.        */
     uint32_t wake_after_ms;  /**< A time that ends the CPU part; 0 for none.    */
 } LowPowerPartReqEvt;

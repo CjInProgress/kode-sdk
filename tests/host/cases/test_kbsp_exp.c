@@ -10,8 +10,19 @@
 #include "kbsp_owners.h"
 #include "kbsp_pins.h"
 
-TEST_CASE("the header has fourteen positions carrying GPIO8..21 once each",
+TEST_CASE("the header has fourteen pins, IO8..21, each row its own GPIO, in order",
           "[kbsp_exp]")
+{
+    TEST_ASSERT_EQUAL_UINT32(14U, KBSP_EXP_COUNT);
+    TEST_ASSERT_EQUAL_UINT32(8U, KBSP_EXP_IO_FIRST);
+    TEST_ASSERT_EQUAL_UINT32(21U, KBSP_EXP_IO_LAST);
+    for ( unsigned i = 0U; KBSP_EXP_COUNT > i; ++i )
+    {
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)(KBSP_EXP_IO_FIRST + i), KBSP_EXP[i].gpio);
+    }
+}
+
+TEST_CASE("the header's own order still holds GPIO8..21 once each", "[kbsp_exp]")
 {
     bool seen[64] = { false };
     static const uint8_t order[KBSP_EXP_COUNT] = {
@@ -23,10 +34,9 @@ TEST_CASE("the header has fourteen positions carrying GPIO8..21 once each",
 
     for ( unsigned i = 0U; KBSP_EXP_COUNT > i; ++i )
     {
-        uint8_t const g = KBSP_EXP[i].gpio;
-        TEST_ASSERT_EQUAL_UINT8(order[i], g);
-        TEST_ASSERT_TRUE(8U <= g);
-        TEST_ASSERT_TRUE(21U >= g);
+        uint8_t const g = order[i];
+        TEST_ASSERT_TRUE(KBSP_EXP_IO_FIRST <= g);
+        TEST_ASSERT_TRUE(KBSP_EXP_IO_LAST >= g);
         TEST_ASSERT_FALSE_MESSAGE(seen[g], "a GPIO appears twice");
         seen[g] = true;
     }
@@ -49,7 +59,7 @@ TEST_CASE("ADC1 is on GPIO16..21 and nowhere else, with the P4's channels",
     }
 }
 
-TEST_CASE("the LP positions are GPIO8..15 and nowhere else", "[kbsp_exp]")
+TEST_CASE("the LP pins are IO8..15 and nowhere else", "[kbsp_exp]")
 {
     for ( unsigned i = 0U; KBSP_EXP_COUNT > i; ++i )
     {

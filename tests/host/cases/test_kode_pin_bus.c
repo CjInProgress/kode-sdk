@@ -29,11 +29,11 @@
 #include "kode_sys.h"
 #include "kode_sys_priv.h"
 
-#define BUS_SDA        3U       /**< The data pin: EXP3.                          */
+#define BUS_SDA        10U      /**< The data pin: IO10.                          */
 #define BUS_SDA_GPIO   10U      /**< The GPIO behind it.                          */
-#define BUS_SCL        4U       /**< The clock pin: EXP4.                         */
+#define BUS_SCL        11U      /**< The clock pin: IO11.                         */
 #define BUS_SCL_GPIO   11U      /**< The GPIO behind it.                          */
-#define BUS_OTHER      5U       /**< A third pin, for a bus begun elsewhere.      */
+#define BUS_OTHER      12U      /**< A third pin, for a bus begun elsewhere.      */
 #define BUS_OTHER_GPIO 12U      /**< The GPIO behind it.                          */
 #define BUS_HZ         100000U  /**< A clock inside the range.                    */
 #define BUS_I2C_ID     1U       /**< I2C1, the controller an app may take.        */
@@ -48,21 +48,21 @@
 #define BUS_WAIT_MS    4000U    /**< Longest the case waits for the second task.  */
 #define BUS_HOLD_MS    50U      /**< How long the case holds the lock against it. */
 #define BUS_ORDER_MAX  4U       /**< Events the order log keeps.                  */
-#define SPI_SCK        5U       /**< The SPI clock pin: EXP5.                     */
+#define SPI_SCK        12U      /**< The SPI clock pin: IO12.                     */
 #define SPI_SCK_GPIO   12U      /**< The GPIO behind it.                          */
-#define SPI_MOSI       6U       /**< The SPI data-out pin: EXP6.                  */
+#define SPI_MOSI       13U      /**< The SPI data-out pin: IO13.                  */
 #define SPI_MOSI_GPIO  13U      /**< The GPIO behind it.                          */
-#define SPI_MISO       7U       /**< The SPI data-in pin: EXP7.                   */
+#define SPI_MISO       14U      /**< The SPI data-in pin: IO14.                   */
 #define SPI_MISO_GPIO  14U      /**< The GPIO behind it.                          */
-#define SPI_CS         8U       /**< The SPI chip-select pin: EXP8.               */
+#define SPI_CS         21U      /**< The SPI chip-select pin: IO21.               */
 #define SPI_CS_GPIO    21U      /**< The GPIO behind it.                          */
 #define SPI_HZ         1000000U /**< A clock inside the range.                    */
 #define SPI_MODE       3U       /**< A mode inside the range.                     */
 #define SPI_LEN        3U       /**< Bytes a transfer moves.                      */
 #define SPI_ANSWER     0x5AU    /**< What the device answers.                     */
-#define UART_TX        9U       /**< The UART transmit pin: EXP9.                 */
+#define UART_TX        19U      /**< The UART transmit pin: IO19.                 */
 #define UART_TX_GPIO   19U      /**< The GPIO behind it.                          */
-#define UART_RX        10U      /**< The UART receive pin: EXP10.                 */
+#define UART_RX        20U      /**< The UART receive pin: IO20.                 */
 #define UART_RX_GPIO   20U      /**< The GPIO behind it.                          */
 #define UART_BAUD      115200U  /**< A rate inside the range.                     */
 #define UART_MS        250U     /**< How long a read waits.                       */

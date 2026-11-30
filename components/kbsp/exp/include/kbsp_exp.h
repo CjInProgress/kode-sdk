@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /**
  * @file kbsp_exp.h
- * @brief The expansion header J3: fourteen positions and what each may be.
+ * @brief The expansion header J3: its fourteen pins, IO8 to IO21, and what each may be.
  */
 #ifndef KBSP_EXP_H_
 #define KBSP_EXP_H_
@@ -15,18 +15,25 @@
 extern "C" {
 #endif
 
-#define KBSP_EXP_NO_ADC  0xFFU  /**< adc_chan of a position with no ADC. */
+#define KBSP_EXP_NO_ADC  0xFFU  /**< adc_chan of a pin with no ADC. */
 
-/** @brief One position of J3. Every position is digital and matrix-routed. */
+/** @brief One pin of J3. Every pin is digital and matrix-routed. */
 typedef struct {
-    uint8_t gpio;      /**< The P4 GPIO behind it.                       */
-    uint8_t adc_chan;  /**< ADC1 channel (EXP8..12, 14) or KBSP_EXP_NO_ADC. */
-    bool    lp;        /**< An LP pin (EXP1..7, 13): works with the chip asleep. */
+    uint8_t gpio;      /**< The P4 GPIO behind it: the IO number printed on the case. */
+    uint8_t adc_chan;  /**< ADC1 channel (IO16..21) or KBSP_EXP_NO_ADC. */
+    bool    lp;        /**< An LP pin (IO8..15): works with the chip asleep. */
 } kbsp_exp_t;
 
-#define KBSP_EXP_COUNT  14U  /**< Positions on the header. */
+/*
+ * A J3 pin is named by its IO number everywhere in the SDK: the number the case
+ * prints next to its hole, which is the P4 GPIO behind it. J3's GPIOs run from
+ * 8 to 21 with none missing.
+ */
+#define KBSP_EXP_IO_FIRST  8U   /**< IO8, the first pin.  */
+#define KBSP_EXP_IO_LAST   21U  /**< IO21, the last pin.  */
+#define KBSP_EXP_COUNT     ((KBSP_EXP_IO_LAST - KBSP_EXP_IO_FIRST) + 1U)  /**< Pins on the header. */
 
-/** @brief The table, indexed by position minus one. */
+/** @brief The table, indexed by the IO number less KBSP_EXP_IO_FIRST. */
 extern const kbsp_exp_t KBSP_EXP[KBSP_EXP_COUNT];
 
 /** @brief The kinds of controller an app may take for J3. */
