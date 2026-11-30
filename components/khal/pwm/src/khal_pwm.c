@@ -118,8 +118,13 @@ static uint8_t timer_shared(uint32_t hz, uint8_t bits, uint8_t skip)
     return KHAL_PWM_NONE;
 }
 
-/* Timers and channels are handed out from the top: Arduino's LEDC code, in
- * the same firmware and blind to this table, hands them out from 0. */
+/* Timers and channels are handed out from the top: another allocator in the
+ * same firmware, Arduino's LEDC code, hands them out from 0 and neither sees
+ * the other's table. On a chip whose LEDC timers share one clock (the P4)
+ * that keeps them off each other's timers, not both running: ESP-IDF refuses
+ * a timer on another clock while one is held, and this table's timers run on
+ * the PLL's divided clock (PWM_CLK in khal_pwm_esp.c) while Arduino's run on
+ * the crystal, so whichever side asks second is refused. */
 
 /**
  * @brief The highest timer with no users.
