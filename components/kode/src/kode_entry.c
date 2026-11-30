@@ -56,10 +56,6 @@ KAOS_WEAK void kode_tag_state_free(struct kode_tag_state *s);
 /** @brief What kode_error() answers when the task has no text. */
 static const char s_no_error[] = "";
 
-/** @brief What kode_error() answers before the scheduler runs, when there is no task. */
-static const char s_early_error[] =
-    "a kode.h call before the scheduler runs was refused; make it from setup() or app_main()";
-
 _Static_assert((size_t)KODE_NAME_KINDS <= (sizeof(uint32_t) * (size_t)CHAR_BIT),
                "one bit per kind of name fits kode_name_warned");
 
@@ -136,6 +132,9 @@ kode_task_t *kode_task_ensure(void)
 
 const char *kode_error(void)
 {
+    /** @brief What kode_error() answers before the scheduler runs, when there is no task. */
+    static const char s_early_error[] =
+        "a kode.h call before the scheduler runs was refused; make it from setup() or app_main()";
     const kode_task_t *const task = kode_task_get();
     const char              *text = s_no_error;
 
