@@ -21,7 +21,16 @@ TOOLS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOLS))
 import gen_layer  # noqa: E402
 
-HEADER = """
+# A prototype's first line in a synthetic header: a return type at the line's start, then a call.
+PROTOTYPE_START = re.compile(r"^(?=[a-z][\w \*]*\bkode_[a-z0-9_]+\()", re.M)
+
+
+def briefed(text):
+    """A synthetic header with a Doxygen block above each prototype, as kode.h has."""
+    return PROTOTYPE_START.sub("/** @brief A call. */\n", text)
+
+
+HEADER = briefed("""
 /** @brief Not a prototype: kode_led_off() in a comment. */
 bool kode_led_set_color(kode_color_t c);
 bool kode_led_off(void);
@@ -35,10 +44,13 @@ bool kode_draw_line(kode_canvas_t c, int32_t x0, int32_t y0,
 bool kode_canvas_fill(kode_canvas_t c, kode_color_t color);
 bool kode_rest(uint32_t parts, const kode_rest_wake_t *wake);
 bool kode_rest_end(void);
-"""
+""")
 
 QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
-METHOD_BRIEF = re.compile(r"/\*\* @brief (kode_[a-z0-9_]+)\(\)\. \*/")
+# A method's comment opens with the call it wraps; a format's three methods each open so.
+METHOD_BRIEF = re.compile(r"^     \* @brief (kode_[a-z0-9_]+)\(\): ", re.M)
+# A method's comment, from its opening to its end.
+METHOD_DOC = re.compile(r"^    /\*\*\n(?:     \*[^\n]*\n)*?     \*/\n", re.M)
 SIGNATURE = re.compile(r"^    .*\) const$", re.M)
 ALIAS = re.compile(r"^using Kode[A-Za-z0-9]+ = (kode_[a-z0-9_]+_t);", re.M)
 ALIAS_NAME = re.compile(r"^using (\w+) = ", re.M)
@@ -65,7 +77,7 @@ void loop(void)
 }
 """
 # A header with an event's name, a function of a group, two of no group and a call with trailing pointers.
-TABLED = """
+TABLED = briefed("""
 #define KODE_EVENT_IR_RECEIVED kode_event_ir_received()
 const char *kode_event_ir_received(void);
 bool kode_event_wait(const char *event, uint32_t ms, kode_event_t *out);
@@ -73,14 +85,14 @@ bool kode_i2c_probe(uint8_t addr);
 void kode_delay(uint32_t ms);
 bool kode_led_off(void);
 bool kode_touch_read(int16_t *x, int16_t *y);
-"""
+""")
 # A header with a narrow integer of each kind by value, one of them in a handle's method beside a pointer to one.
-NARROW = """
+NARROW = briefed("""
 bool kode_led_set_level(uint8_t level);
 bool kode_audio_beep(uint16_t hz, uint32_t ms);
 bool kode_ble_nudge(int8_t dx, int16_t dy);
 bool kode_draw_dot(kode_canvas_t c, uint8_t size, const uint8_t *mask);
-"""
+""")
 # What a sketch does with a handle: a global with no value, one from a call, a copy, an assignment and a test.
 HANDLES_SKETCH = """KodeWidget s_line; // None yet.
 
@@ -126,16 +138,15 @@ FIT_DEFINED = re.compile(r"^inline u?int(?:8|16)_t (kode_arduino_fit_[a-z0-9]+)\
 FIT_USED = re.compile(r"\b(kode_arduino_fit_[a-z0-9]+)\(")
 # A narrow integer declared by value in a method: the type with no `*` after it.
 NARROW_BY_VALUE = re.compile(r"\bu?int(?:8|16)_t [A-Za-z_]\w*\s*[,)=]")
-# A format function's three methods: the format with arguments, a text alone, and an object that holds one.
+# A format function's three methods, their comments aside: the format with arguments, a text alone, and an object
+# that holds one.
 PRINTF_METHODS = [
-    "    /** @brief kode_print(). */",
     "    template <typename First, typename... Rest>",
     "    void printf(const char *fmt, const First &first, const Rest &...rest) const",
     "    {",
     "        kode_print(fmt, kode_arduino_text(first, 0), kode_arduino_text(rest, 0)...);",
     "    }",
     "",
-    "    /** @brief kode_print() with a text as it is: a '%' in it is shown, not read. */",
     "    void printf(const char *text) const",
     "    {",
     "        if ( nullptr == text )",
@@ -148,7 +159,6 @@ PRINTF_METHODS = [
     "        }",
     "    }",
     "",
-    "    /** @brief kode_print() with the text an object holds, a String for one, as it is. */",
     "    template <typename Text>",
     "    auto printf(const Text &text) const -> decltype(text.c_str(), void())",
     "    {",
@@ -156,14 +166,12 @@ PRINTF_METHODS = [
     "    }",
 ]
 SET_TEXT_METHODS = [
-    "    /** @brief kode_widget_set_text(). */",
     "    template <typename First, typename... Rest>",
     "    bool setText(const char *fmt, const First &first, const Rest &...rest) const",
     "    {",
     "        return kode_widget_set_text(handle, fmt, kode_arduino_text(first, 0), kode_arduino_text(rest, 0)...);",
     "    }",
     "",
-    "    /** @brief kode_widget_set_text() with a text as it is: a '%' in it is shown, not read. */",
     "    bool setText(const char *text) const",
     "    {",
     "        bool answer;",
@@ -178,7 +186,6 @@ SET_TEXT_METHODS = [
     "        return answer;",
     "    }",
     "",
-    "    /** @brief kode_widget_set_text() with the text an object holds, a String for one, as it is. */",
     "    template <typename Text>",
     "    auto setText(const Text &text) const -> decltype(text.c_str(), bool())",
     "    {",
@@ -429,6 +436,11 @@ def tables(left_out=TABLED_LEFT_OUT, groups=TABLED_GROUPS, defaults=TABLED_DEFAU
         yield
 
 
+def code(text):
+    """A layer's text with its methods' comments taken out."""
+    return METHOD_DOC.sub("", text)
+
+
 class Rule(unittest.TestCase):
     def test_a_function_of_a_group_is_that_groups_method(self):
         self.assertEqual(placed(HEADER)["kode_led_set_color"], ("led", "setColor"))
@@ -471,8 +483,7 @@ class Body(unittest.TestCase):
         return gen_layer.method_lines(gen_layer.Method(method, fn), handle)
 
     def test_a_method_is_the_call_alone(self):
-        self.assertEqual(self.lines("kode_led_set_color"), [
-            "    /** @brief kode_led_set_color(). */",
+        self.assertEqual(code("\n".join(self.lines("kode_led_set_color")) + "\n").splitlines(), [
             "    bool setColor(kode_color_t c) const",
             "    {",
             "        return kode_led_set_color(c);",
@@ -484,8 +495,8 @@ class Body(unittest.TestCase):
         self.assertIn("    void exit(void) const", self.lines("kode_exit"))
 
     def test_a_format_is_three_methods_a_format_a_text_and_an_object(self):
-        self.assertEqual(self.lines("kode_print"), PRINTF_METHODS)
-        self.assertEqual(self.lines("kode_widget_set_text"), SET_TEXT_METHODS)
+        self.assertEqual(code("\n".join(self.lines("kode_print")) + "\n").splitlines(), PRINTF_METHODS)
+        self.assertEqual(code("\n".join(self.lines("kode_widget_set_text")) + "\n").splitlines(), SET_TEXT_METHODS)
 
     def test_a_format_method_has_no_ternary_and_one_return(self):
         for name in ("kode_print", "kode_widget_set_text"):
@@ -683,6 +694,155 @@ class Defaults(unittest.TestCase):
         self.assertIn("last", said)
 
 
+# A header whose calls carry kode.h's Doxygen: a body paragraph, @params and a @return, a call of the layer, one left out, a
+# handle's parameter, a narrow number and a handle answered.
+DOCUMENTED = """
+/**
+ * @brief Light the LED; kode_led_off() puts it out.
+ *
+ * Waits up to 100 ms. kode_delay() is no help here.
+ *
+ * @param c A colour such as KODE_BLUE.
+ * @return true when taken; kode_error() says why not.
+ */
+bool kode_led_set_color(kode_color_t c);
+/** @brief Put the LED out. */
+bool kode_led_off(void);
+/** @brief Why the last call failed. */
+const char *kode_error(void);
+/** @brief Wait @p ms. */
+void kode_delay(uint32_t ms);
+/**
+ * @brief Change what a text widget says,
+ *        printf style.
+ *
+ * @param p   A widget of the current screen.
+ * @param fmt The format.
+ * @return true when @p p changes; false as kode_led_set_color(KODE_RED).
+ */
+bool kode_widget_set_text(kode_widget_t p, const char *fmt, ...) KODE_PRINTF_FORMAT(2, 3);
+/**
+ * @brief Set the LED's level.
+ * @param level 0 to 100.
+ */
+bool kode_led_set_level(uint8_t level);
+/**
+ * @brief Add a text widget.
+ * @param text What it says.
+ * @return The widget; 0 with kode_error() saying why.
+ */
+kode_widget_t kode_screen_add_text(const char *text);
+"""
+DOCUMENTED_SET_COLOR = [
+    "    /**",
+    "     * @brief kode_led_set_color(): Light the LED; Kode.led.off() puts it out.",
+    "     *",
+    "     * Waits up to 100 ms. kode_delay() is no help here.",
+    "     *",
+    "     * @param c A colour such as KODE_BLUE.",
+    "     * @return true when taken; Kode.error() says why not.",
+    "     */",
+    "    bool setColor(kode_color_t c) const",
+]
+# The format with arguments, then the text alone with its own words after the block.
+DOCUMENTED_SET_TEXT = [
+    "    /**",
+    "     * @brief kode_widget_set_text(): Change what a text widget says,",
+    "     *                                printf style.",
+    "     *",
+    "     * @param fmt The format.",
+    "     * @return true when this widget changes; false as Kode.led.setColor(KODE_RED).",
+    "     */",
+]
+DOCUMENTED_SET_TEXT_ALONE = [
+    "    /**",
+    "     * @brief kode_widget_set_text(): Change what a text widget says,",
+    "     *                                printf style.",
+    "     *",
+    "     * @return true when this widget changes; false as Kode.led.setColor(KODE_RED).",
+    "     *",
+    "     * kode_widget_set_text() with a text as it is: a '%' in it is shown, not read.",
+    "     */",
+    "    bool setText(const char *text) const",
+]
+DOCUMENTED_LEFT_OUT = {"kode_delay": "Arduino's delay()"}
+
+
+class Docs(unittest.TestCase):
+    """Each method's comment is the Doxygen of the kode.h call it wraps, in the layer's names."""
+
+    def lines(self, text, name):
+        with tables(left_out=DOCUMENTED_LEFT_OUT, groups={}, defaults={}):
+            owners = gen_layer.layout(gen_layer.layer_functions(text))
+        names = gen_layer.spellings(owners)
+        for owner, methods in owners.items():
+            for method in methods:
+                if method.fn.name == name:
+                    handle = owner if owner in gen_layer.HANDLES else None
+                    return gen_layer.method_lines(method, handle, names)
+        raise AssertionError(f"{name} has no method")
+
+    def refusal(self, text, name):
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as stop:
+                self.lines(text, name)
+        return str(stop.exception.code)
+
+    def test_the_brief_the_body_the_params_and_the_return_in_the_layers_names(self):
+        self.assertEqual(self.lines(DOCUMENTED, "kode_led_set_color")[:len(DOCUMENTED_SET_COLOR)], DOCUMENTED_SET_COLOR)
+
+    def test_the_handles_param_is_left_out_and_named_as_the_object(self):
+        lines = self.lines(DOCUMENTED, "kode_widget_set_text")
+        self.assertEqual(lines[:len(DOCUMENTED_SET_TEXT)], DOCUMENTED_SET_TEXT)
+        self.assertNotIn("@param p", "\n".join(lines))
+
+    def test_a_method_with_words_of_its_own_keeps_them_after_the_block(self):
+        lines = self.lines(DOCUMENTED, "kode_widget_set_text")
+        start = lines.index("    bool setText(const char *text) const") + 1 - len(DOCUMENTED_SET_TEXT_ALONE)
+        self.assertEqual(lines[start:start + len(DOCUMENTED_SET_TEXT_ALONE)], DOCUMENTED_SET_TEXT_ALONE)
+        self.assertIn("     * kode_widget_set_text() with the text an object holds, a String for one, as it is.", lines)
+
+    def test_a_narrow_param_says_the_layers_type(self):
+        lines = self.lines(DOCUMENTED, "kode_led_set_level")
+        self.assertIn("     * @param level 0 to 100.", lines)
+        self.assertIn("     *              An int32_t here, brought into uint8_t's range, 0 to UINT8_MAX.", lines)
+
+    def test_a_handle_answered_says_the_class(self):
+        lines = self.lines(DOCUMENTED, "kode_screen_add_text")
+        self.assertIn("     * @return The widget; 0 with Kode.error() saying why.", lines)
+        self.assertIn("     *         A KodeWidget here, which tests false for 0.", lines)
+
+    def test_no_block_is_refused(self):
+        said = self.refusal(DOCUMENTED + "bool kode_led_blink(void);\n", "kode_led_blink")
+        self.assertIn("kode_led_blink()", said)
+        self.assertIn("Doxygen", said)
+
+    def test_a_param_named_that_the_method_does_not_take_is_refused(self):
+        text = DOCUMENTED.replace("Wait @p ms.", "Put the LED out after @p ms.").replace(
+            "/** @brief Put the LED out. */", "/** @brief Put the LED out after @p ms. */")
+        said = self.refusal(text, "kode_led_off")
+        self.assertIn("kode_led_off()", said)
+        self.assertIn("'ms'", said)
+
+    def test_a_param_documented_that_the_call_has_not_is_refused(self):
+        text = DOCUMENTED.replace(" * @param level 0 to 100.", " * @param level 0 to 100.\n * @param pct Gone.")
+        said = self.refusal(text, "kode_led_set_level")
+        self.assertIn("kode_led_set_level()", said)
+        self.assertIn("'pct'", said)
+
+    def test_a_handles_call_named_with_arguments_is_refused(self):
+        text = DOCUMENTED.replace("Waits up to 100 ms.", "Waits up to 100 ms, as kode_widget_set_text(w, \"x\") does.")
+        said = self.refusal(text, "kode_led_set_color")
+        self.assertIn("kode_led_set_color()", said)
+        self.assertIn("kode_widget_set_text", said)
+
+    def test_a_tag_the_rule_does_not_know_is_refused(self):
+        text = DOCUMENTED.replace(" * @return true when taken;", " * @note Bright.\n * @return true when taken;")
+        said = self.refusal(text, "kode_led_set_color")
+        self.assertIn("kode_led_set_color()", said)
+        self.assertIn("@note", said)
+
+
 class Fit(unittest.TestCase):
     """A narrow integer by value is taken as int32_t and brought into its type's range for the call."""
 
@@ -772,8 +932,8 @@ class Generated(unittest.TestCase):
 
     def test_each_format_is_three_methods_and_the_helpers_come_once_before_the_first_class(self):
         text = (gen_layer.LIBRARY / gen_layer.OUT_HEADER).read_text(encoding="utf-8")
-        self.assertIn("\n".join(PRINTF_METHODS) + "\n", text)
-        self.assertIn("\n".join(SET_TEXT_METHODS) + "\n", text)
+        self.assertIn("\n".join(PRINTF_METHODS) + "\n", code(text))
+        self.assertIn("\n".join(SET_TEXT_METHODS) + "\n", code(text))
         helpers = "\n".join(TEXT_HELPERS[1:]) + "\n"
         self.assertEqual(text.count(helpers), 1)
         self.assertLess(text.index(helpers), text.index("\nclass "))
@@ -858,8 +1018,30 @@ class Generated(unittest.TestCase):
     def test_the_object_is_kode_and_there_is_no_dot(self):
         text = (gen_layer.LIBRARY / gen_layer.OUT_HEADER).read_text(encoding="utf-8")
         self.assertIn("\ninline Kode_Sdk Kode; ", text)
-        self.assertIsNone(re.search(r"\bDot\b", text))
+        # kode.h's comments, copied, name the device; no name the code declares is Dot.
+        self.assertIsNone(re.search(r"\bDot\b", gen_layer.COMMENT.sub("", text)))
         self.assertIsNone(re.search(r"\bDot\b", (gen_layer.LIBRARY / gen_layer.OUT_KEYWORDS).read_text(encoding="utf-8")))
+
+    def test_a_methods_comment_carries_the_calls_contract(self):
+        text = (gen_layer.LIBRARY / gen_layer.OUT_HEADER).read_text(encoding="utf-8")
+        power = text[:text.index("    bool power3v3(bool on) const\n")]
+        power = power[power.rindex("    /**\n"):]
+        self.assertTrue(power.startswith("    /**\n     * @brief kode_pin_power_3v3(): Switch the 3.3 V on J3's two 3V3 holes"))
+        self.assertIn("KODE_PIN_POWER_MS", power)
+        self.assertIn("supply did not switch within 300 s", power)
+        self.assertIn("false with Kode.error() saying", power)
+        self.assertIsNone(re.search(r"/\*\* @brief kode_[a-z0-9_]+\(\)\. \*/", text))
+
+    def test_no_comment_names_a_call_of_the_layer_by_its_c_name_but_on_its_first_line(self):
+        text = (gen_layer.LIBRARY / gen_layer.OUT_HEADER).read_text(encoding="utf-8")
+        layer = {fn.name for fn in gen_layer.sdk_functions()}
+        for doc in METHOD_DOC.findall(text):
+            body = doc.splitlines()[2:]
+            # The format's two other methods end with their own words, which name the call.
+            if "with a text as it is" in doc or "with the text an object holds" in doc:
+                body = body[:-2]
+            named = set(re.findall(r"\b(kode_[a-z0-9_]+)\(", "\n".join(body))) & layer
+            self.assertEqual(sorted(named), [], doc)
 
     def test_no_class_is_a_types_alias(self):
         text = (gen_layer.LIBRARY / gen_layer.OUT_HEADER).read_text(encoding="utf-8")
@@ -883,8 +1065,10 @@ class Generated(unittest.TestCase):
         names = [fn.name for fn in gen_layer.functions(text)]
         out = gen_layer.left_out(gen_layer.functions(text), text)
         methods = METHOD_BRIEF.findall((gen_layer.LIBRARY / gen_layer.OUT_HEADER).read_text(encoding="utf-8"))
+        formats = {fn.name for fn in gen_layer.functions(text) if fn.variadic}
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(len(methods), len(set(methods)))
+        for name in set(methods):
+            self.assertEqual(methods.count(name), 3 if name in formats else 1, name)
         self.assertTrue(out)
         self.assertEqual(sorted(set(methods) & set(out)), [])
         self.assertEqual(set(names), set(methods) | set(out))
