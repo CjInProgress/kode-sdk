@@ -12448,6 +12448,110 @@ TEST_CASE("a picture or a slow part in between is no refusal", "[net_ao][mirror]
     mirror_done();
 }
 
+TEST_CASE("a wait between two refusals starts the count again", "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    frame_answer(KODE_DENIED, 0U, false);
+    ao_spy_drain();
+    shot_ask(SHOT_TOKEN);
+    TEST_ASSERT_EQUAL_INT(DISPLAY_SHOT_REQ_SIG, (int)display_take(NULL, 0U));
+    display_answer(KODE_OK, 500U);
+    loan_back_once();
+    ms(10000U);
+    display_quiet("a frame was asked for beside the picture");
+    http_reply(201U, "{\"ok\":true,\"id\":\"a\",\"seq\":1}");
+    (void)frame_asked();
+    frame_answer(KODE_DENIED, 0U, false);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, mirror_ended(), "two refusals ended the stream");
+
+    /* From there every one counts. */
+    (void)next_frame();
+    frames_refused(KODE_DENIED, 4900U);
+    frame_answer(KODE_DENIED, 0U, false);   /* 4,970 ms after it */
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    (void)next_frame();
+    frame_answer(KODE_DENIED, 0U, false);   /* 5,040 ms */
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (display)"));
+    mirror_done();
+}
+
+/** @brief Refuse the frame asked for, then pass @p span_ms to the next refusal,
+ *         the glass unchanged at every ask in between. */
+static void refusals_apart(unsigned span_ms)
+{
+    frame_answer(KODE_ERROR, 0U, true);
+    for ( unsigned i = 1U; (span_ms / MIRROR_PACE) > i; ++i )
+    {
+        (void)next_frame();
+        frame_answer(KODE_OK, 0U, false);
+    }
+    (void)next_frame();
+}
+
+TEST_CASE("a still glass whose only frame does not fit ends the stream", "[net_ao][mirror]")
+{
+    TEST_ASSERT_EQUAL_UINT32(3000U, KMIRROR_BLANK_GAP_MS);
+    mirror_to_run(MIRROR_SECS);
+    refusals_apart(2030U);
+    refusals_apart(2030U);
+    frame_answer(KODE_ERROR, 0U, true);     /* 4,060 ms after the first */
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    ms(980U);
+    frame_answer(KODE_ERROR, 0U, true);     /* 5,040 ms */
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (display)"));
+    mirror_done();
+}
+
+TEST_CASE("the gap between two refusals counts up to 3 s and not past it", "[net_ao][mirror]")
+{
+    /* 3,000 ms is none: the second refusal is 3,000 ms from the first, the third 6,000. */
+    mirror_to_run(MIRROR_SECS);
+    for ( unsigned i = 0U; 2U > i; ++i )
+    {
+        frame_answer(KODE_DENIED, 0U, false);
+        TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+        (void)next_frame();
+        ms(1500U);
+        frame_answer(KODE_OK, 0U, false);
+        (void)next_frame();
+        ms(1360U);
+    }
+    frame_answer(KODE_DENIED, 0U, false);
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (display)"));
+    mirror_done();
+
+    /* 3,010 ms is. */
+    mirror_to_run(MIRROR_SECS);
+    for ( unsigned i = 0U; 5U > i; ++i )
+    {
+        frame_answer(KODE_DENIED, 0U, false);
+        TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+        (void)next_frame();
+        ms(1500U);
+        frame_answer(KODE_OK, 0U, false);
+        (void)next_frame();
+        ms(1370U);
+    }
+    mirror_done();
+}
+
+TEST_CASE("the count of refusals crosses the wrap of the clock", "[net_ao][mirror]")
+{
+    mirror_up();
+    fake_time_advance_ms((UINT32_MAX - 2000U) - khal_time_ms());
+    mirror_order(MIRROR_TOKEN, MIRROR_SECS);
+    display_drain();
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    (void)frame_asked();
+    frames_refused(KODE_DENIED, 4900U);
+    TEST_ASSERT_LESS_THAN_UINT32(4000U, khal_time_ms());   /* it wrapped */
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    ms(100U);
+    frame_answer(KODE_DENIED, 0U, false);   /* 5,000 ms after the first */
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (display)"));
+    mirror_done();
+}
+
 TEST_CASE("a picture ordered while the mirror runs is answered between parts",
           "[net_ao][mirror][shot]")
 {

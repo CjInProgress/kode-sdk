@@ -39,6 +39,11 @@ extern "C" {
  *         milliseconds. */
 #define KMIRROR_BLANK_MS      5000U
 
+/** @brief The longest between two refusals that count together, in
+ *         milliseconds: past the KMIRROR_HTTP_IDLE_MS between two asks of a
+ *         still glass, so only a wait that asked for no frame is longer. */
+#define KMIRROR_BLANK_GAP_MS  3000U
+
 /** @brief Milliseconds between two frames asked for. */
 #define KMIRROR_PACE_MS       (KMIRROR_MS_PER_S / KMIRROR_HTTP_FPS_MAX)
 

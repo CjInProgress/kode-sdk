@@ -406,7 +406,8 @@ typedef struct {
     uint32_t ask_ms;   /**< When a frame was last asked for.                 */
     uint32_t sent_ms;  /**< When a part was last written, or it opened.      */
     uint32_t ran_ms;   /**< How long the last one ran.                       */
-    uint32_t blank_ms; /**< When the first refusal came; `blank` says it is. */
+    uint32_t blank_ms; /**< When the first refusal of the count came.        */
+    uint32_t deny_ms;  /**< When its last did; `blank` says a count runs.    */
     uint32_t frames;   /**< Frames written.                                  */
     uint32_t bytes;    /**< Their JPEG bytes.                                */
     uint32_t len;      /**< The JPEG bytes of the part kdrv_net has.         */
@@ -423,8 +424,8 @@ typedef struct {
                         *   has gone out, or one was let go unsent.          */
     bool     part;     /**< kdrv_net has a part no job has written.          */
     bool     said;     /**< A frame too big was logged once already.         */
-    bool     blank;    /**< Every frame was refused since one was lent, or
-                        *   since it opened, the first at `blank_ms`.        */
+    bool     blank;    /**< A count of refusals runs: none was lent since its
+                        *   first, and no two were a long wait apart.        */
 } NetMirror;
 #endif /* CONFIG_KODEOS_MIRROR_HTTP */
 
@@ -5661,7 +5662,9 @@ static void mirror_frame(Net * const me, uint32_t len)
  * @brief A frame was refused: it is skipped, and the stream ends once every one
  *        has been for KMIRROR_BLANK_MS, or with no codec to make any.
  *
- * Only an answer looks at the time, so a wait for one never ends the stream
+ * Only an answer looks at the time, and a refusal more than
+ * KMIRROR_BLANK_GAP_MS after the last one starts the count again. A wait
+ * between two, for a picture, a part or another job, never ends the stream
  * here.
  */
 static void mirror_refused(Net * const me, uint8_t status)
@@ -5669,11 +5672,12 @@ static void mirror_refused(Net * const me, uint8_t status)
     NetMirror * const m   = &me->mir;
     uint32_t const    now = khal_time_ms();
 
-    if ( !m->blank )
+    if ( (!m->blank) || (KMIRROR_BLANK_GAP_MS < (now - m->deny_ms)) )
     {
         m->blank    = true;
         m->blank_ms = now;
     }
+    m->deny_ms = now;
     if ( ((uint8_t)KODE_ERROR == status) && (!m->said) )
     {
         m->said = true;
