@@ -347,6 +347,7 @@ class LibsArchive(unittest.TestCase):
             self.assertEqual(path.name, f"kodedot-libs-{VERSION}.zip")
             with zipfile.ZipFile(path) as made:
                 self.assertEqual(sorted(made.namelist()), [
+                    "kodedot-libs/dependencies.lock",
                     "kodedot-libs/flags/defines",
                     "kodedot-libs/lib/libkode.a",
                     "kodedot-libs/sdkconfig",
