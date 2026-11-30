@@ -156,6 +156,8 @@ clone_commit() {
         if ! git -C "$dir" checkout --quiet "$pin" 2>/dev/null; then
             if ! git -C "$dir" fetch --quiet --filter=blob:none origin "$pin" \
                 || ! git -C "$dir" checkout --quiet "$pin"; then
+                # A clone with no checkout would pass the next run's check.
+                rm -rf "$dir"
                 fail "$url does not give $name=$pin: choose its commit for Arduino core $ARDUINO_CORE and ESP-IDF $ESP_IDF and set it in arduino/pins.env"
             fi
         fi
