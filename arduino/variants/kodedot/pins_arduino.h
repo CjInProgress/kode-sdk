@@ -25,6 +25,7 @@
 static const uint8_t TX = 8;
 static const uint8_t RX = 9;
 
+// A module powered from J3's 3.3 V needs Kode.header.power3v3(true) in setup().
 // Wire on J3's IO11 and IO12. The SDK keeps the other I2C controller for the board's bus.
 static const uint8_t SDA = 11;
 static const uint8_t SCL = 12;
