@@ -561,9 +561,10 @@ TEST_CASE("a known clock with nothing kept is taken as it is",
     TEST_ASSERT_FALSE(kdrv_clocks_wall_approx());
 }
 
-/* A person who sets the clock back is believed: the set has the next keep
- * write the new value at once, so the restart finds it kept. */
-TEST_CASE("a time set to an earlier time holds across a restart",
+/* A person who sets the clock back is believed: the set is on the store
+ * before anything can reset the chip, so a restart before any keep - a port
+ * opened right after `time set` - finds it kept. */
+TEST_CASE("a time set to an earlier time holds across a restart with no keep run",
           "[kdrv_clocks_wall]")
 {
     wall_boot(T0_S);
@@ -574,7 +575,6 @@ TEST_CASE("a time set to an earlier time holds across a restart",
     run_on(5U);
     TEST_ASSERT_EQUAL_INT(KODE_OK,
                           kdrv_clocks_wall_set_iso("2026-09-21T13:00:00Z"));
-    TEST_ASSERT_TRUE(kdrv_clocks_wall_keep(false));
     TEST_ASSERT_TRUE(kept_wall() == (T0_S - 4400U));
 
     /* The restart: the RTC kept the set value and ran on. */
@@ -598,10 +598,8 @@ TEST_CASE("a kept value under the threshold is refused", "[kdrv_clocks_wall]")
 TEST_CASE("the first keep writes, then nothing until the period",
           "[kdrv_clocks_wall]")
 {
-    wall_boot(0U);
+    wall_boot(T0_S);
     (void)kdrv_clocks_wall_restore();
-    TEST_ASSERT_EQUAL_INT(KODE_OK,
-                          kdrv_clocks_wall_set_iso("2026-09-21T14:13:20Z"));
 
     TEST_ASSERT_TRUE(kdrv_clocks_wall_keep(false));
     TEST_ASSERT_TRUE(kept_wall() == T0_S);
@@ -676,30 +674,32 @@ TEST_CASE("SNTP clears the approximate mark", "[kdrv_clocks_wall]")
     TEST_ASSERT_EQUAL_UINT8(0U, kept_approx());
 }
 
-/* A reset in the two seconds between `time set` and the keep that would
- * clear the mark: the next boot reads a right clock marked approximate.
- * That is the safe direction - it says less than it could. */
-TEST_CASE("a set the keep has not written yet still reads approx after a restart",
+/* A reset in the two seconds between a time from the network and the keep
+ * that would write it: the network's note writes nothing itself. A time that
+ * moved the clock back finds the kept value later than the chip's, so the
+ * kept value comes back, marked approximate, until the network answers
+ * again. That is the safe direction - it says less than it could. */
+TEST_CASE("a network time the keep has not written yet reads approx after a restart",
           "[kdrv_clocks_wall]")
 {
     wall_boot(0U);
     TEST_ASSERT_EQUAL_INT(KODE_OK, khal_nvs_set_u64("kclock", "wall", T0_S));
     (void)kdrv_clocks_wall_restore();
     (void)kdrv_clocks_wall_keep(false);
-    TEST_ASSERT_EQUAL_INT(KODE_OK,
-                          kdrv_clocks_wall_set_iso("2026-09-21T14:00:00Z"));
+    khal_time_wall_set((T0_S - 800U) * 1000000ULL);
+    kdrv_clocks_wall_note_sntp();
+    TEST_ASSERT_TRUE(kept_wall() == T0_S);
 
-    /* The restart: the RTC kept the clock, the mark is still in NVS. */
+    /* The restart: the RTC kept the clock, NVS the earlier keep. */
     TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_clocks_wall_restore());
+    TEST_ASSERT_TRUE(khal_time_wall_us() == (T0_S * 1000000ULL));
     TEST_ASSERT_TRUE(kdrv_clocks_wall_approx());
 }
 
 TEST_CASE("a failed write waits for the next period", "[kdrv_clocks_wall]")
 {
-    wall_boot(0U);
+    wall_boot(T0_S);
     (void)kdrv_clocks_wall_restore();
-    TEST_ASSERT_EQUAL_INT(KODE_OK,
-                          kdrv_clocks_wall_set_iso("2026-09-21T14:13:20Z"));
 
     fake_nvs_fail_next_set();
     TEST_ASSERT_FALSE(kdrv_clocks_wall_keep(false));

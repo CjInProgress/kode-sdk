@@ -210,10 +210,23 @@ typedef void (*kdrv_clocks_wall_hook_t)(void);
  */
 void kdrv_clocks_wall_on_set(kdrv_clocks_wall_hook_t hook);
 
-/** @brief Record that the current value arrived from a time server, and tell the hook. */
+/**
+ * @brief Record that the current value arrived from a time server, and tell
+ *        the hook.
+ *
+ * It writes nothing to NVS: it runs on the time client's thread. The next
+ * kdrv_clocks_wall_keep() writes the value.
+ */
 void kdrv_clocks_wall_note_sntp(void);
 
-/** @brief Record that a person just set the current value, and tell the hook. Either note has the next keep write it. */
+/**
+ * @brief Record that a person just set the current value, tell the hook, and
+ *        keep it in NVS at once.
+ *
+ * The keep is kdrv_clocks_wall_keep(true), so the value and the approximate
+ * mark are on the store before anything can reset the chip. Called from the
+ * console's `time set` (AO_Console) through kdrv_clocks_wall_set_iso().
+ */
 void kdrv_clocks_wall_note_set(void);
 
 /**
@@ -223,9 +236,10 @@ void kdrv_clocks_wall_note_set(void);
  * A clock that came up unknown gets the last value kept in NVS, source
  * SAVED. A clock that came up known kept running through a reset; it is
  * still SAVED when NVS says the value it holds was put back. A clock that
- * came up known but earlier than the value kept went back while something
- * else ran the chip, and is put back as a lost one is. Nothing else is
- * guessed.
+ * came up known but earlier than the value kept went back while it was not
+ * kept - another firmware moved it, or a time server set it back and a reset
+ * came before the next keep - and is put back as a lost one is. Nothing else
+ * is guessed.
  *
  * @return KODE_OK when the clock holds a value, put back or kept; KODE_DENIED
  *         when it is unknown and nothing was kept.

@@ -337,6 +337,9 @@ void kdrv_clocks_wall_note_sntp(void)
 void kdrv_clocks_wall_note_set(void)
 {
     wall_written(KDRV_CLOCKS_WALL_SET);
+    /* A person's set is kept at once; the network's waits for the next
+     * keep, because its note runs on the time client's thread. */
+    (void)kdrv_clocks_wall_keep(true);
 }
 
 /* ---- Keeping it across a power cut ----------------------------------------
@@ -405,8 +408,7 @@ kode_status_t kdrv_clocks_wall_restore(void)
 
     /* A clock that kept its supply only runs forward, and every keep writes
      * what it reads: one that reads earlier than the kept value went back
-     * while something else ran the chip, and is worth no more than a lost
-     * one. */
+     * while it was not kept, and is worth no more than a lost one. */
     if ( known && (!kept || (chip_s >= saved)) )
     {
         /* The chip kept its supply. The value is the one it held, run on:
