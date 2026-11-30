@@ -46,6 +46,8 @@ CLASS_NAME = re.compile(r"^class (\w+)$", re.M)
 INCLUDE = re.compile(r"^\s*#\s*include\b", re.M)
 KEYWORD2 = re.compile(r"^(\w+)\tKEYWORD2$", re.M)
 VARIANT = gen_layer.SDK / "arduino" / "variants" / "kodedot" / "pins_arduino.h"
+# The ESP32-P4's GPIO count, which ESP-IDF's soc/soc_caps.h gives the board's build.
+SOC_GPIO_PIN_COUNT = 55
 # The calls a sketch makes leaning on the defaults of DEFAULTS.
 DEFAULTS_SKETCH = """void setup(void)
 {
@@ -371,6 +373,9 @@ def build_sketch(case, sketch, output):
         case.skipTest("this machine has no c++")
     folder = sketch.parent
     (folder / "sdkconfig.h").write_text("", encoding="utf-8")
+    # A stand-in for ESP-IDF's soc/soc_caps.h, which the variant's pins_arduino.h includes and the host lacks.
+    (folder / "soc").mkdir(exist_ok=True)
+    (folder / "soc" / "soc_caps.h").write_text(f"#define SOC_GPIO_PIN_COUNT {SOC_GPIO_PIN_COUNT}\n", encoding="utf-8")
     # What the board's Arduino.h does: the variant's pins_arduino.h, inside extern "C", above the sketch.
     arduino_h = folder / "Arduino.h"
     arduino_h.write_text(f'extern "C" {{\n#include "{VARIANT}"\n}}\n', encoding="utf-8")
