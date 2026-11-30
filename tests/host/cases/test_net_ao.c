@@ -12305,6 +12305,149 @@ TEST_CASE("the first frame is asked for always until one goes", "[net_ao][mirror
     mirror_done();
 }
 
+/** @brief Every frame asked for is refused, one a pace, until @p span_ms have
+ *         passed; the one asked for then is not answered. */
+static void frames_refused(kode_status_t st, unsigned span_ms)
+{
+    for ( unsigned i = 0U; (span_ms / MIRROR_PACE) > i; ++i )
+    {
+        frame_answer(st, 0U, KODE_ERROR == st);
+        (void)next_frame();
+    }
+}
+
+TEST_CASE("a stream whose frames are all refused for 5 s ends: display", "[net_ao][mirror]")
+{
+    static const kode_status_t refusals[] = { KODE_ERROR, KODE_DENIED };
+
+    TEST_ASSERT_EQUAL_UINT32(5000U, KMIRROR_BLANK_MS);
+    for ( unsigned i = 0U; (sizeof(refusals) / sizeof(refusals[0])) > i; ++i )
+    {
+        mirror_to_run(MIRROR_SECS);
+        frames_refused(refusals[i], 4900U);
+        frame_answer(refusals[i], 0U, true);
+        TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());   /* 4,900 ms after the first */
+        (void)next_frame();
+        ms(20U);
+        TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());   /* a time with no answer */
+        frame_answer(refusals[i], 0U, true);
+        TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());   /* 4,990 ms */
+
+        (void)next_frame();
+        frame_answer(refusals[i], 0U, true);
+        TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+        TEST_ASSERT_TRUE(logged("mirror: http ended (display): 0 frames in 5 s"));
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_W_DISPLAY, mirror_info().why);
+        TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+        display_quiet("a stream that ended asked for a frame");
+        job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+        mirror_done();
+    }
+}
+
+TEST_CASE("a refusal 5 s after the first is the stream's last", "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    frames_refused(KODE_DENIED, 4900U);
+    ms(100U);
+    frame_answer(KODE_DENIED, 0U, false);   /* 5,000 ms after the first */
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (display)"));
+    mirror_done();
+}
+
+TEST_CASE("a frame that goes out starts the count again", "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    frames_refused(KODE_DENIED, 4000U);
+    part_whole(100U);
+    (void)next_frame();
+    frames_refused(KODE_ERROR, 4000U);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    frames_refused(KODE_DENIED, 900U);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    ms(200U);
+    frame_answer(KODE_DENIED, 0U, false);
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (display): 1 frames"));
+    mirror_done();
+}
+
+TEST_CASE("a stream's count of refusals is its own", "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    frames_refused(KODE_DENIED, 4000U);
+    frame_answer(KODE_DENIED, 0U, false);
+    mirror_order("Second", MIRROR_SECS);
+    display_drain();
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    ms(2000U);
+    job_done(KDRV_NET_JOB_FEED_OPEN, KODE_OK);
+    (void)frame_asked();
+    frame_answer(KODE_DENIED, 0U, false);
+    TEST_ASSERT_EQUAL_UINT(0U, logged_count("mirror: http ended (display)"));
+    mirror_done();
+}
+
+TEST_CASE("an unchanged glass is no refusal", "[net_ao][mirror]")
+{
+    unsigned always = 0U;
+
+    mirror_to_run(MIRROR_SECS);
+    part_whole(100U);
+    for ( unsigned i = 0U; (60000U / MIRROR_PACE) > i; ++i )
+    {
+        if ( next_frame().always )
+        {
+            always++;
+            part_whole(100U);
+        }
+        else
+        {
+            frame_answer(KODE_OK, 0U, false);
+        }
+    }
+    TEST_ASSERT_GREATER_THAN_UINT(20U, always);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+
+    /* Not even when none is lent in all that time. */
+    (void)next_frame();
+    for ( unsigned i = 0U; (10000U / MIRROR_PACE) > i; ++i )
+    {
+        frame_answer(KODE_OK, 0U, false);
+        (void)next_frame();
+    }
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    mirror_done();
+}
+
+TEST_CASE("a picture or a slow part in between is no refusal", "[net_ao][mirror]")
+{
+    /* No frame is asked for while a picture's PUT holds the worker. */
+    mirror_to_run(MIRROR_SECS);
+    part_out(100U);
+    ao_spy_drain();
+    shot_ask(SHOT_TOKEN);
+    part_done(KODE_OK, 0U);
+    TEST_ASSERT_EQUAL_INT(DISPLAY_SHOT_REQ_SIG, (int)display_take(NULL, 0U));
+    display_answer(KODE_OK, 500U);
+    loan_back_once();
+    ms(10000U);
+    display_quiet("a frame was asked for beside the picture");
+    http_reply(201U, "{\"ok\":true,\"id\":\"a\",\"seq\":1}");
+    (void)frame_asked();
+    frame_answer(KODE_DENIED, 0U, false);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+
+    /* Nor while a part is slow. */
+    (void)next_frame();
+    part_out(100U);
+    ms(10000U);
+    part_done(KODE_OK, 0U);
+    (void)frame_asked();
+    frame_answer(KODE_DENIED, 0U, false);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    mirror_done();
+}
+
 TEST_CASE("a picture ordered while the mirror runs is answered between parts",
           "[net_ao][mirror][shot]")
 {

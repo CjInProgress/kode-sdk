@@ -402,6 +402,7 @@ typedef struct {
     uint32_t ask_ms;   /**< When a frame was last asked for.                 */
     uint32_t sent_ms;  /**< When a part was last written, or it opened.      */
     uint32_t ran_ms;   /**< How long the last one ran.                       */
+    uint32_t blank_ms; /**< When the first refusal came; `blank` says it is. */
     uint32_t frames;   /**< Frames written.                                  */
     uint32_t bytes;    /**< Their JPEG bytes.                                */
     uint32_t len;      /**< The JPEG bytes of the part kdrv_net has.         */
@@ -418,6 +419,8 @@ typedef struct {
                         *   has gone out, or one was let go unsent.          */
     bool     part;     /**< kdrv_net has a part no job has written.          */
     bool     said;     /**< A frame too big was logged once already.         */
+    bool     blank;    /**< Every frame was refused since one was lent, or
+                        *   since it opened, the first at `blank_ms`.        */
 } NetMirror;
 #endif /* CONFIG_KODEOS_MIRROR_HTTP */
 
@@ -5651,10 +5654,36 @@ static void mirror_frame(Net * const me, uint32_t len)
 }
 
 /**
- * @brief AO_Display answered a frame's ask: the live stream's part, or nobody's.
+ * @brief A frame was refused: it is skipped, and the stream ends once every one
+ *        has been for KMIRROR_BLANK_MS, or with no codec to make any.
  *
- * A frame that could not be made is skipped; with no codec to make any, the
- * stream ends.
+ * Only an answer looks at the time, so a wait for one never ends the stream
+ * here.
+ */
+static void mirror_refused(Net * const me, uint8_t status)
+{
+    NetMirror * const m   = &me->mir;
+    uint32_t const    now = khal_time_ms();
+
+    if ( !m->blank )
+    {
+        m->blank    = true;
+        m->blank_ms = now;
+    }
+    if ( ((uint8_t)KODE_ERROR == status) && (!m->said) )
+    {
+        m->said = true;
+        KLOG_W(TAG, "mirror: a frame is too big for %u bytes; skipped",
+               (unsigned)KSHOT_JPEG_CAP);
+    }
+    if ( ((uint8_t)KODE_NO_RESOURCES == status) || (KMIRROR_BLANK_MS <= (now - m->blank_ms)) )
+    {
+        mirror_end(me, KMIRROR_W_DISPLAY);
+    }
+}
+
+/**
+ * @brief AO_Display answered a frame's ask: the live stream's part, or nobody's.
  */
 static void mirror_on_display(Net * const me, const DisplayFrameRspEvt *d)
 {
@@ -5669,6 +5698,7 @@ static void mirror_on_display(Net * const me, const DisplayFrameRspEvt *d)
     }
     if ( lent && ((uint8_t)MF_LIVE == frame) )
     {
+        m->blank = false;
         mirror_frame(me, d->len);
     }
     else if ( lent )
@@ -5679,19 +5709,13 @@ static void mirror_on_display(Net * const me, const DisplayFrameRspEvt *d)
     {
         /* Nobody's, and nothing was lent. */
     }
-    else if ( (uint8_t)KODE_NO_RESOURCES == d->status )
+    else if ( (uint8_t)KODE_OK != d->status )
     {
-        mirror_end(me, KMIRROR_W_DISPLAY);
-    }
-    else if ( ((uint8_t)KODE_ERROR == d->status) && (!m->said) )
-    {
-        m->said = true;
-        KLOG_W(TAG, "mirror: a frame is too big for %u bytes; skipped",
-               (unsigned)KSHOT_JPEG_CAP);
+        mirror_refused(me, d->status);
     }
     else
     {
-        /* The glass did not change, or the codec was busy. */
+        /* The glass did not change. */
     }
 }
 
@@ -5718,6 +5742,7 @@ static void mirror_opened(Net * const me, kode_status_t rc)
         m->sent_ms = m->t0_ms;
         m->first   = true;
         m->owed    = true;
+        m->blank   = false;
         m->phase   = (uint8_t)MP_RUN;
         KLOG_N(TAG, "mirror: http started (scale %u, q %u, %u s)",
                (unsigned)m->scale, (unsigned)m->quality, (unsigned)m->secs);

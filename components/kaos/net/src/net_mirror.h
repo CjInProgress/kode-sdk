@@ -35,6 +35,10 @@ extern "C" {
  *         refusal of the order, in milliseconds. */
 #define KMIRROR_REFUSE_MS     3000U
 
+/** @brief How long every frame may be refused before the stream ends, in
+ *         milliseconds. */
+#define KMIRROR_BLANK_MS      5000U
+
 /** @brief Milliseconds between two frames asked for. */
 #define KMIRROR_PACE_MS       (KMIRROR_MS_PER_S / KMIRROR_HTTP_FPS_MAX)
 
