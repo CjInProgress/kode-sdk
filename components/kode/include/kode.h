@@ -50,11 +50,12 @@ extern "C" {
  * once and does nothing, and the log says so once per boot; a call made
  * before the scheduler runs, from a global's initialiser or a constructor,
  * does the same with a line of its own, so it belongs in setup() or
- * app_main(), and until the scheduler runs this answers that text; a call
- * from an Active Object is refused, and this says why. Calls that only read are not
- * checked: this one, kode_http_status(), kode_rgb(), kode_ble_hid_ready() and
- * the event names, such as kode_event_wifi_connected(); kode_ble_hid_select()
- * keeps its choice before it checks.
+ * app_main(), and until the scheduler runs this answers a fixed text of its
+ * own that says the call came too early; a call from an Active Object is
+ * refused, and this says why. Calls that only read are not checked: this
+ * one, kode_http_status(), kode_rgb(), kode_ble_hid_ready() and the event
+ * names, such as kode_event_wifi_connected(); kode_ble_hid_select() keeps its
+ * choice before it checks.
  *
  * @return Short English text; "" when there is none. Never NULL.
  */
@@ -2955,11 +2956,11 @@ kode_widget_t kode_screen_add_button(const char *label);
 /**
  * @brief Change what a text widget says, or a value's number, printf style.
  *
- * A button's label does not change.
+ * The text is at most KODE_WIDGET_TEXT_MAX - 1 bytes, and a value's number
+ * at most KODE_VALUE_NUMBER_MAX - 1. A button's label does not change.
  *
  * @param p   A widget of the current screen.
- * @param fmt The format; the text it makes is at most KODE_WIDGET_TEXT_MAX - 1
- *            bytes, and a value's number at most KODE_VALUE_NUMBER_MAX - 1.
+ * @param fmt The format of the text.
  * @return true when the change is on its way; false with kode_error() saying
  *         why ("no such widget" for a widget of an older screen).
  */
