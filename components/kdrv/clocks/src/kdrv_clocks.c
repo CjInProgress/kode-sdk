@@ -337,8 +337,8 @@ void kdrv_clocks_wall_note_sntp(void)
 void kdrv_clocks_wall_note_set(void)
 {
     wall_written(KDRV_CLOCKS_WALL_SET);
-    /* A person's set is kept at once; the network's waits for the next
-     * keep, because its note runs on the time client's thread. */
+    /* A person's set is asked of the store at once; the network's waits for
+     * the next keep, because its note runs on the time client's thread. */
     (void)kdrv_clocks_wall_keep(true);
 }
 

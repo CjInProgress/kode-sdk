@@ -561,9 +561,9 @@ TEST_CASE("a known clock with nothing kept is taken as it is",
     TEST_ASSERT_FALSE(kdrv_clocks_wall_approx());
 }
 
-/* A person who sets the clock back is believed: the set is written to the
+/* A person who sets the clock back is believed: the set is asked of the
  * store before it returns, so a restart before any keep - a port opened
- * right after `time set` - finds it kept. */
+ * right after `time set` - finds it kept when the store took it. */
 TEST_CASE("a time set to an earlier time holds across a restart with no keep run",
           "[kdrv_clocks_wall]")
 {
