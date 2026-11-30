@@ -3232,9 +3232,10 @@ void net_test_request(void);
 /**
  * @brief Ask AO_Net to leave the Kode channel before a restart.
  *
- * AO_Boot's request. With the channel live AO_Net says "offline" and stops the
- * client cleanly (no last will); then one BOOT_NET_LEFT_SIG to AO_Boot. No new
- * session starts for the rest of the boot. A second request while one is owed is
+ * AO_Boot's request. A mirror over HTTP ends. With the channel live AO_Net says
+ * "offline" and stops the client cleanly (no last will); then, the mirror's
+ * request closed too, one BOOT_NET_LEFT_SIG to AO_Boot. No new session or mirror
+ * starts for the rest of the boot. A second request while one is owed is
  * dropped. Compiled under CONFIG_KODEOS_NET; guard the call the same way.
  */
 void net_leave_request(void);
@@ -5187,8 +5188,8 @@ void boot_radio_parked(void);
  * @brief Tell AO_Boot that AO_Net has left the Kode channel for the jump.
  *
  * AO_Net's answer to net_leave_request(), exactly once per request: the
- * client is stopped cleanly (the broker discards the last will) or there was
- * none. The jump may go on.
+ * client is stopped cleanly (the broker discards the last will) and the
+ * mirror's request closed, or there was none. The jump may go on.
  */
 void boot_net_left(void);
 

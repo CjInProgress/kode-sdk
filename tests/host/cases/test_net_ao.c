@@ -12761,4 +12761,152 @@ TEST_CASE("an answer that finds no room is lost with a warning: no assert", "[ne
     mirror_done();
     TEST_ASSERT_EQUAL_INT(ASK_CHILD_RETURNED, ended);
 }
+
+/* ---- A leave ------------------------------------------------------------- */
+
+/** @brief AO_Boot's mailbox, empty, for the answer a leave owes. */
+static void mirror_leave_ready(void)
+{
+    qf_support_give_queue(AO_Boot);
+    (void)boot_left_taken();
+}
+
+/** @brief The job out ends, and AO_Boot is not answered yet. */
+static void leave_job_done(kdrv_net_job_t type)
+{
+    job_done(type, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, boot_left_taken(), "answered before the feed was closed");
+}
+
+/** @brief The feed's close comes back: AO_Boot is answered once, and no line says more than one end. */
+static void leave_closed(void)
+{
+    job_done(KDRV_NET_JOB_FEED_CLOSE, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, boot_left_taken(), "the close answers the leave once");
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    TEST_ASSERT_EQUAL_UINT(1U, logged_count("mirror: http ended (channel): "));
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    ms(500U);
+    TEST_ASSERT_EQUAL_UINT(0U, boot_left_taken());
+}
+
+/** @brief The case is over; nothing is left in AO_Boot's mailbox. */
+static void mirror_leave_done(void)
+{
+    mirror_done();
+    (void)boot_left_taken();
+}
+
+TEST_CASE("a leave with a part out is answered once the feed is closed", "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    mirror_leave_ready();
+    part_out(100U);
+    leave_ask();
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, mirror_ended(), "the stream outlived the ask");
+    TEST_ASSERT_EQUAL_UINT(0U, boot_left_taken());
+
+    s_http_status = 0U;
+    leave_job_done(KDRV_NET_JOB_FEED_PART);
+    leave_job_done(KDRV_NET_JOB_MQTT_STOP);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_FEED_CLOSE, last_job());
+    leave_closed();
+    mirror_leave_done();
+}
+
+TEST_CASE("a leave with nothing out closes the feed, then is answered", "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    mirror_leave_ready();
+    leave_ask();
+    TEST_ASSERT_EQUAL_UINT(0U, boot_left_taken());
+    leave_job_done(KDRV_NET_JOB_MQTT_STOP);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_FEED_CLOSE, last_job());
+    leave_closed();
+    mirror_leave_done();
+}
+
+TEST_CASE("a leave just after the channel went off waits for the close that is out",
+          "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    mirror_leave_ready();
+    mirror_chan(false);
+    leave_job_done(KDRV_NET_JOB_MQTT_STOP);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_FEED_CLOSE, last_job());
+    leave_ask();
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, boot_left_taken(), "answered with the close still out");
+    leave_closed();
+    mirror_chan(true);
+    mirror_leave_done();
+}
+
+/* AO_Boot's own bound lets the board go: "a silent AO_Net does not hold the
+ * jump" (test_boot_ao.c). */
+TEST_CASE("a leave whose close never comes back says nothing, and once if it does late",
+          "[net_ao][mirror]")
+{
+    mirror_to_run(MIRROR_SECS);
+    mirror_leave_ready();
+    leave_ask();
+    leave_job_done(KDRV_NET_JOB_MQTT_STOP);
+    ms(KODE_LEAVE_NET_MS);
+    TEST_ASSERT_EQUAL_UINT(0U, boot_left_taken());
+    ms(KODE_NET_GUARD_MS);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, boot_left_taken(), "the worker still has the close");
+    leave_closed();
+    mirror_leave_done();
+}
+
+TEST_CASE("a leave with no stream is answered when the client is stopped", "[net_ao][mirror]")
+{
+    mirror_up();
+    mirror_leave_ready();
+    leave_ask();
+    TEST_ASSERT_EQUAL_UINT(0U, boot_left_taken());
+    job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT(1U, boot_left_taken());
+    TEST_ASSERT_EQUAL_UINT(0U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    TEST_ASSERT_EQUAL_UINT(0U, mirror_ended());
+    mirror_leave_done();
+}
+
+TEST_CASE("a leave ends the stream before the waiting replies go out", "[net_ao][mirror]")
+{
+    static const QEvt leave = QEVT_INITIALIZER(NET_LEAVE_REQ_SIG);
+    NetMirrorRspEvt   r;
+
+    mirror_to_run(MIRROR_SECS);
+    mirror_leave_ready();
+    s_drv_state = KDRV_MQTT_UP;
+    s_nout = 0U;
+
+    /* The frame it waits for lands between two steps of the drain. */
+    push_rows(0U, 8U * LEAVE_BURST);
+    net_dispatch(&leave);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(LEAVE_BURST, s_nout, "the drain is not under way");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, logged_count("mirror: http ended (channel): "),
+                                   "the stream outlived the ask");
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_NET_JOB_FEED_CLOSE, last_job(),
+                                  "the worker is free: the close goes with the ask");
+    frame_answer(KODE_OK, 100U, true);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, s_njob[KDRV_NET_JOB_FEED_PART], "a part took the worker");
+
+    /* A start is refused from the ask on, the replies still going out. */
+    ao_spy_drain();
+    TEST_ASSERT_TRUE(net_mirror_request(ao_spy(), "Second", 1U, MIRROR_Q, MIRROR_SECS));
+    (void)net_settle();   /* between two steps of the drain */
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_answers(&r));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KMIRROR_R_CHANNEL, r.result);
+    TEST_ASSERT_EQUAL_UINT(8U * LEAVE_BURST, s_nout);
+
+    leave_job_done(KDRV_NET_JOB_FEED_CLOSE);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_NET_JOB_MQTT_STOP, last_job());
+    job_done(KDRV_NET_JOB_MQTT_STOP, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT(1U, boot_left_taken());
+    TEST_ASSERT_EQUAL_UINT(1U, mirror_ended());
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_CLOSE]);
+    TEST_ASSERT_EQUAL_UINT(1U, s_njob[KDRV_NET_JOB_FEED_OPEN]);
+    mirror_leave_done();
+}
 #endif /* CONFIG_KODEOS_MIRROR_HTTP */

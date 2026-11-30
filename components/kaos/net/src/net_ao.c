@@ -5320,13 +5320,13 @@ static void mirror_wipe(Net * const me)
     }
 }
 
-/** @brief Whether the session can take a stream now: serving, with a valid
- *         `mirror` link and a bearer. */
+/** @brief Whether the session can take a stream now: serving and not leaving,
+ *         with a valid `mirror` link and a bearer. */
 static bool mirror_ready(const Net * const me)
 {
     bool ready = false;
 
-    if ( (NULL != me->cw) && chan_serving(me) )
+    if ( (NULL != me->cw) && chan_serving(me) && (!me->leaving) )
     {
         ready = kchan_upload_valid(me->cw->sess.mirror) && ('\0' != me->cw->jwt[0]);
     }
@@ -5839,18 +5839,19 @@ static void upload_on_wait(Net * const me)
 #endif /* CONFIG_KODEOS_CHANNEL */
 
 /* ---- Leaving for a jump --------------------------------------------------
- * AO_Boot asks once before it restarts the board. The replies already in the
- * ring go out first, CHAN_OUT_BURST a step; then the channel says "offline"
- * and stops its client, and BOOT_NET_LEFT_SIG lets the jump go on. `leaving`
+ * AO_Boot asks once before it restarts the board. The mirror ends at once. The
+ * replies already in the ring go out, CHAN_OUT_BURST a step; then the channel
+ * says "offline" and stops its client, and BOOT_NET_LEFT_SIG, once the mirror's
+ * feed is closed too, lets the jump go on. `leaving`
  * stays set for the rest of the boot, so no join starts before the reset.
  */
 
 /**
- * @brief Pay the answer a leave owes, once the stop it waits for is done.
+ * @brief Pay the answer a leave owes, once what it waits for is done.
  *
  * Called when a leave is asked and at the end of every worker outcome, so
  * the answer goes out exactly once, and only when no client is on its way
- * down (the stop in flight, or one owed to the worker).
+ * down (the stop in flight, or one owed to the worker) and no feed is open.
  *
  * @param me The AO.
  */
@@ -5860,6 +5861,9 @@ static void net_leave_settle(Net * const me)
 
 #if CONFIG_KODEOS_CHANNEL
     waiting = me->stop_pending || ((uint8_t)MQTT_STOPPING == me->phase);
+#endif
+#if CONFIG_KODEOS_CHANNEL && CONFIG_KODEOS_MIRROR_HTTP
+    waiting = waiting || me->mir.held;
 #endif
     if ( me->leave_owed && (!waiting) )
     {
@@ -5926,8 +5930,8 @@ static void net_leave_drain(Net * const me)
 #endif
 
 /**
- * @brief Leave the channel: publish the replies waiting, end the join, stop
- *        the client, answer AO_Boot.
+ * @brief Leave the channel: end the mirror, publish the replies waiting, end
+ *        the join, stop the client, answer AO_Boot.
  *
  * A second ask while the first one's answer is owed is logged and dropped;
  * one asked after the answer is answered again at once.
@@ -5943,6 +5947,9 @@ static void net_leave(Net * const me)
     }
     me->leaving    = true;
     me->leave_owed = true;
+#if CONFIG_KODEOS_CHANNEL && CONFIG_KODEOS_MIRROR_HTTP
+    mirror_end(me, KMIRROR_W_CHANNEL);   /* no part takes the worker from here on */
+#endif
 #if CONFIG_KODEOS_CHANNEL
     if ( chan_active(me) && chan_out_ready(me) && kchan_out_pending() )
     {
@@ -7918,6 +7925,9 @@ static QState Net_root(Net * const me, QEvt const * const e)
         }
         case NET_LEAVE_REQ_SIG: {
             net_leave(me);
+#if CONFIG_KODEOS_CHANNEL && CONFIG_KODEOS_MIRROR_HTTP
+            upload_kick(me);   /* with the worker free, the feed's close goes now */
+#endif
             status = Q_HANDLED();
             break;
         }
