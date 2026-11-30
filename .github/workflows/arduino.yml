@@ -17,7 +17,9 @@ name: arduino
 # arduino/tools/make_package.py, and the package proved by installing it from
 # its own index and compiling three things against it: every example of the
 # library, every sketch of arduino/tests/sketches/, and a sketch that calls
-# every method of the Kode layer. The three
+# every method of the Kode layer; then the commands of Upload, Upload Using
+# Programmer and Burn Bootloader, printed and not run, checked to keep off
+# kodeOS. The three
 # files are the artifact `arduino-package`, which release.yml attaches to the
 # release whose tag it passes.
 #
@@ -304,6 +306,52 @@ jobs:
           done
           if [ -n "$failed" ]; then
             echo "::error::these do not build against the package:$failed" >&2
+            exit 1
+          fi
+
+      # The esptool command of the three menu actions that write to the board,
+      # as arduino-cli would run them for the installed package: Upload and
+      # Upload Using Programmer write the sketch at 0x1A00000, kodeOS's mailbox,
+      # and nothing else, and Burn Bootloader neither erases nor writes. The
+      # port is a name only and the .bin is empty: --dry-run prints the command
+      # and runs nothing. --dry-run is a flag arduino-cli hides from its help;
+      # this step holds for the version pinned above, and is tried again when
+      # that pin moves.
+      - name: The menu actions that reach the board
+        run: |
+          set -euo pipefail
+          dry="$RUNNER_TEMP/dry-run"
+          mkdir -p "$dry/Probe" "$dry/bin"
+          printf 'void setup() {}\nvoid loop() {}\n' > "$dry/Probe/Probe.ino"
+          : > "$dry/bin/Probe.ino.bin"
+          board=(--fqbn kode:esp32:kodedot -p /dev/ttyDRYRUN)
+          failed=""
+          # The esptool command each action would run, from arduino-cli's verbose output.
+          for action in upload upload-programmer burn-bootloader; do
+            case "$action" in
+              upload) out="$(arduino-cli upload "${board[@]}" --input-dir "$dry/bin" --dry-run -v "$dry/Probe")" ;;
+              upload-programmer) out="$(arduino-cli upload "${board[@]}" -P esptool --input-dir "$dry/bin" --dry-run -v "$dry/Probe")" ;;
+              burn-bootloader) out="$(arduino-cli burn-bootloader "${board[@]}" -P esptool --dry-run -v)" ;;
+            esac
+            line="$(grep -F -- '--chip esp32p4' <<< "$out" || true)"
+            echo "$action: $line"
+            if [ -z "$line" ]; then
+              failed="$failed $action(no-esptool-line)"
+              continue
+            fi
+            if [ "burn-bootloader" = "$action" ]; then
+              if grep -qE 'erase-flash|write-flash' <<< "$line"; then
+                failed="$failed $action"
+              fi
+            else
+              addresses="$(grep -oE '(^| )0x[0-9A-Fa-f]+( |$)' <<< "$line" | tr -d ' ' | tr '\n' ' ')"
+              if grep -q 'erase-flash' <<< "$line" || [ "0x1A00000 " != "$addresses" ]; then
+                failed="$failed $action"
+              fi
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::these menu actions would write outside kodeOS's mailbox or erase the chip:$failed" >&2
             exit 1
           fi
 

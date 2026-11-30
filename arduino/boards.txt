@@ -2,9 +2,9 @@ menu.DebugLevel=Core Debug Level
 
 # Kode Dot (ESP32-P4) running kodeOS, with the Kode SDK in its libraries.
 # Upload writes the sketch, and nothing else, into kodeOS's mailbox at
-# 0x1A00000; kodeOS installs it as an app and runs it in place. Tools -> Burn
-# Bootloader erases the whole device, kodeOS included: do not use it on this
-# board.
+# 0x1A00000; kodeOS installs it as an app and runs it in place. Upload Using
+# Programmer does the same, and Tools -> Burn Bootloader reads the board's MAC
+# and writes nothing (the two esptool lines after the debug settings).
 kodedot.name=Kode Dot (SDK)
 
 kodedot.bootloader.tool=esptool_py
@@ -70,6 +70,15 @@ kodedot.debug.additional_config=debug_config.kodedot
 kodedot.debug.server.openocd.scripts.1={build.variant.path}/kodedot-debug.cfg
 # No ESP32-P4 SVD ships with the core: an empty path keeps the IDE from reporting it missing.
 kodedot.debug.svd_file=
+
+# The platform's own esptool recipes erase the whole chip (Burn Bootloader)
+# and write the sketch at 0x10000 (Upload Using Programmer), over kodeOS's
+# NVS, otadata and rescue slot. A board's tools.* lines take the
+# place of the platform's: here Burn Bootloader reads the MAC and changes
+# nothing, and Upload Using Programmer writes the sketch into the mailbox at
+# {build.flash_offset}, as Upload does.
+kodedot.tools.esptool_py.erase.pattern_args=--chip {build.mcu} --port "{serial.port}" --baud {upload.speed} --before default-reset --after hard-reset read-mac
+kodedot.tools.esptool_py.program.pattern_args=--chip {build.mcu} --port "{serial.port}" --baud {upload.speed} {upload.flags} --before default-reset --after hard-reset write-flash --flash-mode {build.flash_mode} --flash-freq {build.flash_freq} --flash-size {build.flash_size} {build.flash_offset} "{build.path}/{build.project_name}.bin"
 
 kodedot.menu.DebugLevel.none=None
 kodedot.menu.DebugLevel.none.build.code_debug=0
