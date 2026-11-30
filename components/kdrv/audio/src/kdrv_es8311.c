@@ -5,6 +5,7 @@
  */
 #include "kdrv_es8311.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -768,6 +769,12 @@ kode_status_t kdrv_es8311_stream_reset(void)
     return KODE_OK;
 }
 
+/** @brief Ticks as milliseconds. */
+static uint32_t ticks_ms(TickType_t ticks)
+{
+    return (uint32_t)pdTICKS_TO_MS(ticks);
+}
+
 kode_status_t kdrv_es8311_stream_write(uint32_t id, const int16_t *frames, size_t n,
                                        uint8_t channels, uint32_t ms,
                                        size_t *taken)
@@ -818,8 +825,7 @@ kode_status_t kdrv_es8311_stream_write(uint32_t id, const int16_t *frames, size_
         }
         /* The ring is full. The job gives this semaphore every time it takes
          * a block, so the wait ends as soon as there is room for one. */
-        (void)khal_sem_wait_timeout(s_stream_room,
-                                    (uint32_t)pdTICKS_TO_MS(limit - spent));
+        (void)khal_sem_wait_timeout(s_stream_room, ticks_ms(limit - spent));
     }
     if ( NULL != taken )
     {
@@ -858,6 +864,147 @@ uint32_t kdrv_es8311_stream_idle_ms(void)
     uint32_t const fed = s_stream_fed_ms;
 
     return khal_time_ms() - fed;
+}
+
+/* ---- The microphone's reader ------------------------------------------------ */
+
+static kring_t     s_mic;           /**< The microphone's frames on their way.     */
+static khal_sem_t  s_mic_data;      /**< Given each time the job puts a block in.  */
+static volatile bool s_mic_on;      /**< The recording runs: reset to end.         */
+/** @brief Why the recording ended, once s_mic_on is off and its ring is empty. */
+static volatile kode_status_t s_mic_why;
+/** @brief The number of the recording last opened; 0 before the first. */
+static atomic_uint s_mic_serial;
+/** @brief Readers between reading s_mic_serial and the end of their take. */
+static atomic_uint s_mic_takers;
+
+kode_status_t kdrv_es8311_mic_reset(void)
+{
+    static int16_t *s_mic_buf;   /* the ring's storage; NULL until first opened */
+    unsigned int    serial;
+
+    if ( NULL == s_mic_buf )
+    {
+        /* cppcheck-suppress misra-c2012-11.5 ; the allocator returns void *; the block is aligned for samples */
+        s_mic_buf = (int16_t *)khal_alloc_psram(
+            64U, (size_t)KDRV_ES8311_MIC_FRAMES * sizeof(int16_t));
+        if ( NULL == s_mic_buf )
+        {
+            KLOG_E(TAG, "no PSRAM for the microphone's ring");
+            return KODE_NO_RESOURCES;
+        }
+    }
+    if ( NULL == s_mic_data )
+    {
+        s_mic_data = khal_sem_create();
+        if ( NULL == s_mic_data )
+        {
+            return KODE_NO_RESOURCES;
+        }
+    }
+    /* The number first, then the takers: a reader of the recording before
+     * that is not counted yet reads the new number and takes nothing. */
+    serial = atomic_load(&s_mic_serial) + 1U;
+    if ( 0U == serial )
+    {
+        serial = 1U;   /* 0 is "no recording" */
+    }
+    atomic_store(&s_mic_serial, serial);
+    if ( 0U != atomic_load(&s_mic_takers) )
+    {
+        return KODE_DENIED;
+    }
+    kring_init(&s_mic, s_mic_buf, (uint32_t)KDRV_ES8311_MIC_FRAMES);
+    s_mic_why    = KODE_DENIED;
+    s_record_end = false;
+    s_mic_on     = true;
+    return KODE_OK;
+}
+
+kode_status_t kdrv_es8311_mic_read(uint32_t id, int16_t *frames, size_t n, uint32_t ms,
+                                   size_t *got)
+{
+    size_t           done  = 0U;
+    kode_status_t    rc    = KODE_DENIED;
+    bool             over  = (NULL == frames) || (0U == id);
+    TickType_t const start = xTaskGetTickCount();
+    TickType_t const limit = pdMS_TO_TICKS(ms);
+
+    while ( !over )
+    {
+        TickType_t spent;
+        kode_status_t why = KODE_DENIED;   /* what ended it, if it has */
+        /* Whether it runs is read before the take: a last block and the end
+         * landing between the two would otherwise lose that block. */
+        bool const on = s_mic_on;
+
+        /* cppcheck-suppress misra-c2012-17.3 ; <stdatomic.h>'s generic, which cppcheck does not see declared */
+        (void)atomic_fetch_add(&s_mic_takers, 1U);
+        if ( atomic_load(&s_mic_serial) != id )
+        {
+            rc   = KODE_ERROR;
+            over = true;
+        }
+        else
+        {
+            done += kring_take(&s_mic, &frames[done], (uint32_t)(n - done));
+            why   = s_mic_why;
+        }
+        /* cppcheck-suppress misra-c2012-17.3 ; <stdatomic.h>'s generic, which cppcheck does not see declared */
+        (void)atomic_fetch_sub(&s_mic_takers, 1U);
+
+        spent = xTaskGetTickCount() - start;
+        if ( over )
+        {
+            /* Another recording has taken its place. */
+        }
+        else if ( done >= n )
+        {
+            rc   = KODE_OK;
+            over = true;
+        }
+        else if ( !on )
+        {
+            rc   = why;
+            over = true;
+        }
+        else if ( spent >= limit )
+        {
+            rc   = KODE_TIMEOUT;
+            over = true;
+        }
+        else
+        {
+            /* The job gives this semaphore every time it puts a block in, and
+             * when the recording ends. */
+            (void)khal_sem_wait_timeout(s_mic_data, ticks_ms(limit - spent));
+        }
+    }
+    if ( NULL != got )
+    {
+        *got = done;
+    }
+    return rc;
+}
+
+void kdrv_es8311_mic_end(void)
+{
+    s_record_end = true;
+    s_mic_on     = false;
+    if ( NULL != s_mic_data )
+    {
+        khal_sem_signal(s_mic_data);
+    }
+}
+
+uint32_t kdrv_es8311_mic_id(void)
+{
+    return (uint32_t)atomic_load(&s_mic_serial);
+}
+
+bool kdrv_es8311_mic_on(uint32_t id)
+{
+    return s_mic_on && (0U != id) && (atomic_load(&s_mic_serial) == id);
 }
 
 /* ---- The jobs, all of which run on the owner's worker --------------------- */
@@ -1522,6 +1669,54 @@ static kode_status_t do_record(const kdrv_es8311_req_t *req)
 }
 
 /**
+ * @brief Put what the microphone hears into the reader's ring until it ends.
+ *
+ * One block per pass, as RECORD reads them. A ring with no room for a whole
+ * block ends the recording: what went in before has no hole, and the reader is
+ * told why it stops there. However it ends, the reader is let go.
+ *
+ * @return KODE_OK when it was ended, KODE_NO_RESOURCES when the ring ran full,
+ *         KODE_DENIED when closed, KODE_IO_ERROR when refused.
+ */
+static kode_status_t do_mic(void)
+{
+    uint32_t      moved = 0U;
+    kode_status_t rc    = KODE_DENIED;
+
+    (void)memset(&s_result, 0, sizeof(s_result));
+    if ( s_open )
+    {
+        tx_silence();
+        rc = skip_fresh_rx();
+    }
+    while ( (KODE_OK == rc) && !s_record_end )
+    {
+        rc = block_exchange();
+        if ( KODE_OK == rc )
+        {
+            size_t put;
+
+            rx_left();
+            put    = kring_put(&s_mic, s_mono, (size_t)KTONE_BLOCK_FRAMES, 1U);
+            moved += (uint32_t)put;
+            if ( (size_t)KTONE_BLOCK_FRAMES > put )
+            {
+                rc = KODE_NO_RESOURCES;
+            }
+            khal_sem_signal(s_mic_data);
+        }
+    }
+    s_result.frames = moved;
+    if ( KODE_OK != rc )
+    {
+        s_mic_why = rc;
+    }
+    s_mic_on = false;
+    khal_sem_signal(s_mic_data);
+    return rc;
+}
+
+/**
  * @brief Play the stream's ring until its writer is done with it.
  *
  * One block per pass, as PLAY writes them: whatever the ring holds, up to a
@@ -1631,6 +1826,9 @@ kode_status_t kdrv_es8311_run(const kdrv_es8311_req_t *req)
             break;
         case KDRV_ES8311_JOB_STREAM:
             rc = do_stream();
+            break;
+        case KDRV_ES8311_JOB_MIC:
+            rc = do_mic();
             break;
         default:
             KLOG_E(TAG, "job %d is not one of ours", (int)req->type);

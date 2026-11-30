@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /**
  * @file kring.h
- * @brief The stream's ring: mono frames from one writer to one reader.
+ * @brief A ring of frames: mono, from one writer to one reader.
  */
 #ifndef KRING_H_
 #define KRING_H_

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /**
  * @file kring.c
- * @brief The stream's ring: one writer and one reader, so no lock.
+ * @brief A ring of frames: one writer and one reader, so no lock.
  */
 #include "kring.h"
 
