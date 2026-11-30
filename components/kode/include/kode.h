@@ -858,7 +858,7 @@ kode_mag_t kode_mag_read(void);
  * first three wait as the reads above do; kode_mag_calibrate() is in the
  * kode_screen component, as it needs the glass. */
 
-#define KODE_MAG_CALIBRATE_MS  30000U  /**< The longest kode_mag_calibrate() asks the user to turn the Dot. */
+#define KODE_MAG_CALIBRATE_MS  60000U  /**< The longest kode_mag_calibrate() asks the user to turn the Dot. */
 
 /**
  * @brief The direction the Dot's top points, from the field and the accelerometer.
