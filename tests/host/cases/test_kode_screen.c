@@ -1887,7 +1887,7 @@ TEST_CASE("an image or a PNG drawn with no path is refused", "[kode_image]")
 #define SWEEP_READS     5U       /**< Readings of a ramp: 0 to 400 mG.                     */
 #define FULL_READS      6U       /**< Readings of the full sweep: the sphere's six poles.  */
 #define FULL_RADIUS_MG  200      /**< The full sweep's sphere: its radius, mG.             */
-#define SWEEP_TIME_READS 600U    /**< Readings that fit in the 30 s at 50 ms each.         */
+#define SWEEP_TIME_READS 1200U   /**< Readings that fit in the 60 s at 50 ms each.         */
 #define SWEEP_FAIL_AT   3U       /**< The reading the failing script gives up at.          */
 #define SWEEP_FAR_MG    19800    /**< How far the too-strong script moves the full sweep on x, mG. */
 #define SWEEP_SLACK     2U       /**< Readings the clock may add to a count.               */
@@ -1895,6 +1895,7 @@ TEST_CASE("an image or a PNG drawn with no path is refused", "[kode_image]")
 #define GROWS_AT        26U      /**< The reading the growing script finds a far one at: a second settled. */
 #define GROWS_MG        301      /**< How far past the poles that reading is on x, mG.     */
 #define DRIFT_READS     2U       /**< Readings the drifting script's sphere takes to grow 1 mG. */
+#define SLOW_READS      160U     /**< Readings the slow script stays on each pole: 8 s.    */
 #define FULL_SHOWN      22U      /**< What the sheet shows of a full sweep: 0, 49 and 80 to 99. */
 #define FULL_SPANS_PCT  80       /**< What it shows once the full sweep's spans agree.     */
 #define BAND_SHOWN      50       /**< What it shows of the band: z spans half what x and y do. */
@@ -1916,6 +1917,9 @@ TEST_CASE("an image or a PNG drawn with no path is refused", "[kode_image]")
 
 /** @brief Readings of a full sweep that then holds still until it has settled. */
 #define SWEEP_SETTLED_READS (FULL_READS + (KODE_COMPASS_SETTLE_MS / KODE_COMPASS_STEP_MS))
+
+/** @brief The same for the slow sweep: up to the first one on its last pole, then still. */
+#define SLOW_SETTLED_READS ((((FULL_READS - 1U) * SLOW_READS) + 1U) + (KODE_COMPASS_SETTLE_MS / KODE_COMPASS_STEP_MS))
 
 #define FIELD_MG        450.0    /**< The synthetic Earth field, mG: Madrid's.             */
 #define FIELD_OFF_X     150      /**< Its hard-iron offset on x, mG.                       */
@@ -1955,7 +1959,8 @@ typedef enum {
     SCRIPT_LATE,       /**< That cone until it has settled, then the whole sphere. */
     SCRIPT_STRAY,      /**< The sphere, with one reading of the offset alone.    */
     SCRIPT_GROWS,      /**< The full sweep, then one far reading on x, and holds. */
-    SCRIPT_DRIFT       /**< The six poles over and over, of a sphere that never stops growing. */
+    SCRIPT_DRIFT,      /**< The six poles over and over, of a sphere that never stops growing. */
+    SCRIPT_SLOW        /**< The full sweep, SLOW_READS readings on each pole: the last one at 40 s. */
 } script_t;
 
 static script_t            s_script;         /**< The case's script.                    */
@@ -2071,13 +2076,17 @@ static bool script_read(int32_t mg[KDRV_QMC5883P_AXES])
         field_read(at, false, mg);
     }
     else if ( (SCRIPT_FULL == s_script) || (SCRIPT_FAR == s_script) || (SCRIPT_GROWS == s_script)
-             || (SCRIPT_DRIFT == s_script) )
+             || (SCRIPT_DRIFT == s_script) || (SCRIPT_SLOW == s_script) )
     {
         /* +x, -x, +y, -y, +z, -z about (200, -200, 200); a sweep that is over keeps its last reading */
         static const int32_t centre[KDRV_QMC5883P_AXES] = { FULL_RADIUS_MG, -FULL_RADIUS_MG, FULL_RADIUS_MG };
         uint32_t             pole   = at;
         int32_t              radius = FULL_RADIUS_MG;
 
+        if ( SCRIPT_SLOW == s_script )
+        {
+            pole = at / SLOW_READS;
+        }
         if ( SCRIPT_DRIFT == s_script )
         {
             pole   = at % FULL_READS;
@@ -2273,6 +2282,19 @@ TEST_CASE("a full sweep stores the fit once it has settled and shows its progres
     }
     sheet_is(FULL_SHOWN, SAYS_DONE, 100);
     sheet_is(FULL_SHOWN + 1U, "", 0);
+}
+
+TEST_CASE("a sweep that takes 40 s to cover every direction is stored", "[kode_compass]")
+{
+    compass_case(SCRIPT_SLOW);
+
+    TEST_ASSERT_TRUE(compass_run());
+    TEST_ASSERT_EQUAL_STRING("", kode_error());
+    TEST_ASSERT_UINT32_WITHIN(SWEEP_SLACK, SLOW_SETTLED_READS, s_reads);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_stores);
+    sheet_wait();
+    sheet_climbs();
+    sheet_ends(SAYS_DONE);
 }
 
 TEST_CASE("the calibration's progress does not fall when one axis outgrows the others", "[kode_compass]")
