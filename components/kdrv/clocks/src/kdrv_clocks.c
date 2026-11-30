@@ -398,8 +398,9 @@ kode_status_t kdrv_clocks_wall_restore(void)
     uint64_t saved = 0U;
     kode_status_t rc = KODE_OK;
     bool const known = khal_time_wall_known();
-    bool const kept  = wall_saved(&saved)
-                       && ((uint64_t)KODE_CLOCK_KNOWN_AFTER_S < saved);
+    /* The store holds a value worth putting back. */
+    bool const have_saved = wall_saved(&saved)
+                            && ((uint64_t)KODE_CLOCK_KNOWN_AFTER_S < saved);
     uint64_t const chip_s = khal_time_wall_us() / US_PER_S;
 
     s_wall_kept   = false;
@@ -409,7 +410,7 @@ kode_status_t kdrv_clocks_wall_restore(void)
     /* A clock that kept its supply only runs forward, and every keep writes
      * what it reads: one that reads earlier than the kept value went back
      * while it was not kept, and is worth no more than a lost one. */
-    if ( known && (!kept || (chip_s >= saved)) )
+    if ( known && (!have_saved || (chip_s >= saved)) )
     {
         /* The chip kept its supply. The value is the one it held, run on:
          * a restored one still, if that is what NVS says it was. */
@@ -419,15 +420,20 @@ kode_status_t kdrv_clocks_wall_restore(void)
             s_wall_src = KDRV_CLOCKS_WALL_SAVED;
         }
     }
-    else if ( kept )
+    else if ( have_saved )
     {
         char iso[ISO_LEN];
         char back[ISO_LEN];
-        bool went_back = false;
+        bool const went_back = known;
 
-        if ( known )
+        if ( went_back )
         {
-            went_back = (kdrv_clocks_wall_iso(back, sizeof(back)) == KODE_OK);
+            if ( kdrv_clocks_wall_iso(back, sizeof(back)) != KODE_OK )
+            {
+                /* The line still goes out, with no time to name. */
+                back[0] = '-';
+                back[1] = '\0';
+            }
         }
         khal_time_wall_set(saved * US_PER_S);
         s_wall_src = KDRV_CLOCKS_WALL_SAVED;

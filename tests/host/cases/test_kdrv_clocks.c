@@ -561,9 +561,9 @@ TEST_CASE("a known clock with nothing kept is taken as it is",
     TEST_ASSERT_FALSE(kdrv_clocks_wall_approx());
 }
 
-/* A person who sets the clock back is believed: the set is on the store
- * before anything can reset the chip, so a restart before any keep - a port
- * opened right after `time set` - finds it kept. */
+/* A person who sets the clock back is believed: the set is written to the
+ * store before it returns, so a restart before any keep - a port opened
+ * right after `time set` - finds it kept. */
 TEST_CASE("a time set to an earlier time holds across a restart with no keep run",
           "[kdrv_clocks_wall]")
 {
@@ -583,6 +583,20 @@ TEST_CASE("a time set to an earlier time holds across a restart with no keep run
     TEST_ASSERT_TRUE(khal_time_wall_us() == ((T0_S - 4395U) * 1000000ULL));
     TEST_ASSERT_EQUAL(KDRV_CLOCKS_WALL_RTC, kdrv_clocks_wall_source());
     TEST_ASSERT_FALSE(kdrv_clocks_wall_approx());
+}
+
+TEST_CASE("a set on a restored clock clears the approximate mark with no keep run",
+          "[kdrv_clocks_wall]")
+{
+    wall_boot(0U);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_nvs_set_u64("kclock", "wall", T0_S));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_clocks_wall_restore());
+    TEST_ASSERT_EQUAL_UINT8(1U, kept_approx());
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+                          kdrv_clocks_wall_set_iso("2026-09-21T13:00:00Z"));
+    TEST_ASSERT_FALSE(kdrv_clocks_wall_approx());
+    TEST_ASSERT_EQUAL_UINT8(0U, kept_approx());
 }
 
 TEST_CASE("a kept value under the threshold is refused", "[kdrv_clocks_wall]")

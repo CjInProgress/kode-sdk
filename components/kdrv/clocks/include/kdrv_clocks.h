@@ -161,7 +161,9 @@ bool kdrv_clocks_wall_known(void);
  * fractional seconds, no day a month does not have (a 29th of February needs
  * a leap year) and no year past KDRV_CLOCKS_WALL_YEAR_MAX. A timestamp earlier
  * than the board's own threshold is refused as a typo rather than stored as a
- * date that would then read as never set.
+ * date that would then read as never set. A value it accepts is written to NVS
+ * before it returns (kdrv_clocks_wall_note_set()): a flash write in the
+ * caller's step.
  *
  * @param[in] iso The timestamp. NULL is refused.
  * @return KODE_OK, or KODE_DENIED with the clock untouched.
@@ -223,8 +225,8 @@ void kdrv_clocks_wall_note_sntp(void);
  * @brief Record that a person just set the current value, tell the hook, and
  *        keep it in NVS at once.
  *
- * The keep is kdrv_clocks_wall_keep(true), so the value and the approximate
- * mark are on the store before anything can reset the chip. Called from the
+ * The keep is kdrv_clocks_wall_keep(true): the value, and the approximate
+ * mark cleared, are written to NVS before it returns. Called from the
  * console's `time set` (AO_Console) through kdrv_clocks_wall_set_iso().
  */
 void kdrv_clocks_wall_note_set(void);
@@ -254,7 +256,12 @@ kode_status_t kdrv_clocks_wall_restore(void);
  * jump of KDRV_CLOCKS_WALL_JUMP_S, or when @p force. An unknown clock is
  * never written. A write that fails waits for the next period.
  *
- * @param force Write now, whatever the schedule: the supply is going.
+ * Its callers - AO_Power's poll, AO_Boot's restart, a person's set through
+ * AO_Console - may overlap, and nothing guards its state: a keep that read the
+ * time before a set can write the old value after it. The next poll writes
+ * the clock again, which undoes what an overlap did.
+ *
+ * @param force Write now, whatever the schedule.
  * @return true when the clock was written.
  */
 bool kdrv_clocks_wall_keep(bool force);
