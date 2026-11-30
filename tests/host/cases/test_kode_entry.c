@@ -604,6 +604,32 @@ TEST_CASE("once the scheduler runs a call enters as before and says nothing", "[
     TEST_ASSERT_EQUAL_UINT32(0U, count_of(out, EARLY_LINE));
 }
 
+/** @brief What kode_error() answers before the scheduler runs. */
+#define EARLY_ERROR "a kode.h call before the scheduler runs was refused; make it from setup() or app_main()"
+
+TEST_CASE("before the scheduler runs kode_error says why and no task slot is touched",
+          "[kode_entry]")
+{
+    static char why[KODE_ERROR_MAX];
+
+    kode_err_set("the task's own error");
+    fake_scheduler_started_set(false);
+    const uint32_t reads = fake_task_slot_reads();
+    const uint32_t owned = fake_task_slot_owned();
+    text_copy(why, kode_error());
+    /* A refused call's caller may set an error of its own next. */
+    kode_err_set("written before the scheduler");
+    const uint32_t reads_after = fake_task_slot_reads();
+    const uint32_t owned_after = fake_task_slot_owned();
+    fake_scheduler_started_set(true);
+
+    TEST_ASSERT_EQUAL_STRING(EARLY_ERROR, why);
+    TEST_ASSERT_EQUAL_UINT32(reads, reads_after);
+    TEST_ASSERT_EQUAL_UINT32(owned, owned_after);
+    /* The task's own error is as it was. */
+    TEST_ASSERT_EQUAL_STRING("the task's own error", kode_error());
+}
+
 TEST_CASE("kode_has_prefix matches the start of a text in any case", "[kode_entry]")
 {
     TEST_ASSERT_TRUE(kode_has_prefix("mqtt://broker", "mqtt://"));

@@ -308,6 +308,9 @@ bool fake_task_slot_wait_ended(uint32_t ms);
 /** @brief How many times a task gave its slot an owner since the reset. */
 uint32_t fake_task_slot_owned(void);
 
+/** @brief How many times any task read its slot since the reset. */
+uint32_t fake_task_slot_reads(void);
+
 /**
  * @brief Make khal_task_stack_in_psram() answer @p on, for every task, until
  *        the next fakes_reset().

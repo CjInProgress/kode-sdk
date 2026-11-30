@@ -24,6 +24,7 @@
  * khal_task_slot_set_owned() below. Up here with what fake_system_reset()
  * clears. */
 static atomic_uint           s_slot_owned;           /**< Slots given an owner since the reset. */
+static atomic_uint           s_slot_reads;           /**< khal_task_slot_get() calls since the reset. */
 static _Atomic(void *)       s_slot_watched;         /**< The pointer fake_task_slot_watch() follows. */
 static atomic_uint           s_slot_watch_frees;     /**< khal_free() calls with it. */
 static SemaphoreHandle_t     s_slot_ended;           /**< Given once its owner has run. */
@@ -126,6 +127,7 @@ void fake_system_reset(void)
     s_psram_held           = 0U;
     s_psram_largest        = PSRAM_LARGEST_DEFAULT;
     atomic_store(&s_slot_owned, 0U);
+    atomic_store(&s_slot_reads, 0U);
     fake_task_slot_watch(NULL);
 }
 
@@ -469,8 +471,14 @@ void *khal_task_self(void)
     return (void *)xTaskGetCurrentTaskHandle();
 }
 
+uint32_t fake_task_slot_reads(void)
+{
+    return (uint32_t)atomic_load(&s_slot_reads);
+}
+
 void *khal_task_slot_get(void)
 {
+    (void)atomic_fetch_add(&s_slot_reads, 1U);
     return pvTaskGetThreadLocalStoragePointer(NULL, (BaseType_t)KHAL_TASK_SLOT_INDEX);
 }
 

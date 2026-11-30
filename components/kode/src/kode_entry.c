@@ -56,6 +56,10 @@ KAOS_WEAK void kode_tag_state_free(struct kode_tag_state *s);
 /** @brief What kode_error() answers when the task has no text. */
 static const char s_no_error[] = "";
 
+/** @brief What kode_error() answers before the scheduler runs, when there is no task. */
+static const char s_early_error[] =
+    "a kode.h call before the scheduler runs was refused; make it from setup() or app_main()";
+
 _Static_assert((size_t)KODE_NAME_KINDS <= (sizeof(uint32_t) * (size_t)CHAR_BIT),
                "one bit per kind of name fits kode_name_warned");
 
@@ -97,17 +101,27 @@ static void kode_task_free(void *p)
     }
 }
 
+/* Before the scheduler runs there is no task, and so no slot to read or
+ * write: the task's state is NULL, and every caller already treats NULL as
+ * no state. */
+
 kode_task_t *kode_task_get(void)
 {
-    /* cppcheck-suppress misra-c2012-11.5 ; the slot holds the kode_task_t kode_task_ensure() put there */
-    return (kode_task_t *)khal_task_slot_get();
+    kode_task_t *task = NULL;
+
+    if ( khal_scheduler_started() )
+    {
+        /* cppcheck-suppress misra-c2012-11.5 ; the slot holds the kode_task_t kode_task_ensure() put there */
+        task = (kode_task_t *)khal_task_slot_get();
+    }
+    return task;
 }
 
 kode_task_t *kode_task_ensure(void)
 {
     kode_task_t *task = kode_task_get();
 
-    if ( NULL == task )
+    if ( (NULL == task) && khal_scheduler_started() )
     {
         /* cppcheck-suppress misra-c2012-11.5 ; the allocator returns void *; the block is a kode_task_t */
         task = (kode_task_t *)khal_alloc_psram(sizeof(void *), sizeof(*task));
@@ -123,12 +137,21 @@ kode_task_t *kode_task_ensure(void)
 const char *kode_error(void)
 {
     const kode_task_t *const task = kode_task_get();
+    const char              *text = s_no_error;
 
-    if ( (NULL == task) || !task->failed )
+    if ( !khal_scheduler_started() )
     {
-        return s_no_error;
+        text = s_early_error;
     }
-    return task->error;
+    else if ( (NULL != task) && task->failed )
+    {
+        text = task->error;
+    }
+    else
+    {
+        /* No failure to tell. */
+    }
+    return text;
 }
 
 /**
