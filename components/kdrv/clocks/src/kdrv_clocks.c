@@ -397,6 +397,7 @@ kode_status_t kdrv_clocks_wall_restore(void)
     bool const known = khal_time_wall_known();
     bool const kept  = wall_saved(&saved)
                        && ((uint64_t)KODE_CLOCK_KNOWN_AFTER_S < saved);
+    uint64_t const chip_s = khal_time_wall_us() / US_PER_S;
 
     s_wall_kept   = false;
     s_wall_marked = (khal_nvs_get_u8(WALL_NVS_NS, WALL_NVS_KEY_APPROX, &mark)
@@ -406,7 +407,7 @@ kode_status_t kdrv_clocks_wall_restore(void)
      * what it reads: one that reads earlier than the kept value went back
      * while something else ran the chip, and is worth no more than a lost
      * one. */
-    if ( known && (!kept || ((khal_time_wall_us() / US_PER_S) >= saved)) )
+    if ( known && (!kept || (chip_s >= saved)) )
     {
         /* The chip kept its supply. The value is the one it held, run on:
          * a restored one still, if that is what NVS says it was. */
