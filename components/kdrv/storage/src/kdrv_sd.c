@@ -26,6 +26,9 @@ static khal_sdmmc_card_t s_snap;
 /** @brief Whether SD_PWR has been driven and waited out since boot. */
 static bool s_powered;
 
+/** @brief Whether SD_PWR was made an output this boot and is still as it was left. */
+static bool s_output;
+
 /** @brief Whether the card's supply has been cut and nothing has powered it since. */
 static bool     s_cut;
 static uint32_t s_cut_ms;   /**< When it was, khal_time_ms(). */
@@ -448,6 +451,31 @@ bool kdrv_sd_mounted_everyday(void)
 }
 
 /**
+ * @brief Cut the card's supply or give it: SD_PWR low turns Q1 on.
+ *
+ * The pin is made an output once a boot and takes its level alone after that:
+ * ESP-IDF warns of a conflict on a pin made an output again.
+ *
+ * @param cut true for no supply.
+ * @return KODE_OK; what the seam said of a pin that would not be driven.
+ */
+static kode_status_t supply(bool cut)
+{
+    kode_status_t rc;
+
+    if ( s_output )
+    {
+        rc = khal_gpio_write((uint8_t)KBSP_PIN_SD_PWR, cut);
+    }
+    else
+    {
+        rc       = khal_gpio_output((uint8_t)KBSP_PIN_SD_PWR, cut);
+        s_output = (KODE_OK == rc);
+    }
+    return rc;
+}
+
+/**
  * @brief Drive SD_PWR low, the card's supply, and wait out the rail after it
  *        was off.
  *
@@ -475,7 +503,11 @@ static void card_power(void)
         }
         s_cut = false;
     }
-    if ( khal_gpio_output((uint8_t)KBSP_PIN_SD_PWR, false) != KODE_OK )
+    if ( s_powered )
+    {
+        s_output = false;   /* not as it was left: made an output again */
+    }
+    if ( supply(false) != KODE_OK )
     {
         KLOG_E(TAG, "SD_PWR (GPIO%u) could not be driven; the card has no "
                     "supply", (unsigned)KBSP_PIN_SD_PWR);
@@ -1021,8 +1053,7 @@ kode_status_t kdrv_sd_park(void)
     s_powered = false;
     s_cut     = true;
     s_cut_ms  = khal_time_ms();
-    /* SD_PWR low turns Q1 on, so high is the card unpowered. */
-    return khal_gpio_output((uint8_t)KBSP_PIN_SD_PWR, true);
+    return supply(true);
 }
 
 void kdrv_sd_unmount(void)

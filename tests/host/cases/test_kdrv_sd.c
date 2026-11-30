@@ -465,6 +465,16 @@ static kode_status_t supply_to_trace(uint8_t pin, bool level, int calls)
     return KODE_OK;
 }
 
+/** @brief How many times SD_PWR was made an output since this was last cleared. */
+static unsigned s_made_output;
+
+/** @brief SD_PWR made an output, which is a drive of it too. */
+static kode_status_t supply_made_output(uint8_t pin, bool level, int calls)
+{
+    ++s_made_output;
+    return supply_to_trace(pin, level, calls);
+}
+
 /** @brief The slot's lines let go since this was last cleared, a bit per pin. */
 static uint64_t s_lines_let_go;
 
@@ -484,7 +494,8 @@ static void line_to_mask(uint8_t pin, int calls)
 static void watch_supply(void)
 {
     Mockkhal_gpio_Init();
-    khal_gpio_output_StubWithCallback(&supply_to_trace);
+    khal_gpio_output_StubWithCallback(&supply_made_output);
+    khal_gpio_write_StubWithCallback(&supply_to_trace);
     khal_gpio_driven_low_IgnoreAndReturn(false);
     khal_gpio_release_StubWithCallback(&line_to_mask);
     s_lines_let_go = 0U;
@@ -1756,6 +1767,22 @@ TEST_CASE("an unmount lets the card's lines go and cuts its supply", "[kdrv_sd]"
     unwatch_supply();
 }
 
+/* ESP-IDF warns of a conflict on a pin made an output twice, and a listing of
+ * the card unmounts it and mounts it again. */
+TEST_CASE("an unmount and the mount after it give SD_PWR its level alone", "[kdrv_sd]")
+{
+    watch_supply();
+    ready_one_mount();
+    TEST_ASSERT_NOT_NULL(kdrv_sd_mount());
+    s_made_output = 0U;
+
+    kdrv_sd_unmount();
+    TEST_ASSERT_NOT_NULL(kdrv_sd_mount());
+
+    TEST_ASSERT_EQUAL_UINT(0U, s_made_output);
+    unwatch_supply();
+}
+
 TEST_CASE("with nothing mounted an unmount leaves the supply as it is", "[kdrv_sd]")
 {
     watch_supply();
@@ -1833,6 +1860,7 @@ TEST_CASE("a supply that will not go is said at the unmount", "[kdrv_sd]")
     ready_one_mount();
     TEST_ASSERT_NOT_NULL(kdrv_sd_mount());
     khal_gpio_output_StubWithCallback(&supply_refuses);
+    khal_gpio_write_StubWithCallback(&supply_refuses);
     fake_klog_reset();
 
     kdrv_sd_unmount();
