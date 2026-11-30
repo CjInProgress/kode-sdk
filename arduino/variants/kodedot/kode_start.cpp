@@ -27,8 +27,9 @@ extern "C" void khal_console_app_init(void)
 }
 
 /* Contract in khal_console.h. Writes only what fits in Serial's ring, so Serial.write() never waits for room
- * and the sketch's own Serial settings stay as they are. It stops when len is taken, no host has the port
- * open (or Serial is not begun), or wait_ms have gone by. The one wait it cannot bound is HWCDC's own lock:
+ * and the sketch's own Serial settings stay as they are. It writes whenever a cable is plugged, whether or not
+ * Serial reads the port as open yet: the ring keeps what it takes until the host reads it. It stops when len
+ * is taken, no cable is plugged, or wait_ms have gone by. The one wait it cannot bound is HWCDC's own lock:
  * while the sketch's own write holds it, a look or a write waits for it up to the sketch's timeout, so the
  * pass that ends past wait_ms can run over by that much. */
 extern "C" size_t khal_console_app_write(const char *buf, size_t len, uint32_t wait_ms)
@@ -38,7 +39,7 @@ extern "C" size_t khal_console_app_write(const char *buf, size_t len, uint32_t w
     int32_t room = 0;
     size_t fits = 0U;
     size_t took = 0U;
-    bool more = (NULL != buf) && (0U != len) && Serial.isConnected();
+    bool more = (NULL != buf) && (0U != len) && Serial.isPlugged();
 
     while ( more )
     {
@@ -54,7 +55,7 @@ extern "C" size_t khal_console_app_write(const char *buf, size_t len, uint32_t w
             took = Serial.write(reinterpret_cast<const uint8_t *>(&buf[taken]), fits);
             taken += took;
         }
-        if ( (len <= taken) || !Serial.isConnected()
+        if ( (len <= taken) || !Serial.isPlugged()
              || (wait_ms <= (static_cast<uint32_t>(millis()) - start)) )
         {
             more = false;
