@@ -3180,6 +3180,29 @@ bool kode_draw_text(kode_canvas_t c, int32_t x, int32_t y, const char *text, kod
  */
 bool kode_draw_png(kode_canvas_t c, int32_t x, int32_t y, const char *path);
 
+/**
+ * @brief Copy a block of pixels the app already holds onto a canvas.
+ *
+ * The pixels are RGB565, as the glass takes them (red in the top five bits,
+ * green in six, blue in the low five), and replace what is there: no
+ * transparency. The top-left one lands at (x, y) and only the part on the
+ * canvas shows. They are copied before the call returns, so the buffer can be
+ * written again at once.
+ *
+ * @param c         A canvas of the current screen.
+ * @param x         Column of the block's left edge.
+ * @param y         Row of its top edge.
+ * @param w         Width in pixels; 0 draws nothing.
+ * @param h         Height in pixels; 0 draws nothing.
+ * @param rgb565    @p h rows of @p w pixels, top to bottom, not NULL.
+ * @param stride_px Pixels from the start of a row to the start of the next, at
+ *                  least @p w; those past @p w are not read.
+ * @return true when drawn; false as kode_draw_rect(), also for a NULL buffer
+ *         or a stride under the width.
+ */
+bool kode_draw_pixels(kode_canvas_t c, int32_t x, int32_t y, int32_t w, int32_t h,
+                      const uint16_t *rgb565, size_t stride_px);
+
 /* ---- Image ---- */
 
 /**

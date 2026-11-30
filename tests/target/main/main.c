@@ -121,6 +121,10 @@ static void link_standard_layer(void)
     (void)kode_draw_circle(canvas, 5, 5, 3, KODE_YELLOW);
     (void)kode_draw_text(canvas, 1, 1, "text", KODE_WHITE, KODE_ALIGN_CENTER);
     (void)kode_draw_png(canvas, 0, 0, "flash/x.png");
+
+    static const uint16_t pixel = 0U;
+
+    (void)kode_draw_pixels(canvas, 0, 0, 1, 1, &pixel, 1U);
     (void)kode_screen_add_image("flash/x.png");
 
     static uint16_t jpeg_px[4];

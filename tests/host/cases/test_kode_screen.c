@@ -1062,6 +1062,88 @@ TEST_CASE("every draw call reaches the canvas's pixels", "[kode_canvas_t]")
     TEST_ASSERT_EQUAL_HEX16(red, canvas_px(11U, 8U));
 }
 
+/** @brief A 3 x 2 block in rows of 4; the fourth pixel of a row is not the block's. */
+static const uint16_t BLOCK_PX[] = {
+    0x1111U, 0x2222U, 0x3333U, 0xEEEEU,
+    0x4444U, 0x5555U, 0x6666U, 0xEEEEU,
+};
+
+TEST_CASE("a block of pixels is copied as it is, and the screen sees it", "[kode_canvas_t]")
+{
+    screen_case();
+
+    const kode_canvas_t c = canvas_screen(12U, 9U);
+
+    (void)kode_canvasbuf_take_dirty(s_canvas);
+    TEST_ASSERT_TRUE(kode_draw_pixels(c, 2, 1, 3, 2, BLOCK_PX, 4U));
+    TEST_ASSERT_EQUAL_STRING("", kode_error());
+    TEST_ASSERT_EQUAL_HEX16(0x1111U, canvas_px(2U, 1U));
+    TEST_ASSERT_EQUAL_HEX16(0x2222U, canvas_px(3U, 1U));
+    TEST_ASSERT_EQUAL_HEX16(0x3333U, canvas_px(4U, 1U));
+    TEST_ASSERT_EQUAL_HEX16(0U, canvas_px(5U, 1U));
+    TEST_ASSERT_EQUAL_HEX16(0x4444U, canvas_px(2U, 2U));
+    TEST_ASSERT_EQUAL_HEX16(0x6666U, canvas_px(4U, 2U));
+    TEST_ASSERT_EQUAL_HEX16(0U, canvas_px(2U, 3U));
+    TEST_ASSERT_EQUAL_HEX16(0U, canvas_px(1U, 1U));
+    TEST_ASSERT_TRUE(kode_canvasbuf_take_dirty(s_canvas));
+
+    /* Rows end to end: a stride of the width itself. */
+    TEST_ASSERT_TRUE(kode_draw_pixels(c, 0, 7, 4, 2, BLOCK_PX, 4U));
+    TEST_ASSERT_EQUAL_HEX16(0xEEEEU, canvas_px(3U, 7U));
+    TEST_ASSERT_EQUAL_HEX16(0x4444U, canvas_px(0U, 8U));
+
+    /* Off the canvas is clipped, not an error. */
+    TEST_ASSERT_TRUE(kode_draw_pixels(c, -2, -1, 3, 2, BLOCK_PX, 4U));
+    TEST_ASSERT_EQUAL_HEX16(0x6666U, canvas_px(0U, 0U));
+    TEST_ASSERT_EQUAL_HEX16(0U, canvas_px(1U, 0U));
+    TEST_ASSERT_TRUE(kode_draw_pixels(c, 100, 100, 3, 2, BLOCK_PX, 4U));
+    TEST_ASSERT_EQUAL_STRING("", kode_error());
+}
+
+TEST_CASE("a block of no width or no height draws nothing", "[kode_canvas_t]")
+{
+    screen_case();
+
+    const kode_canvas_t c = canvas_screen(8U, 8U);
+
+    TEST_ASSERT_TRUE(kode_draw_pixels(c, 1, 1, 0, 2, BLOCK_PX, 4U));
+    TEST_ASSERT_TRUE(kode_draw_pixels(c, 1, 1, 3, 0, BLOCK_PX, 4U));
+    TEST_ASSERT_TRUE(kode_draw_pixels(c, 1, 1, 0, 0, BLOCK_PX, 0U));
+    TEST_ASSERT_EQUAL_STRING("", kode_error());
+    TEST_ASSERT_TRUE(canvas_uniform(0U));
+}
+
+TEST_CASE("a block of pixels refuses a size, a place or a buffer it cannot trust", "[kode_canvas_t]")
+{
+    screen_case();
+
+    const kode_canvas_t c = canvas_screen(8U, 8U);
+    static const char   range[] = "a coordinate, size or radius is beyond 32767 either way";
+    const int32_t       far = KODE_DRAW_RANGE + 1;
+
+    (void)kode_canvasbuf_take_dirty(s_canvas);
+    TEST_ASSERT_FALSE(kode_draw_pixels(c, 0, 0, 3, 2, NULL, 4U));
+    TEST_ASSERT_EQUAL_STRING("rgb565 is NULL", kode_error());
+    TEST_ASSERT_FALSE(kode_draw_pixels(c, far, 0, 3, 2, BLOCK_PX, 4U));
+    TEST_ASSERT_EQUAL_STRING(range, kode_error());
+    TEST_ASSERT_FALSE(kode_draw_pixels(c, 0, -far, 3, 2, BLOCK_PX, 4U));
+    TEST_ASSERT_EQUAL_STRING(range, kode_error());
+    TEST_ASSERT_FALSE(kode_draw_pixels(c, 0, 0, far, 2, BLOCK_PX, (size_t)far));
+    TEST_ASSERT_EQUAL_STRING(range, kode_error());
+    TEST_ASSERT_FALSE(kode_draw_pixels(c, 0, 0, 3, far, BLOCK_PX, 4U));
+    TEST_ASSERT_EQUAL_STRING(range, kode_error());
+    TEST_ASSERT_FALSE(kode_draw_pixels(c, 0, 0, -1, 2, BLOCK_PX, 4U));
+    TEST_ASSERT_EQUAL_STRING("a width or height is negative", kode_error());
+    TEST_ASSERT_FALSE(kode_draw_pixels(c, 0, 0, 3, -1, BLOCK_PX, 4U));
+    TEST_ASSERT_EQUAL_STRING("a width or height is negative", kode_error());
+    TEST_ASSERT_FALSE(kode_draw_pixels(c, 0, 0, 3, 2, BLOCK_PX, 2U));
+    TEST_ASSERT_EQUAL_STRING("stride_px is less than the width", kode_error());
+    TEST_ASSERT_FALSE(kode_draw_pixels(c + 1U, 0, 0, 3, 2, BLOCK_PX, 4U));
+    TEST_ASSERT_EQUAL_STRING("no such canvas", kode_error());
+    TEST_ASSERT_TRUE(canvas_uniform(0U));
+    TEST_ASSERT_FALSE(kode_canvasbuf_take_dirty(s_canvas));
+}
+
 TEST_CASE("a canvas of an older screen fails every draw, and says so", "[kode_canvas_t]")
 {
     screen_case();
@@ -1087,6 +1169,8 @@ TEST_CASE("a canvas of an older screen fails every draw, and says so", "[kode_ca
     TEST_ASSERT_FALSE(kode_fill_rect(old, 0, 0, 3, 3, KODE_RED));
     TEST_ASSERT_EQUAL_STRING(stale, kode_error());
     TEST_ASSERT_FALSE(kode_draw_circle(old, 3, 3, 2, KODE_RED));
+    TEST_ASSERT_EQUAL_STRING(stale, kode_error());
+    TEST_ASSERT_FALSE(kode_draw_pixels(old, 0, 0, 3, 2, BLOCK_PX, 4U));
     TEST_ASSERT_EQUAL_STRING(stale, kode_error());
 
     /* Nor is a handle that never was one, or a text widget's, a canvas. */

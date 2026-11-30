@@ -7,6 +7,7 @@
 #define KODE_SCREEN_PRIV_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "kdrv_qmc5883p.h"
@@ -224,6 +225,19 @@ void kode_raster_blend_rgba(const kode_raster_t *r, int32_t x, int32_t y,
 void kode_raster_blend_mask(const kode_raster_t *r, int32_t x, int32_t y,
                             const uint8_t *mask, uint32_t stride, uint32_t w,
                             uint32_t h, kode_color_t rgb);
+
+/**
+ * @brief Copy a block of RGB565 pixels over the grid; only the part inside it.
+ * @param r      The grid.
+ * @param x      Column of the block's left edge; within +-KODE_DRAW_RANGE.
+ * @param y      Row of its top edge; within +-KODE_DRAW_RANGE.
+ * @param px     Rows of @p w pixels, @p stride pixels apart, top to bottom.
+ * @param stride Pixels from one row of the block to the next, at least @p w.
+ * @param w      Width of the block.
+ * @param h      Height of the block.
+ */
+void kode_raster_copy(const kode_raster_t *r, int32_t x, int32_t y, const uint16_t *px,
+                      size_t stride, uint32_t w, uint32_t h);
 
 /**
  * @brief Whether a position is within +-KODE_DRAW_RANGE.
