@@ -131,20 +131,14 @@ jobs:
       # Without submodules, for the reason host-tests.yml gives.
       - uses: actions/checkout@v7
 
-      # First, and cheap: a release whose tag is not the SDK's version is
-      # refused before the libraries are built for it.
+      # The SDK's version; release.yml refuses a tag that is not it before
+      # anything runs.
       - name: The package's version and address
-        env:
-          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version: *"\([^"]*\)"$/\1/p' components/kode/idf_component.yml)"
           if [ -z "$version" ]; then
             echo "::error::components/kode/idf_component.yml names no version" >&2
-            exit 1
-          fi
-          if [ -n "$TAG" ] && [ "v$version" != "$TAG" ]; then
-            echo "::error::the tag $TAG is not the SDK's version $version (components/kode/idf_component.yml)" >&2
             exit 1
           fi
           {
