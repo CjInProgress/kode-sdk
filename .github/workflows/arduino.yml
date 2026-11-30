@@ -23,28 +23,26 @@ name: arduino
 # files are the artifact `arduino-package`, which release.yml attaches to the
 # release whose tag it passes.
 #
-# On a pull request each job runs only for what decides it, and the paths
-# below are the two lists together; the job `changes` tells them apart.
+# Every pull request starts the job `changes`, which runs each of the other
+# two only for what decides it, by the files the pull request changes.
 # config: the arduino/ folder, the board file, a Kconfig, the target build's
 # defaults that the variant reads and its CMakeLists.txt, which decides the
 # files the variant reads, a component's manifest, which decides the
 # components both projects take and so the Kconfigs they read, or this file.
 # package: the two scripts that make it, the pins it is built from, boards.txt,
-# the variant and the sketches it compiles - the library's examples and
-# arduino/tests/sketches/ - this file and release.yml, which publishes it; a
-# pull request that touches them is the package's rehearsal.
+# the variant, the layer (arduino/libraries/Kode/src/) and gen_layer.py, which
+# writes it and the sketch that calls all of it, the three files the
+# libraries are configured with (arduino/sdkconfig.sdk, sdkconfig.builder and
+# sdkconfig.keep), the sketches it compiles - the library's examples and
+# arduino/tests/sketches/ - this file and release.yml, which publishes it;
+# and every pull request into main, the release's, whatever it changes. Not
+# the SDK's components/: the library build takes about nine minutes, and the
+# target build's variant `arduino` compiles the SDK with the libraries' own
+# configuration on every pull request. A pull request that runs the package
+# is its rehearsal.
 # workflow_dispatch rehearses it on any branch.
 on:
   pull_request:
-    paths:
-      - 'arduino/**'
-      - 'components/kbsp/sdkconfig.board'
-      - '**/Kconfig'
-      - 'tests/target/sdkconfig.*'
-      - 'tests/target/CMakeLists.txt'
-      - 'components/*/idf_component.yml'
-      - '.github/workflows/arduino.yml'
-      - '.github/workflows/release.yml'
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -62,9 +60,9 @@ concurrency:
 
 jobs:
   # Which jobs a pull request runs: the lists of the comment above, as
-  # patterns over the files the pull request changes. Any other event runs
-  # both. The merge commit's first parent is the base, so the diff is the pull
-  # request's own.
+  # patterns over the files the pull request changes, and the package for
+  # every pull request into main. Any other event runs both. The merge
+  # commit's first parent is the base, so the diff is the pull request's own.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -81,8 +79,9 @@ jobs:
         id: paths
         env:
           EVENT: ${{ github.event_name }}
+          BASE: ${{ github.base_ref }}
           CONFIG_PATHS: '^(arduino/.*|components/kbsp/sdkconfig\.board|(.*/)?Kconfig|tests/target/sdkconfig\.[^/]*|tests/target/CMakeLists\.txt|components/[^/]+/idf_component\.yml|\.github/workflows/arduino\.yml)$'
-          PACKAGE_PATHS: '^(arduino/tools/build_libs\.sh|arduino/tools/make_package\.py|arduino/pins\.env|arduino/boards\.txt|arduino/variants/.*|arduino/libraries/Kode/examples/.*|arduino/tests/sketches/.*|\.github/workflows/(arduino|release)\.yml)$'
+          PACKAGE_PATHS: '^(arduino/tools/(build_libs\.sh|make_package\.py|gen_layer\.py)|arduino/pins\.env|arduino/boards\.txt|arduino/sdkconfig\.(sdk|builder|keep)|arduino/variants/.*|arduino/libraries/Kode/(src|examples)/.*|arduino/tests/sketches/.*|\.github/workflows/(arduino|release)\.yml)$'
         run: |
           set -euo pipefail
           config=true
@@ -92,7 +91,7 @@ jobs:
             if ! grep -qE "$CONFIG_PATHS" <<< "$files"; then
               config=false
             fi
-            if ! grep -qE "$PACKAGE_PATHS" <<< "$files"; then
+            if [ "main" != "$BASE" ] && ! grep -qE "$PACKAGE_PATHS" <<< "$files"; then
               package=false
             fi
           fi
