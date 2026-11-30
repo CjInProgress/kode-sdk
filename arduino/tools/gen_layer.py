@@ -15,7 +15,8 @@ so a sketch reads as Arduino and runs the SDK itself:
 
 The rule is place(); the names it cannot give are in RENAMED. A function the
 rule would name with a C++ keyword, two that would share a name, or one named
-as a group stop the run, so kode.h cannot grow a call this file passes over.
+as a group stop the run, so kode.h cannot grow a call this file passes over;
+a line of RENAMED that names no function of kode.h stops it too.
 
 Some functions have no method, because a sketch has a better call for the
 job: those of LEFT_OUT, every function of a group in LEFT_OUT_GROUPS, and an
@@ -394,9 +395,18 @@ def check_defaults(fns, out):
             fail(f"{name}(): DEFAULTS gives {', '.join(given)}, which must be its last parameters")
 
 
+def check_renamed(fns):
+    """Stop the run on a line of RENAMED that names no function of the header."""
+    names = {fn.name for fn in fns}
+    for name in RENAMED:
+        if name not in names:
+            fail(f"{name}() is in RENAMED but is no function of the header: drop the line")
+
+
 def layer_functions(text):
     """A header's functions that become methods, in its order: all of them but what left_out() names."""
     fns = functions(text)
+    check_renamed(fns)
     out = left_out(fns, text)
     check_defaults(fns, out)
     return [fn for fn in fns if fn.name not in out]

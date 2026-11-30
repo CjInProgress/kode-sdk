@@ -428,11 +428,14 @@ TABLED_DEFAULTS = {"kode_touch_read": {"x": "nullptr", "y": "nullptr"}}
 
 
 @contextlib.contextmanager
-def tables(left_out=TABLED_LEFT_OUT, groups=TABLED_GROUPS, defaults=TABLED_DEFAULTS):
-    """LEFT_OUT, LEFT_OUT_GROUPS and DEFAULTS as a synthetic header needs them: TABLED's unless a case says."""
+def tables(left_out=TABLED_LEFT_OUT, groups=TABLED_GROUPS, defaults=TABLED_DEFAULTS, renamed=None):
+    """LEFT_OUT, LEFT_OUT_GROUPS, DEFAULTS and RENAMED as a synthetic header needs them: TABLED's unless a case says."""
+    if renamed is None:
+        renamed = {}
     with mock.patch.dict(gen_layer.LEFT_OUT, left_out, clear=True), \
             mock.patch.dict(gen_layer.LEFT_OUT_GROUPS, groups, clear=True), \
-            mock.patch.dict(gen_layer.DEFAULTS, defaults, clear=True):
+            mock.patch.dict(gen_layer.DEFAULTS, defaults, clear=True), \
+            mock.patch.dict(gen_layer.RENAMED, renamed, clear=True):
         yield
 
 
@@ -632,6 +635,17 @@ class LeftOut(unittest.TestCase):
             said = stopped(self, TABLED)
         self.assertIn("kode_gone", said)
         self.assertIn("LEFT_OUT", said)
+
+    def test_a_renamed_line_that_names_no_function(self):
+        with tables(renamed={"kode_led_off": ("led", "dark"), "kode_screen_new": ("screen", "show")}):
+            said = stopped(self, TABLED)
+        self.assertIn("kode_screen_new", said)
+        self.assertIn("RENAMED", said)
+
+    def test_a_renamed_line_that_names_a_function_is_used(self):
+        with tables(renamed={"kode_led_off": ("led", "dark")}):
+            fns = gen_layer.layer_functions(TABLED)
+        self.assertIn("kode_led_off", [fn.name for fn in fns])
 
     def test_a_group_with_no_function(self):
         with tables(groups={"i2c": "Arduino's Wire", "spi": "Arduino's SPI"}):
