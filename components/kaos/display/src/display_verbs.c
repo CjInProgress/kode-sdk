@@ -72,7 +72,6 @@ KAOS_WEAK bool net_mirror_info_request(QActive *who);
 #define MIRROR_ARG_SECS   4U  /**< `secs`. */
 #define MIRROR_DST_HTTP   1U  /**< `dst=http`, as EN_MIRROR_DST orders them. */
 
-
 /** @brief Whose answer the verb that holds the console waits for. */
 typedef enum {
     MIRROR_WAIT_NONE = 0,  /**< Nobody's. */
@@ -97,7 +96,7 @@ static void mirror_reply(bool taken)
 }
 
 /** @brief Close the verb that holds the console. */
-static void mirror_end(void)
+static void mirror_verb_end(void)
 {
     console_end();
     s_mirror_wait = MIRROR_WAIT_NONE;
@@ -288,7 +287,7 @@ static void mirror_console_info(MirrorInfoEvt const *m)
     if ( !kaos_linked(&kaos_net_start) )
     {
         mirror_reply(true);
-        mirror_end();
+        mirror_verb_end();
     }
     else if ( net_mirror_info_request(AO_Console) )
     {
@@ -297,11 +296,11 @@ static void mirror_console_info(MirrorInfoEvt const *m)
     else
     {
         mirror_reply(false);
-        mirror_end();
+        mirror_verb_end();
     }
 #else
     mirror_reply(true);
-    mirror_end();
+    mirror_verb_end();
 #endif
 }
 
@@ -321,7 +320,7 @@ static void mirror_http_info(NetMirrorInfoEvt const *m)
                   (uint32_t)m->fps_x10 % DISPLAY_V_TENTHS,
                   (uint32_t)m->left_s, kmirror_why_word(m->why));
     console_reply(">ok");
-    mirror_end();
+    mirror_verb_end();
 }
 
 /** @brief AO_Net's answer to mirror_start. */
@@ -342,7 +341,7 @@ static void mirror_http_started(NetMirrorRspEvt const *r)
             mirror_reply(false);
             break;
     }
-    mirror_end();
+    mirror_verb_end();
 }
 #endif
 

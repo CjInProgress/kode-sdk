@@ -359,9 +359,6 @@ _Static_assert((KSHOT_PREFIX_MAX + KDUMP_NAME_MAX) < KDRV_NET_PUT_URL_MAX,
 #endif /* CONFIG_KODEOS_DUMP_HTTP */
 
 #if CONFIG_KODEOS_MIRROR_HTTP
-#define MIRROR_MS_PER_S  1000U   /**< Milliseconds in a second.             */
-#define MIRROR_TENTHS    10U     /**< Tenths in one.                        */
-
 /* The longest link the api may name and the longest token fit one URL,
  * terminator included. */
 _Static_assert((KSHOT_PREFIX_MAX + KSHOT_TOKEN_MAX) < KDRV_NET_PUT_URL_MAX,
@@ -2928,6 +2925,7 @@ static void chan_refused(Net * const me, const char *why)
     chan_session_ended(me);
     chan_phase_set(me, (uint8_t)CP_IDLE);
     me->crenew      = false;
+    me->cretry      = 0U;
     me->cwait_valid = false;
     (void)QTimeEvt_disarm(&me->wtmo);
     chan_fast_set(me, false);
@@ -2948,6 +2946,7 @@ static void chan_no_identity(Net * const me)
     (void)QTimeEvt_disarm(&me->ctmo);
     chan_phase_set(me, (uint8_t)CP_IDLE);
     me->crenew      = false;
+    me->cretry      = 0U;
     me->cwait_valid = false;
     (void)QTimeEvt_disarm(&me->wtmo);
     chan_fast_set(me, false);
@@ -4091,7 +4090,8 @@ static void chan_on_mqtt_job(Net * const me, kdrv_net_job_t type,
     }
 }
 
-/** @brief After any outcome: a stop owed, and a step that waited for the worker. */
+/** @brief After any outcome and on the mirror's tick: a stop owed, and a step
+ *         that waited for the worker. */
 static void chan_after_job(Net * const me)
 {
     if ( me->stop_pending && (!me->busy) )
@@ -5381,8 +5381,8 @@ static void mirror_end(Net * const me, kmirror_why_t why)
         fps = kmirror_fps_x10(m->frames, m->ran_ms);
         KLOG_N(TAG, "mirror: http ended (%s): %lu frames in %lu s, %u.%u fps",
                kmirror_why_word(m->why), (unsigned long)m->frames,
-               (unsigned long)(m->ran_ms / MIRROR_MS_PER_S),
-               (unsigned)(fps / MIRROR_TENTHS), (unsigned)(fps % MIRROR_TENTHS));
+               (unsigned long)(m->ran_ms / KMIRROR_MS_PER_S),
+               (unsigned)(fps / KMIRROR_TENTHS), (unsigned)(fps % KMIRROR_TENTHS));
     }
 }
 
@@ -5718,6 +5718,8 @@ static void mirror_opened(Net * const me, kode_status_t rc)
         m->first   = true;
         m->owed    = true;
         m->phase   = (uint8_t)MP_RUN;
+        KLOG_N(TAG, "mirror: http started (scale %u, q %u, %u s)",
+               (unsigned)m->scale, (unsigned)m->quality, (unsigned)m->secs);
     }
     else
     {
@@ -8152,6 +8154,7 @@ static QState Net_root(Net * const me, QEvt const * const e)
             break;
         }
         case NET_MIRROR_TICK_SIG: {
+            chan_after_job(me);   /* a stop the idle worker refused */
             upload_kick(me);
 #if CONFIG_KODE_LOWPOWER
             net_lp_dark_check(me);   /* a stream that ended is no work left */

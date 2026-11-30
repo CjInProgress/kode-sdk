@@ -7,8 +7,6 @@
 
 #include <stdio.h>
 
-#define MIRROR_MS_PER_S    1000U   /**< Milliseconds in a second.                */
-#define MIRROR_TENTHS      10U     /**< Tenths in one.                           */
 #define MIRROR_HTTP_UNAUTH 401U    /**< The status of a bearer not taken.        */
 #define MIRROR_HTTP_FORBID 403U    /**< The status of an order not allowed.      */
 #define MIRROR_HTTP_NONE   404U    /**< The status of a token nobody waits for.  */
@@ -45,7 +43,7 @@ size_t kmirror_part_head(char *out, size_t cap, uint32_t len)
 
     if ( (NULL != out) && (0U < cap) )
     {
-        int const w = snprintf(out, cap, "--kodeframe\r\n"
+        int const w = snprintf(out, cap, "--" KMIRROR_BOUNDARY "\r\n"
                                "Content-Type: image/jpeg\r\n"
                                "Content-Length: %lu\r\n\r\n", (unsigned long)len);
 
@@ -105,7 +103,7 @@ uint16_t kmirror_fps_x10(uint32_t frames, uint32_t ran_ms)
     {
         uint64_t const ran = ran_ms;
 
-        rate = (((uint64_t)frames * MIRROR_TENTHS * MIRROR_MS_PER_S) + (ran / 2U)) / ran;
+        rate = (((uint64_t)frames * KMIRROR_TENTHS * KMIRROR_MS_PER_S) + (ran / 2U)) / ran;
     }
     if ( UINT16_MAX < rate )
     {
@@ -121,12 +119,12 @@ uint32_t kmirror_left_s(uint32_t secs, uint32_t ran_ms)
     if ( !kmirror_time_up(secs, ran_ms) )
     {
         /* Whole seconds run, rounded down: what is left is rounded up. */
-        left = secs - (ran_ms / MIRROR_MS_PER_S);
+        left = secs - (ran_ms / KMIRROR_MS_PER_S);
     }
     return left;
 }
 
 bool kmirror_time_up(uint32_t secs, uint32_t ran_ms)
 {
-    return ((uint64_t)secs * MIRROR_MS_PER_S) <= ran_ms;
+    return ((uint64_t)secs * KMIRROR_MS_PER_S) <= ran_ms;
 }

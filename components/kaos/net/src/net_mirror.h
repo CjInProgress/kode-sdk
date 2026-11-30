@@ -16,9 +16,14 @@
 extern "C" {
 #endif
 
-/** @brief The request's content type. Its boundary is the one
- *         kmirror_part_head() writes. */
-#define KMIRROR_CONTENT_TYPE  "multipart/x-mixed-replace; boundary=kodeframe"
+#define KMIRROR_MS_PER_S      1000U   /**< Milliseconds in a second. */
+#define KMIRROR_TENTHS        10U     /**< Tenths in one.            */
+
+/** @brief The boundary between two parts. */
+#define KMIRROR_BOUNDARY      "kodeframe"
+
+/** @brief The request's content type. */
+#define KMIRROR_CONTENT_TYPE  "multipart/x-mixed-replace; boundary=" KMIRROR_BOUNDARY
 
 /** @brief What closes a part, after the JPEG's bytes. */
 #define KMIRROR_PART_TAIL     "\r\n"
@@ -31,7 +36,7 @@ extern "C" {
 #define KMIRROR_REFUSE_MS     3000U
 
 /** @brief Milliseconds between two frames asked for. */
-#define KMIRROR_PACE_MS       (1000U / KMIRROR_HTTP_FPS_MAX)
+#define KMIRROR_PACE_MS       (KMIRROR_MS_PER_S / KMIRROR_HTTP_FPS_MAX)
 
 /** @brief What to ask AO_Display for now. */
 typedef enum {
