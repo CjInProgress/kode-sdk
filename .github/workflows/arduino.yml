@@ -27,9 +27,11 @@ name: arduino
 # defaults that the variant reads and its CMakeLists.txt, which decides the
 # files the variant reads, a component's manifest, which decides the
 # components both projects take and so the Kconfigs they read, or this file.
-# package: the two scripts that make it, the pins it is built from, this file
-# and release.yml, which publishes it; a pull request that touches them is the
-# package's rehearsal. workflow_dispatch rehearses it on any branch.
+# package: the two scripts that make it, the pins it is built from, boards.txt,
+# the variant and the sketches it compiles - the library's examples and
+# arduino/tests/sketches/ - this file and release.yml, which publishes it; a
+# pull request that touches them is the package's rehearsal.
+# workflow_dispatch rehearses it on any branch.
 on:
   pull_request:
     paths:
@@ -78,7 +80,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           CONFIG_PATHS: '^(arduino/.*|components/kbsp/sdkconfig\.board|(.*/)?Kconfig|tests/target/sdkconfig\.[^/]*|tests/target/CMakeLists\.txt|components/[^/]+/idf_component\.yml|\.github/workflows/arduino\.yml)$'
-          PACKAGE_PATHS: '^(arduino/tools/build_libs\.sh|arduino/tools/make_package\.py|arduino/pins\.env|\.github/workflows/(arduino|release)\.yml)$'
+          PACKAGE_PATHS: '^(arduino/tools/build_libs\.sh|arduino/tools/make_package\.py|arduino/pins\.env|arduino/boards\.txt|arduino/variants/.*|arduino/libraries/Kode/examples/.*|arduino/tests/sketches/.*|\.github/workflows/(arduino|release)\.yml)$'
         run: |
           set -euo pipefail
           config=true

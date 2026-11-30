@@ -37,6 +37,10 @@ extern "C" void ARDUINO_ISR_ATTR pinMode(uint8_t pin, uint8_t mode)
  *
  * What kode_led_off() and kode_led_set_color() return is not read: a refusal (from an interrupt handler, or
  * with the LED's owner busy) leaves the LED as it was, as a pin with nothing on it would.
+ *
+ * Where a pin write is instant, a write to LED_BUILTIN is a call of kode.h: it waits up to KODE_LED_BOUND_MS
+ * for the LED's owner to take it, it starts the calling task's kode_error() afresh, and from an app's own
+ * Active Object it is refused and logs an error.
  * @param pin The pin.
  * @param val The level.
  */
