@@ -11,6 +11,9 @@
 #include "kode_init.h"
 
 #define KODE_SERIAL_LOOK_MS 1U /**< How long a console write sleeps after a look at Serial that took nothing. */
+#define KODE_SERIAL_TX_RING 4096U /**< Serial's transmit ring, bytes: a sketch's first output up to this size reaches
+                                   *   the host whole while Serial does not yet read the port as open and keeps only
+                                   *   what its ring holds. */
 
 /**
  * @brief Arduino's start-up hook, run at the end of initArduino() on the main task: the SDK is up before setup().
@@ -20,9 +23,12 @@ extern "C" void initVariant(void)
     kode_init();
 }
 
-/* Contract in khal_console.h. Serial is the cable port; the SDK reads nothing from it. */
+/* Contract in khal_console.h. Serial is the cable port; the SDK reads nothing from it. Serial gets a transmit
+ * ring of KODE_SERIAL_TX_RING bytes before it begins, and the sketch's own Serial.begin() keeps a ring that
+ * exists. */
 extern "C" void khal_console_app_init(void)
 {
+    (void)Serial.setTxBufferSize(KODE_SERIAL_TX_RING);
     Serial.begin();
 }
 
