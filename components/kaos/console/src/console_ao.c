@@ -1185,15 +1185,7 @@ const char *console_ip4(char *dst, size_t cap, uint32_t ip4)
  * will answer a request that was never posted.
  */
 
-/**
- * @brief Refuse a verb whose owner the app did not link: `>err code=5 msg=absent`.
- *
- * A verb asks before cmd_begin(), so nothing is in flight to close.
- *
- * @param start The owner's start, named weakly at the top of this file.
- * @return true when the owner is absent and the refusal has been sent.
- */
-static bool console_owner_absent(kaos_start_fn_t start)
+bool console_owner_absent(kaos_start_fn_t start)
 {
     bool const absent = !kaos_linked(start);
 

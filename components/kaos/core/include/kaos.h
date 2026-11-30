@@ -3588,6 +3588,58 @@ typedef enum {
  */
 const char *kmirror_why_word(uint8_t why);
 
+/** @brief Whether AO_Net took an order (NetMirrorRspEvt.result). */
+/* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t event field, which keeps its event small */
+typedef enum {
+    KMIRROR_R_OK = 0,     /**< Taken: the stream opens.                     */
+    KMIRROR_R_CHANNEL,    /**< The channel is down or names no `mirror` link. */
+    KMIRROR_R_BUSY        /**< What the stream needs is taken.              */
+/* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t event field, which keeps its event small */
+} kmirror_result_t;
+
+/** @brief What the mirror over HTTP is doing (NetMirrorInfoEvt.state). */
+/* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t event field, which keeps its event small */
+typedef enum {
+    KMIRROR_S_IDLE = 0,   /**< Nothing.                                     */
+    KMIRROR_S_OPENING,    /**< Its connection is being opened.              */
+    KMIRROR_S_RUNNING     /**< Frames leave.                                */
+/* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t event field, which keeps its event small */
+} kmirror_state_t;
+
+/**
+ * @brief Ask AO_Net to stream the glass to the Kode channel's `mirror` link.
+ *
+ * Answered with one NET_MIRROR_RSP_SIG (NetMirrorRspEvt) to @p who. The token is
+ * copied and never logged. A full pool drops the request with an error line.
+ *
+ * @param who     The AO the answer goes to.
+ * @param token   The stream's token (kshot_token_valid()).
+ * @param scale   1 for the whole glass, 2 to halve both axes.
+ * @param quality 1 to KMIRROR_QUALITY_MAX.
+ * @param secs    How long it runs: 1 to KMIRROR_HTTP_SECS_MAX.
+ */
+void net_mirror_request(QActive *who, const char *token, uint8_t scale,
+                        uint8_t quality, uint16_t secs);
+
+/**
+ * @brief Ask AO_Net to end the stream, if there is one. Answers nobody.
+ *
+ * A full pool drops the request with an error line.
+ *
+ * @param why A kmirror_why_t: what net_mirror_info_request() tells from then on.
+ */
+void net_mirror_stop(uint8_t why);
+
+/**
+ * @brief Ask AO_Net what the stream is doing, or how the last one ended.
+ *
+ * Answered with one NET_MIRROR_INFO_SIG (NetMirrorInfoEvt) to @p who. A full
+ * pool drops the request with an error line.
+ *
+ * @param who The AO the answer goes to.
+ */
+void net_mirror_info_request(QActive *who);
+
 /* ---- AO_Storage: owner of the microSD and the internal FAT --------------
  * The only code in kodeOS that opens a file. Listing is published on the bus
  * (STORAGE_ENTRY_SIG then STORAGE_LIST_END_SIG) so each subscriber ends up

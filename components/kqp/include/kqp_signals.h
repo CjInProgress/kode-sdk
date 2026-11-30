@@ -2008,6 +2008,20 @@ enum KodeSignals {
                                  *   (NetShotRspEvt).                         */
     NET_SHOT_WAIT_SIG,          /**< AO_Net private QTimeEvt, one-shot: the
                                  *   display did not answer a shot in time.   */
+    NET_MIRROR_REQ_SIG,         /**< AO_Net (direct post, from
+                                 *   net_mirror_request()): stream the glass
+                                 *   to the Kode channel's `mirror` link
+                                 *   (NetMirrorReqEvt).                       */
+    NET_MIRROR_STOP_SIG,        /**< AO_Net (direct post, from
+                                 *   net_mirror_stop()): end that stream
+                                 *   (NetMirrorStopEvt).                      */
+    NET_MIRROR_INFO_REQ_SIG,    /**< AO_Net (direct post, from
+                                 *   net_mirror_info_request()): say what that
+                                 *   stream is doing (NetMirrorInfoReqEvt).   */
+    NET_MIRROR_RSP_SIG,         /**< To the requester: whether the stream was
+                                 *   taken (NetMirrorRspEvt).                 */
+    NET_MIRROR_INFO_SIG,        /**< To the requester: the stream's live state
+                                 *   (NetMirrorInfoEvt).                      */
 
 #if CONFIG_KODEOS_DUMP_HTTP
     NET_DUMP_REQ_SIG,           /**< AO_Net (direct post, from
@@ -6291,6 +6305,49 @@ typedef struct {
     char     id[KSHOT_ID_MAX];  /**< The capture's id from a 201; "" else.  */
     uint32_t seq;               /**< The capture's sequence from a 201.     */
 } NetShotRspEvt;
+
+/** @brief Stream the glass to the Kode channel's `mirror` link (NET_MIRROR_REQ_SIG). */
+typedef struct {
+    QEvt     super;
+    QActive *who;                          /**< Where the answer goes.      */
+    char     token[KSHOT_TOKEN_MAX + 1U];  /**< The stream's token: the
+                                            *   link's last path segment.   */
+    uint8_t  scale;                        /**< 1 whole, 2 halved.          */
+    uint8_t  quality;                      /**< 1..KMIRROR_QUALITY_MAX.     */
+    uint16_t secs;                         /**< How long it may run.        */
+} NetMirrorReqEvt;
+
+/** @brief End the stream to the `mirror` link (NET_MIRROR_STOP_SIG). */
+typedef struct {
+    QEvt    super;
+    uint8_t why;       /**< kmirror_why_t.                                  */
+} NetMirrorStopEvt;
+
+/** @brief Ask what the stream to the `mirror` link is doing (NET_MIRROR_INFO_REQ_SIG). */
+typedef struct {
+    QEvt     super;
+    QActive *who;      /**< Where the answer (NET_MIRROR_INFO_SIG) goes.    */
+} NetMirrorInfoReqEvt;
+
+/** @brief Whether the stream was taken, and as what (NET_MIRROR_RSP_SIG). */
+typedef struct {
+    QEvt     super;
+    uint8_t  result;   /**< kmirror_result_t.                               */
+    uint8_t  scale;    /**< 1 whole, 2 halved.                              */
+    uint8_t  quality;  /**< 1..KMIRROR_QUALITY_MAX.                         */
+    uint16_t secs;     /**< How long it may run.                            */
+} NetMirrorRspEvt;
+
+/** @brief The stream's live state, or how the last one ended (NET_MIRROR_INFO_SIG). */
+typedef struct {
+    QEvt     super;
+    uint8_t  state;    /**< kmirror_state_t.                                */
+    uint8_t  why;      /**< kmirror_why_t: why the last one ended.          */
+    uint32_t frames;   /**< Frames sent.                                    */
+    uint32_t bytes;    /**< Bytes sent.                                     */
+    uint16_t fps_x10;  /**< Frames a second, in tenths.                     */
+    uint32_t left_s;   /**< Seconds it may still run; 0 when none runs.     */
+} NetMirrorInfoEvt;
 
 #if CONFIG_KODEOS_DUMP_HTTP
 /** @brief Send the core dump to the Kode channel's `dumps` link (NET_DUMP_REQ_SIG). */

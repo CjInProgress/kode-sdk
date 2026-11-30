@@ -283,11 +283,13 @@ TEST_CASE("from NET, mirror_start is refused: its frames are records",
 {
     console_up();
     assert_net_refused("mirror_start");
+    assert_net_refused("mirror_start dst=console");
 
     fake_klog_reset();
     type_from((uint8_t)KODE_CONSOLE_SRC_SERIAL, "mirror_start");
     TEST_ASSERT_TRUE_MESSAGE(replied(">ok"), "the cable keeps its mirror");
     (void)drain_owners();
+    (void)drain_queue(AO_Net);
 }
 
 /* ---- Ordinary lines are ordinary --------------------------------------------- */

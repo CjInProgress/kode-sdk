@@ -923,6 +923,67 @@ void net_shot_request(QActive *who, const char *token)
 }
 #endif
 
+#if CONFIG_KODEOS_MIRROR_HTTP
+/* cppcheck-suppress misra-c2012-8.7 ; kaos.h's interface: the console orders the streams */
+void net_mirror_request(QActive *who, const char *token, uint8_t scale,
+                        uint8_t quality, uint16_t secs)
+{
+    NetMirrorReqEvt *e = Q_NEW_X(NetMirrorReqEvt, 0U, NET_MIRROR_REQ_SIG);
+
+    if ( NULL != e )
+    {
+        e->who     = who;
+        e->scale   = scale;
+        e->quality = quality;
+        e->secs    = secs;
+        /* As the upload's: a token that would be cut is sent as none, which
+         * AO_Net refuses. */
+        e->token[0] = '\0';
+        if ( kshot_token_valid(token) )
+        {
+            (void)snprintf(e->token, sizeof(e->token), "%s", token);
+        }
+        QACTIVE_POST(AO_Net, &e->super, NULL);
+    }
+    else
+    {
+        KLOG_E(TAG, "out of events; a mirror request was dropped");
+    }
+}
+
+/* cppcheck-suppress misra-c2012-8.7 ; kaos.h's interface: the console ends the streams */
+void net_mirror_stop(uint8_t why)
+{
+    NetMirrorStopEvt *e = Q_NEW_X(NetMirrorStopEvt, 0U, NET_MIRROR_STOP_SIG);
+
+    if ( NULL != e )
+    {
+        e->why = why;
+        QACTIVE_POST(AO_Net, &e->super, NULL);
+    }
+    else
+    {
+        KLOG_E(TAG, "out of events; a mirror's stop was dropped");
+    }
+}
+
+/* cppcheck-suppress misra-c2012-8.7 ; kaos.h's interface: the console reads the stream's state */
+void net_mirror_info_request(QActive *who)
+{
+    NetMirrorInfoReqEvt *e = Q_NEW_X(NetMirrorInfoReqEvt, 0U, NET_MIRROR_INFO_REQ_SIG);
+
+    if ( NULL != e )
+    {
+        e->who = who;
+        QACTIVE_POST(AO_Net, &e->super, NULL);
+    }
+    else
+    {
+        KLOG_E(TAG, "out of events; a mirror's info request was dropped");
+    }
+}
+#endif
+
 #if CONFIG_KODEOS_DUMP_HTTP
 /* cppcheck-suppress misra-c2012-8.7 ; kaos.h's interface: the interface asks for the fault report */
 bool net_dump_request(QActive *who)
