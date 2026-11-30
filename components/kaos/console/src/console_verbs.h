@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "console_grammar.h"
+#include "kaos.h"
 #include "kcli_proto.h"
 #include "kode_defs.h"
 
@@ -154,6 +155,16 @@ const char *console_ip4(char *dst, size_t cap, uint32_t ip4);
  * @return true when it may run.
  */
 bool console_src_allows(console_need_t need);
+
+/**
+ * @brief Refuse a verb whose owner the app did not link: `>err code=5 msg=absent`.
+ *
+ * A verb asks before its command begins, so nothing is in flight to close.
+ *
+ * @param start The owner's start, through a KAOS_WEAK declaration.
+ * @return true when the owner is absent and the refusal has been sent.
+ */
+bool console_owner_absent(kaos_start_fn_t start);
 
 /* ---- The command in flight ---- */
 

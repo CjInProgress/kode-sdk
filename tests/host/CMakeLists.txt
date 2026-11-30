@@ -37,6 +37,9 @@ idf_build_set_property(COMPILE_DEFINITIONS "CMOCK_MEM_SIZE=131072" APPEND)
 # one binary must agree on, so it is on for the whole build (the SDK's
 # default) rather than for AO_Net's sources alone.
 idf_build_set_property(COMPILE_DEFINITIONS "CONFIG_KODEOS_DUMP_HTTP=1" APPEND)
+# The mirror over HTTP's is another of kaos's that decides the session's
+# layout: on for the whole build too.
+idf_build_set_property(COMPILE_DEFINITIONS "CONFIG_KODEOS_MIRROR_HTTP=1" APPEND)
 # Unity's TEST_PASS() and the fakes' restart leave by longjmp. On macOS
 # longjmp restores the signal mask with sigprocmask(), which there rewrites
 # every thread's mask: the port's suspended task threads then take the tick

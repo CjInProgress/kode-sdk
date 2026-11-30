@@ -227,6 +227,17 @@ menu "kodeOS active objects"
 
                 If unsure, say Y.
 
+        config KODEOS_MIRROR_HTTP
+            bool "Stream the screen to the Kode channel's mirror link"
+            depends on KODEOS_CHANNEL && KODEOS_MIRROR
+            default y
+            help
+                On an order with a token, AO_Net streams the glass, one JPEG
+                after another, to the channel's `mirror` link. A session whose
+                answer names no valid link refuses the order.
+
+                If unsure, say Y.
+
         config KODEOS_BLE
             bool "BLE (NimBLE here, the controller on the C5)"
             depends on KODEOS_RADIO && BT_NIMBLE_ENABLED

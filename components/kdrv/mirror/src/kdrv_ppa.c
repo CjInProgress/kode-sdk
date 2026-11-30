@@ -142,13 +142,14 @@ kode_status_t kdrv_ppa_prepare(const uint8_t *src, uint32_t w, uint32_t h,
      * because kdrv_jpeg_selftest() reads its borrowed buffer from a
      * DIFFERENT Active Object (AO_Autotest, inline via TEST_SYNC) than the
      * one still holding it, so AO_Display can run between the give and
-     * the read. There is no analogous second reader here: this driver's
-     * only caller today is mirror_try_start() in display_ao.c, and it reads
-     * *dst synchronously, in the same AO step that made this call, with no
+     * the read. There is no analogous second reader here: both
+     * callers are AO_Display's (glass_encode() in display_ao.c, for the
+     * console's mirror and for the frame lent to AO_Net), and each is done
+     * with *dst in the same AO step that made this call, with no
      * event-loop return in between - the run-to-completion guarantee QP
      * gives one Active Object against itself is what keeps this safe
      * without copying the guard's shape. Add a locked-encode split like
-     * kdrv_jpeg.c's the day a second caller (a `test component=ppa`
+     * kdrv_jpeg.c's the day a caller (a `test component=ppa`
      * selftest, say) shows up on another AO. */
     (void)xSemaphoreGive(s_busy);
 

@@ -41,9 +41,20 @@ static struct {
     size_t size;
 } s_psram_seen[PSRAM_STUB_SEEN];
 
+static bool s_psram_refuse;   /**< psram_stub_refuse(). */
+
+void psram_stub_refuse(bool refuse)
+{
+    s_psram_refuse = refuse;
+}
+
 void *khal_alloc_psram(size_t align, size_t size)
 {
     (void)align;
+    if ( s_psram_refuse )
+    {
+        return NULL;
+    }
     void *const p = calloc(1U, size);
     for ( unsigned i = 0U; (NULL != p) && (PSRAM_STUB_SEEN > i); ++i )
     {

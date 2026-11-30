@@ -688,8 +688,8 @@ _Static_assert(KODE_PRIO_STANDARD_READER > KODE_PRIO_USER_GUI, "the background r
  * The client keeps trying underneath - what expires here is the *answer*, so
  * a console command closes instead of hanging on an unreachable host. */
 #define KODE_MQTT_CONNECT_MS 15000U
-/** @brief How long one of kdrv_net's six jobs (ping, GET, POST, datagram,
- *         MQTT start and stop) may be with AO_Net's worker before its guard
+/** @brief How long a job of AO_Net's first worker, any of kdrv_net's
+ *         (kdrv_net_job_t) or an app's ask, may be with it before its guard
  *         fires: past the longest honest one, a ten-echo ping or a TLS GET
  *         against a slow server. The point past which the worker is wedged
  *         rather than working. */
@@ -2018,6 +2018,9 @@ _Static_assert(KQP_FRAMES_POOL_MARGIN < KQP_MEDIUM_POOL_COUNT,
 #define KQP_HEARD_ANSWER_MARGIN 0U    /**< Slots a BLE advertisement stream's answer leaves free: 0 only asks that there be one. */
 #if CONFIG_KODEOS_DUMP_HTTP
 #define KQP_DUMP_ANSWER_MARGIN  0U    /**< Slots a fault report's answer leaves free in its asker's queue: 0 only asks that there be one; an answer with no room is lost, and the asker's own guard ends its wait. */
+#endif
+#if CONFIG_KODEOS_MIRROR_HTTP
+#define KQP_MIRROR_ANSWER_MARGIN 0U   /**< Slots a mirror's answer leaves free in its asker's queue: 0 only asks that there be one; an answer with no room is lost, and the asker's own guard ends its wait. */
 #endif
 #define KQP_HEARD_POOL_MARGIN   16U   /**< Blocks a BLE advertisement (the medium tier) leaves free in its tier, for every other AO's events; kqp.c pins the event to its tier. */
 _Static_assert(KQP_HEARD_MARGIN > 0U,

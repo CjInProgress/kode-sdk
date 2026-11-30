@@ -33,8 +33,12 @@ typedef enum {
                            *   the front end is held, the power controls
                            *   while AO_Power waits out a boost or a
                            *   reset, touch or tap while a tap is armed,
-                           *   and net_ping, http_get and udp_send while
-                           *   AO_Net's worker runs another job. msg = busy. */
+                           *   net_ping, http_get and udp_send while
+                           *   AO_Net's worker runs another job, and
+                           *   mirror_start, mirror_stop and mirror_info
+                           *   while AO_Net has no room for the request
+                           *   (mirror_start too while it starts no work).
+                           *   msg = busy.                                 */
     KCLI_ERR_REJECT  = 5, /**< Rejected or failed by the owning AO.
                            *   msg = the verb, or - when the verb alone
                            *   cannot say which way - one word naming the

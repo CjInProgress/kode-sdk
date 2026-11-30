@@ -28,8 +28,8 @@
 
 /**
  * @brief A sketch file name without its .ino/.pde extension.
- * @param file The file name, for example "arduino_hello.ino".
- * @return The stem, for example "arduino_hello".
+ * @param file The file name, for example "Hello.ino".
+ * @return The stem, for example "Hello".
  */
 static constexpr std::string_view kodeStem(std::string_view file) {
   for (std::string_view ext : {".ino", ".pde"}) {
