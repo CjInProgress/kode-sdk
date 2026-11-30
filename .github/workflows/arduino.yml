@@ -23,7 +23,7 @@ name: arduino
 # files are the artifact `arduino-package`, which release.yml attaches to the
 # release whose tag it passes.
 #
-# Every pull request starts the job `changes`, which runs each of the other
+# A pull request starts the job `changes`, which runs each of the other
 # two only for what decides it, by the files the pull request changes.
 # config: the arduino/ folder, the board file, a Kconfig, the target build's
 # defaults that the variant reads and its CMakeLists.txt, which decides the
@@ -39,10 +39,16 @@ name: arduino
 # the SDK's components/: the library build takes about nine minutes, and the
 # target build's variant `arduino` compiles the SDK with the libraries' own
 # configuration on every pull request. A pull request that runs the package
-# is its rehearsal.
+# is its rehearsal. A pull request that changes only the Markdown, the issue
+# forms or the assign workflow runs nothing, by the same paths-ignore list as
+# host-tests.yml and target-build.yml.
 # workflow_dispatch rehearses it on any branch.
 on:
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/workflows/assign.yml'
   workflow_dispatch:
   workflow_call:
     inputs:
