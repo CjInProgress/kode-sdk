@@ -2651,8 +2651,9 @@ bool kode_ir_send_file(const char *path);
 
 #define KODE_TAG_ID_MAX            32U   /**< Bytes of a tag's ID text, NUL included.          */
 #define KODE_TAG_NAME_MAX          32U   /**< Bytes of a tag's model or protocol name, NUL included. */
-#define KODE_NFC_TEXT_MAX          97U   /**< Bytes of an NFC text or link, NUL included.       */
-#define KODE_NFC_TAG_DATA_MAX      95U   /**< Bytes of a text or link read from or written to a tag, NUL excluded. */
+#define KODE_NFC_TEXT_MAX          256U  /**< Bytes of an NFC text or link, NUL included.       */
+#define KODE_NFC_TAG_DATA_MAX      255U  /**< Bytes of a text or link read from or written to a tag, NUL excluded. */
+#define KODE_NFC_MESSAGE_MAX       491U  /**< Bytes of the longest message read from a tag or presented. */
 #define KODE_NFC_PROFILES_MAX      8U    /**< Emulation profiles an app can add.               */
 #define KODE_NFC_PROFILE_NAME_MAX  16U   /**< Bytes of a profile name, NUL included.           */
 #define KODE_NFC_BUSY_MS           5000U /**< How long a call waits for the reader.            */
@@ -2668,6 +2669,18 @@ typedef struct {
     char id[KODE_TAG_ID_MAX];      /**< Its ID as hex bytes, "04:A2:3B:91".                  */
     char name[KODE_TAG_NAME_MAX];  /**< Its model, such as "Ultralight / NTAG (Type-2)".     */
 } kode_tag_t;
+
+/** @brief One record of a message; its pointers are into the message. */
+typedef struct {
+    bool           ok;        /**< The message has this record, and it is whole.             */
+    const char    *kind;      /**< KODE_NFC_TEXT, KODE_NFC_URI, or "" for any other.         */
+    const uint8_t *type;      /**< Its type, "text/vcard"; no NUL ends it.                   */
+    uint32_t       type_len;  /**< Bytes of @c type.                                         */
+    const char    *prefix;    /**< A link: what goes before @c data, "https://"; else "".    */
+    const uint8_t *data;      /**< A link after @c prefix, a text in UTF-8, any other payload
+                               *   whole; no NUL ends it.                                    */
+    uint32_t       len;       /**< Bytes of @c data.                                         */
+} kode_nfc_record_t;
 
 /**
  * @brief Read a tag in the background: a task keeps looking, and every tag it finds is an "nfc_tag" event.
@@ -2722,11 +2735,35 @@ const char *kode_nfc_read(const char *type, uint32_t ms);
  * written if it does not fit; a write that times out may have written part of the tag.
  *
  * @param type KODE_NFC_TEXT or KODE_NFC_URI ("text" or "uri", any case).
- * @param data At most KODE_NFC_TAG_DATA_MAX (95) bytes; a longer one is refused, never cut.
+ * @param data At most KODE_NFC_TAG_DATA_MAX (255) bytes; a longer one is refused, never cut.
  * @param ms   Milliseconds to wait, or KODE_FOREVER.
  * @return true when written; false with kode_error() saying why.
  */
 bool kode_nfc_write(const char *type, const char *data, uint32_t ms);
+
+/**
+ * @brief Wait for a tag and read its whole message: every record, as it is on the tag.
+ *
+ * Blocks for up to @p ms. Fails at once while the Dot emulates a card.
+ * kode_nfc_record() says what is in it.
+ *
+ * @param buf Receives the message; untouched on failure.
+ * @param cap Bytes of @p buf; KODE_NFC_MESSAGE_MAX holds any message a tag gives.
+ * @param len Receives its bytes; 0 on failure.
+ * @param ms  Milliseconds to wait, or KODE_FOREVER.
+ * @return true when read; false with kode_error() saying why (the tag carries
+ *         none, it does not fit @p cap, or the card cannot be read).
+ */
+bool kode_nfc_read_message(void *buf, uint32_t cap, uint32_t *len, uint32_t ms);
+
+/**
+ * @brief One record of a message.
+ * @param message The message, from kode_nfc_read_message().
+ * @param len     Its bytes.
+ * @param index   Which, from 0.
+ * @return The record, good while @p message is; ok false when there is none.
+ */
+kode_nfc_record_t kode_nfc_record(const void *message, uint32_t len, uint32_t index);
 
 /**
  * @brief Present the Dot as the card of a profile until kode_nfc_emulate_stop().
@@ -2757,6 +2794,18 @@ bool kode_nfc_emulate_stop(void);
  * @return true when added; false with kode_error() saying why.
  */
 bool kode_nfc_add_profile(const char *name, const char *type, const char *data);
+
+/**
+ * @brief Name a card the Dot can present that carries a ready-made message: a contact, a Wi-Fi network.
+ *
+ * As kode_nfc_add_profile(); the two share their names and their room.
+ *
+ * @param name    KODE_NFC_PROFILE_NAME_MAX - 1 bytes at most; any case.
+ * @param message The message's records, without the tag's own framing; copied.
+ * @param len     Its bytes, 1 to KODE_NFC_MESSAGE_MAX.
+ * @return true when added; false with kode_error() saying why.
+ */
+bool kode_nfc_add_message_profile(const char *name, const void *message, uint32_t len);
 
 /* 125 kHz tags (EM4100). Calls take turns; a front end held from outside the standard layer
  * is waited for up to KODE_RFID_BUSY_MS, then the call fails. A call with a long wait holds

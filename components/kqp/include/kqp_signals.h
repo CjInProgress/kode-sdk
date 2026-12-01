@@ -3903,17 +3903,18 @@ typedef struct {
  */
 
 /** @brief The longest NDEF text a card carries. Mirrors KNFC_EMU_NDEF_MAX (knfc_emulate.h). */
-#define KQP_NFC_EMU_NDEF_MAX  96U
+#define KQP_NFC_EMU_NDEF_MAX  255U
 
 /** @brief The longest ready-made NDEF message a card carries. Mirrors KNFC_EMU_RAW_MAX. */
-#define KQP_NFC_EMU_RAW_MAX  140U
+#define KQP_NFC_EMU_RAW_MAX  491U
 
 /** @brief The longest NFCID1 there is. Mirrors KNFC_UID_MAX (knfc_tag.h). */
 #define KQP_NFC_UID_MAX  10U
 
-/** @brief The longest NDEF message any NFC request or answer carries, NUL
- *         included: the console's, an ask's, and kode_sys.h's KODE_SYS_NFC_TEXT_MAX. */
-#define KQP_NFC_TEXT_MAX  96U
+/** @brief The longest text or link any NFC request or answer carries, NUL
+ *         included: the console's, an ask's, and kode_sys.h's KODE_SYS_NFC_TEXT_MAX.
+ *         A whole message goes into the asker's own buffer. */
+#define KQP_NFC_TEXT_MAX  256U
 
 /**
  * @brief One tag the poller activated (NFC_TAG_SIG).
@@ -4024,6 +4025,8 @@ typedef struct {
                          *   Text one, only when the read succeeds. May be
                          *   NULL.                                         */
     bool        write;  /**< true to write @c text to the tag.             */
+    bool        raw;    /**< Reading: the whole message, as it is, into
+                         *   @c text, which no NUL ends.                   */
     bool        uri;    /**< Writing: a URI record rather than a Text one. */
     khal_sem_t  done;   /**< Posted when the exchange is over, either way. */
     uint32_t    ms;     /**< How long to keep the field up.                */
@@ -4036,7 +4039,8 @@ typedef struct {
                          *   @c done. May be NULL.                         */
     QActive    *ask;    /**< The AO @c rsp is posted to; NULL for a console
                          *   or a waiter. Its text travels in @c wtext and
-                         *   the answer, never by pointer.                 */
+                         *   the answer, never by pointer; a @c raw read
+                         *   goes into @c text, the asker's until then.    */
     NfcNdefRspEvt *rsp; /**< Its answer, taken with the request.           */
     char        wtext[KQP_NFC_TEXT_MAX]; /**< An ask's text to write, copied. */
 } NfcNdefEvt;
@@ -4064,7 +4068,8 @@ struct NfcNdefRspEvt {
     uint8_t  type;
     bool     uri;                     /**< A read's record was a URI, not Text. */
     uint16_t len;                     /**< Bytes of @c text, terminator
-                                       *   excluded.                      */
+                                       *   excluded, or of the message a
+                                       *   raw read put in its buffer.    */
     char     text[KQP_NFC_TEXT_MAX];  /**< What was read; empty on a write. */
 };
 
@@ -4294,7 +4299,7 @@ typedef struct {
     uint8_t  sak;                   /**< SEL_RES to clone.                             */
     bool     uri;                   /**< @c ndef is a URI rather than text.            */
     char     ndef[KQP_NFC_EMU_NDEF_MAX + 1U]; /**< The message; "" for default.        */
-    uint8_t  raw_len;               /**< Bytes of @c raw; 0 = not used.                */
+    uint16_t raw_len;               /**< Bytes of @c raw; 0 = not used.                */
     uint8_t  raw[KQP_NFC_EMU_RAW_MAX]; /**< A ready-made NDEF message.                 */
 } NfcCard;
 
@@ -4303,10 +4308,9 @@ typedef struct {
  *
  * @c on is 1 to start and 0 to stop. When starting, @c card points at a
  * knfc_emu_card_t (untyped here, on the rule at the top of this section: kqp
- * declares no kdrv type); it is copied by AO_Nfc's driver at once, so it need
- * only outlive this round trip, exactly as NfcNdefEvt.text does. Emulation is
- * held until a stop, like the certification carrier - there is no window and no
- * deadline.
+ * declares no kdrv type): the request's own copy, in PSRAM, which AO_Nfc frees
+ * when it has served it. Emulation is held until a stop, like the certification
+ * carrier - there is no window and no deadline.
  *
  * Two answer channels, NfcCertEvt's arrangement: a blocked task names @c done
  * (and @c rc, @c reads, @c gen, @c ack) and waits; the console names @c who and
@@ -4316,7 +4320,8 @@ typedef struct {
 typedef struct {
     QEvt        super;
     uint8_t     on;     /**< 1 start, 0 stop.                               */
-    const void *card;   /**< knfc_emu_card_t *, used only when @c on is 1.  */
+    void       *card;   /**< knfc_emu_card_t *, the request's own; NULL on a
+                         *   stop.                                          */
     uint32_t   *rc;     /**< Out: the outcome as kode_status_t. May be NULL. */
     uint32_t   *reads;  /**< Out: READs served, on a stop. May be NULL.     */
     khal_sem_t  done;   /**< Signalled once @c rc is written. May be NULL.  */
@@ -4324,10 +4329,8 @@ typedef struct {
     uint32_t   *ack;    /**< Where @c gen is written before @c done. NULL ok. */
     QActive    *who;    /**< Console: NFC_EMU_RSP_SIG is posted here. NULL ok. */
     QActive    *ask;    /**< The AO @c rsp is posted to, taken with the
-                         *   request; NULL for a console or a waiter. A start
-                         *   then presents @c copy, which @c card names.   */
+                         *   request; NULL for a console or a waiter.      */
     NfcEmuRspEvt *rsp;  /**< Its answer.                                   */
-    NfcCard     copy;   /**< An ask's card, copied.                        */
 } NfcEmuReqEvt;
 
 /**

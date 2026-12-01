@@ -149,6 +149,7 @@ using KodeIrRaw = kode_ir_raw_t;                          /**< kode_ir_raw_t. */
 using KodeListener = kode_listener_t;                     /**< kode_listener_t. */
 using KodeMag = kode_mag_t;                               /**< kode_mag_t. */
 using KodeNetPing = kode_net_ping_t;                      /**< kode_net_ping_t. */
+using KodeNfcRecord = kode_nfc_record_t;                  /**< kode_nfc_record_t. */
 using KodeRestPart = kode_rest_part_t;                    /**< kode_rest_part_t. */
 using KodeRestWake = kode_rest_wake_t;                    /**< kode_rest_wake_t. */
 using KodeTag = kode_tag_t;                               /**< kode_tag_t. */
@@ -2497,13 +2498,43 @@ public:
      * written if it does not fit; a write that times out may have written part of the tag.
      *
      * @param type KODE_NFC_TEXT or KODE_NFC_URI ("text" or "uri", any case).
-     * @param data At most KODE_NFC_TAG_DATA_MAX (95) bytes; a longer one is refused, never cut.
+     * @param data At most KODE_NFC_TAG_DATA_MAX (255) bytes; a longer one is refused, never cut.
      * @param ms   Milliseconds to wait, or KODE_FOREVER.
      * @return true when written; false with Kode.error() saying why.
      */
     bool write(const char *type, const char *data, uint32_t ms) const
     {
         return kode_nfc_write(type, data, ms);
+    }
+
+    /**
+     * @brief kode_nfc_read_message(): Wait for a tag and read its whole message: every record, as it is on the tag.
+     *
+     * Blocks for up to @p ms. Fails at once while the Dot emulates a card.
+     * Kode.nfc.record() says what is in it.
+     *
+     * @param buf Receives the message; untouched on failure.
+     * @param cap Bytes of @p buf; KODE_NFC_MESSAGE_MAX holds any message a tag gives.
+     * @param len Receives its bytes; 0 on failure.
+     * @param ms  Milliseconds to wait, or KODE_FOREVER.
+     * @return true when read; false with Kode.error() saying why (the tag carries
+     *         none, it does not fit @p cap, or the card cannot be read).
+     */
+    bool readMessage(void *buf, uint32_t cap, uint32_t *len, uint32_t ms) const
+    {
+        return kode_nfc_read_message(buf, cap, len, ms);
+    }
+
+    /**
+     * @brief kode_nfc_record(): One record of a message.
+     * @param message The message, from Kode.nfc.readMessage().
+     * @param len     Its bytes.
+     * @param index   Which, from 0.
+     * @return The record, good while @p message is; ok false when there is none.
+     */
+    kode_nfc_record_t record(const void *message, uint32_t len, uint32_t index) const
+    {
+        return kode_nfc_record(message, len, index);
     }
 
     /**
@@ -2543,6 +2574,21 @@ public:
     bool addProfile(const char *name, const char *type, const char *data) const
     {
         return kode_nfc_add_profile(name, type, data);
+    }
+
+    /**
+     * @brief kode_nfc_add_message_profile(): Name a card the Dot can present that carries a ready-made message: a contact, a Wi-Fi network.
+     *
+     * As Kode.nfc.addProfile(); the two share their names and their room.
+     *
+     * @param name    KODE_NFC_PROFILE_NAME_MAX - 1 bytes at most; any case.
+     * @param message The message's records, without the tag's own framing; copied.
+     * @param len     Its bytes, 1 to KODE_NFC_MESSAGE_MAX.
+     * @return true when added; false with Kode.error() saying why.
+     */
+    bool addMessageProfile(const char *name, const void *message, uint32_t len) const
+    {
+        return kode_nfc_add_message_profile(name, message, len);
     }
 };
 

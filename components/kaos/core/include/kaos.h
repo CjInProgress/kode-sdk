@@ -908,6 +908,24 @@ void nfc_read_request(void *out, uint32_t *rc, khal_sem_t done, uint32_t ms,
                       uint32_t gen, uint32_t *ack);
 
 /**
+ * @brief Read a tag's whole NDEF message as it is, for a caller that can block.
+ *
+ * nfc_read_request()'s rules: everything named here must outlive the request.
+ *
+ * @param buf  Out: the message; written only on KODE_OK.
+ * @param cap  How many bytes @p buf holds.
+ * @param n    Out: how many were read.
+ * @param rc   Out: kode_status_t of the exchange.
+ * @param done Signalled when the request is over, either way.
+ * @param ms   How long to keep the field up.
+ * @param gen  The caller's tag for this request.
+ * @param ack  Where @p gen is written back, just before @p done.
+ */
+void nfc_message_task_request(uint8_t *buf, size_t cap, size_t *n, uint32_t *rc,
+                              khal_sem_t done, uint32_t ms, uint32_t gen,
+                              uint32_t *ack);
+
+/**
  * @brief Read or write an NDEF message, for a caller that can block.
  *
  * nfc_read_request()'s rules: everything named here must outlive the request.
@@ -960,9 +978,10 @@ void nfc_field_request(void *out, uint32_t *rc, khal_sem_t done, uint32_t ms,
  * The field stays off; a driver worker serves Type-2 READs and AO_Nfc publishes
  * NFC_EMU_SIG events. Held until nfc_emulate_stop_request(); every other request
  * is refused meanwhile. Start outcome on @p done or @p to: KODE_OK up; KODE_ERROR
- * no reader or failed; KODE_DENIED busy; KODE_NO_RESOURCES too big or pool empty.
+ * no reader or failed; KODE_DENIED busy; KODE_NO_RESOURCES too big, or no event
+ * or memory for the request.
  *
- * @param card What to present; copied at once, so it need only outlive this call.
+ * @param card What to present; copied before this returns.
  * @param rc   Out: the start's outcome. May be NULL.
  * @param done Signalled once @p rc is written. May be NULL.
  * @param gen  The caller's tag for this request.
@@ -1022,6 +1041,18 @@ kode_status_t nfc_read_ask(QActive *who, uint32_t ms);
  * @return As the asks above; KODE_DENIED also for a @p text too long, nothing posted.
  */
 kode_status_t nfc_ndef_ask(QActive *who, const char *text, bool uri, uint32_t ms);
+
+/**
+ * @brief Read the whole NDEF message of the first tag into @p buf, as it is;
+ *        answered with NFC_NDEF_RSP_SIG, whose @c len is how many bytes.
+ * @param who The asking AO.
+ * @param buf Out: the message; written only when the answer is KODE_OK.
+ * @param cap How many bytes @p buf holds.
+ * @param ms  How long to keep the field up.
+ * @return As the asks above; KODE_DENIED also for a NULL @p buf or a zero
+ *         @p cap, nothing posted.
+ */
+kode_status_t nfc_message_ask(QActive *who, uint8_t *buf, size_t cap, uint32_t ms);
 
 /**
  * @brief Present the Dot as a card until nfc_emulate_stop_ask(); answered with

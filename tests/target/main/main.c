@@ -247,12 +247,17 @@ static void link_ir_nfc_rfid_requests(void)
     static const kode_sys_nfc_card_t  card;
     static const uint8_t              id[KODE_SYS_RFID_ID_BYTES] = { 0x12U, 0x34U, 0x00U, 0x00U, 0x00U };
     static uint16_t                   wave[1];
+    static uint8_t                    message[1];
+    kode_sys_nfc_record_t             record;
+    uint32_t                          pos = 0U;
 
     (void)kode_sys_ir_send_raw(&s_link_ao, sym, 1U, 38000U);
     (void)kode_sys_ir_capture(&s_link_ao, rx, 1U, 1U);
     (void)kode_sys_ir_last(&s_link_ao);
     (void)kode_sys_nfc_read_tag(&s_link_ao, 1U);
     (void)kode_sys_nfc_ndef_read(&s_link_ao, 1U);
+    (void)kode_sys_nfc_ndef_read_message(&s_link_ao, message, sizeof(message), 1U);
+    (void)kode_sys_nfc_record(message, sizeof(message), &pos, &record);
     (void)kode_sys_nfc_ndef_write_uri(&s_link_ao, "https://x", 1U);
     (void)kode_sys_nfc_ndef_write_text(&s_link_ao, "x", 1U);
     (void)kode_sys_nfc_emulate_start(&s_link_ao, &card);
@@ -431,7 +436,9 @@ static void link_infrared(void)
  */
 static void link_nfc(void)
 {
-    kode_tag_t tag;
+    static uint8_t message[1];
+    uint32_t       len = 0U;
+    kode_tag_t     tag;
 
     (void)kode_nfc_scan_start();
     (void)kode_nfc_scan_stop();
@@ -439,7 +446,10 @@ static void link_nfc(void)
     (void)tag.ok;
     (void)kode_nfc_read("text", 0U);
     (void)kode_nfc_write("uri", "https://kode.diy", 0U);
+    (void)kode_nfc_read_message(message, sizeof(message), &len, 0U);
+    (void)kode_nfc_record(message, len, 0U).ok;
     (void)kode_nfc_add_profile("door", "uid", "04:A2:3B:91");
+    (void)kode_nfc_add_message_profile("contact", message, sizeof(message));
     (void)kode_nfc_emulate_start("door");
     (void)kode_nfc_emulate_stop();
 }

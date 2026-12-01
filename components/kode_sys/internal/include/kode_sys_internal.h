@@ -336,6 +336,18 @@ kode_status_t kode_block_nfc_ndef_read(char *out, size_t cap, size_t *n,
                                        bool *uri, uint32_t ms);
 
 /**
+ * @brief Wait for a tag and copy its whole NDEF message into @p out, as it is.
+ * @note Blocks (an AO uses kode_sys_nfc_ndef_read_message()). One NFC call at a time.
+ * @param out Out: the message. Written only on KODE_OK.
+ * @param cap How many bytes @p out holds.
+ * @param n   Out: the message's bytes. Written only on KODE_OK.
+ * @param ms  How long to keep the field up.
+ * @return As kode_block_nfc_ndef_read(); KODE_NO_RESOURCES also with no memory,
+ *         KODE_ERROR also for a NULL @p n.
+ */
+kode_status_t kode_block_nfc_ndef_message(void *out, size_t cap, size_t *n, uint32_t ms);
+
+/**
  * @brief Wait for a tag and write @p uri to it as an NDEF URI record.
  * @note Blocks. One NFC call at a time.
  * @param uri The link, at most KODE_SYS_NFC_TEXT_MAX - 1 bytes; longer is refused, never cut.
