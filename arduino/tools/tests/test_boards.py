@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for arduino/boards.txt: the board's own esptool lines for Burn Bootloader and Upload Using Programmer.
+"""Tests for arduino/boards.txt: the board's name and its esptool lines for Burn Bootloader and Upload Using
+Programmer.
 
     python3 -m unittest discover -s arduino/tools/tests
 
@@ -16,6 +17,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 BOARDS = Path(__file__).resolve().parent.parent.parent / "boards.txt"
 
+NAME_KEY = "kodedot.name"
 ERASE_KEY = "kodedot.tools.esptool_py.erase.pattern_args"
 PROGRAM_KEY = "kodedot.tools.esptool_py.program.pattern_args"
 # A flash address written as a number, not as a property of the build.
@@ -83,6 +85,9 @@ class Boards(unittest.TestCase):
 
     def test_the_flash_offset_is_the_mailbox(self):
         self.assertEqual("0x1A00000", self.value("kodedot.build.flash_offset"))
+
+    def test_the_board_carries_the_products_name(self):
+        self.assertEqual("Kode Dot", self.value(NAME_KEY))
 
 
 if __name__ == "__main__":

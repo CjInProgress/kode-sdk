@@ -5,7 +5,7 @@ menu.DebugLevel=Core Debug Level
 # 0x1A00000; kodeOS installs it as an app and runs it in place. Upload Using
 # Programmer does the same, and Tools -> Burn Bootloader reads the board's MAC
 # and writes nothing (the two esptool lines after the debug settings).
-kodedot.name=Kode Dot (SDK)
+kodedot.name=Kode Dot
 
 kodedot.bootloader.tool=esptool_py
 kodedot.bootloader.tool.default=esptool_py

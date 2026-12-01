@@ -165,7 +165,7 @@ class Index(unittest.TestCase):
         self.assertEqual(platform["name"], "Kode Dot")
         self.assertEqual(platform["architecture"], "esp32")
         self.assertEqual(platform["version"], VERSION)
-        self.assertEqual(platform["boards"], [{"name": "Kode Dot (SDK)"}])
+        self.assertEqual(platform["boards"], [{"name": "Kode Dot"}])
         self.assertEqual(platform["url"], f"{BASE_URL}/{CORE.file}")
         self.assertEqual(platform["archiveFileName"], CORE.file)
         self.assertEqual(platform["checksum"], CORE.checksum)
