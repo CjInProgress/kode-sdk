@@ -120,3 +120,20 @@ uint32_t krfid_mod_em4100(const uint8_t id[5], uint8_t *lv, uint32_t cap)
     return krfid_mod_manchester((uint8_t)KRFID_MOD_EM4100_RF, frame,
                                 (uint16_t)MOD_EM4100_BITS, lv, cap);
 }
+
+uint8_t krfid_mod_play(const uint8_t *lv, uint32_t loop, uint32_t at)
+{
+    uint8_t level = 0U;
+
+    if ( (NULL != lv) && (0U < loop) )
+    {
+        uint32_t const block = (at / loop) / KRFID_MOD_BLOCK_FRAMES;
+
+        level = lv[at % loop];
+        if ( (block % 2U) != 0U )
+        {
+            level ^= 1U;
+        }
+    }
+    return level;
+}
