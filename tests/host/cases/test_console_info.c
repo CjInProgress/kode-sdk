@@ -435,6 +435,18 @@ static void c5_info(uint8_t vault, uint8_t btkeys, uint8_t flags)
     fake_peer_deliver(KODE_MSG_RSP, m, sizeof(m));
 }
 
+/** @brief The C5 says how many packets it threw away. */
+static void c5_drops(uint32_t total)
+{
+    uint8_t m[sizeof(kode_hdr_t) + sizeof(kode_self_drops_t)];
+    kode_hdr_t const h = { KODE_WIRE_VERSION, KODE_SVC_SELF, KODE_SELF_EVT_DROPS, 0U,
+                           KODE_ST_OK, 0U, (uint16_t)sizeof(kode_self_drops_t) };
+    kode_self_drops_t const d = { total };
+    (void)memcpy(m, &h, sizeof(h));
+    (void)memcpy(&m[sizeof(h)], &d, sizeof(d));
+    fake_peer_deliver(KODE_MSG_RSP, m, sizeof(m));
+}
+
 TEST_CASE("info's c5 row says what the KODE services hold, or - when unknown",
           "[console_info]")
 {
@@ -448,10 +460,15 @@ TEST_CASE("info's c5 row says what the KODE services hold, or - when unknown",
     c5_info(2U, 1U, (uint8_t)(KODE_ID_F_KEY | KODE_ID_F_CERT));
     fake_klog_reset();
     type_line("info");
-    char want[64];
-    (void)snprintf(want, sizeof(want), "power=running wire=%u vault=2 btkeys=1 id=cert",
+    char want[80];
+    (void)snprintf(want, sizeof(want), "power=running wire=%u vault=2 btkeys=1 id=cert drops=-",
                    (unsigned)KODE_WIRE_VERSION);
     TEST_ASSERT_TRUE(replied(want));
+
+    c5_drops(4294967295U);
+    fake_klog_reset();
+    type_line("info");
+    TEST_ASSERT_TRUE(replied("id=cert drops=4294967295"));
 
     c5_info(0U, 0U, (uint8_t)(KODE_ID_F_KEY | KODE_ID_F_CERT | KODE_ID_F_LOCKED));
     fake_klog_reset();
@@ -468,7 +485,7 @@ TEST_CASE("info's c5 row says what the KODE services hold, or - when unknown",
     kdrv_c5svc_forget();
     fake_klog_reset();
     type_line("info");
-    TEST_ASSERT_TRUE(replied("power=running wire=- vault=- btkeys=- id=-"));
+    TEST_ASSERT_TRUE(replied("power=running wire=- vault=- btkeys=- id=- drops=-"));
 
     Mockkdrv_slot_Destroy();
 }

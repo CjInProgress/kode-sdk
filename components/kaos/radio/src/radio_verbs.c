@@ -122,6 +122,7 @@ static bool scan_gen_stale(uint8_t gen)
 
 #define RADIO_V_C5_TEXT_MAX   32U  /**< Room for the C5 image's project, version or IDF name. */
 #define RADIO_V_SVC_TEXT_MAX  64U  /**< Room for `info`'s KODE-services words. */
+#define RADIO_V_U32_TEXT_MAX  11U  /**< Room for a uint32_t in decimal.        */
 #define RADIO_V_B64_IN    3U  /**< Bytes base64 takes at a time... */
 #define RADIO_V_B64_OUT   4U  /**< ...and the characters it writes for them. */
 /** @brief Room for @p n bytes as base64, padding and terminator included. */
@@ -1719,11 +1720,23 @@ static void radio_info(void)
         (void)snprintf(svc, sizeof(svc), "%s",
                        "wire=- vault=- btkeys=- id=-");
     }
-    console_reply(">|c5=running project=%s version=%s idf=%s recog=%s power=%s %s",
+    /* Packets the C5 threw away; `-` from a C5 that does not count them. */
+    char drops[RADIO_V_U32_TEXT_MAX];
+    uint32_t thrown;
+
+    if ( kdrv_c5svc_drops(&thrown) )
+    {
+        (void)snprintf(drops, sizeof(drops), "%" PRIu32, thrown);
+    }
+    else
+    {
+        (void)snprintf(drops, sizeof(drops), "-");
+    }
+    console_reply(">|c5=running project=%s version=%s idf=%s recog=%s power=%s %s drops=%s",
           console_kv_text(qp, sizeof(qp), project),
           console_kv_text(qv, sizeof(qv), version),
           console_kv_text(qi, sizeof(qi), idf),
-          recog, power, svc);
+          recog, power, svc, drops);
 }
 
 /** @brief AO_Radio's answers to the verb in flight. */
