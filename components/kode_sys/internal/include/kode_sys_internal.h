@@ -661,6 +661,13 @@ kode_status_t kode_block_file_write_start(const char *path, const void *data, ui
 /* ---- The network: needs Wi-Fi joined; without CONFIG_KODEOS_NET every call links and answers KODE_DENIED ---- */
 
 /**
+ * @brief Whether AO_Net has taken in the address the join gave: it does a moment after the driver has it.
+ * @note Never waits.
+ * @return true when AO_Net is online; false until then, and without CONFIG_KODEOS_NET.
+ */
+bool kode_sys_net_online(void);
+
+/**
  * @brief Resolve @p host to an IPv4 address.
  * @note Blocks.
  * @param host The name.

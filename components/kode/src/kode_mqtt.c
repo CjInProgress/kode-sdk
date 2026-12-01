@@ -14,6 +14,7 @@
 #include "kode_entry.h"
 #include "kode_standard_ao.h"
 #include "kode_sys.h"
+#include "kode_sys_internal.h"
 
 _Static_assert(KODE_MQTT_URI_LIMIT == (KODE_MQTT_URI_MAX - 1U),
                "the address limit is what the request event carries, less its NUL");
@@ -36,7 +37,7 @@ _Static_assert(KODE_MQTT_WAIT_MS > KODE_MQTT_CONNECT_MS,
 /** @brief What the error text shows for an address that is NULL. */
 #define MQTT_NULL_SHOWN "(null)"
 
-/** @brief How long a connect is asked again while AO_Net has not taken in an address the board holds, in ms. */
+/** @brief How long a connect waits for AO_Net to take in an address the board holds, in ms. */
 #define MQTT_NET_MS 2000U
 
 /** @brief Why a call is refused while the Kode channel holds the client. */
@@ -405,15 +406,13 @@ static void mqtt_answer_fail(const char *uri, uint8_t err)
  * @brief Wait for the client to be up on @p uri; the error is set on failure.
  * @param uri     The broker asked.
  * @param answers The answers counted when the request was posted.
- * @param no_net  Out: AO_Net answered that it has no network.
  * @return true when the client is up.
  */
-static bool mqtt_wait_up(const char *uri, uint32_t answers, bool *no_net)
+static bool mqtt_wait_up(const char *uri, uint32_t answers)
 {
     mqtt_watch_t w = { uri, answers, KODE_SYS_MQTT_ERR_NONE, MQTT_WAITING, KODE_OK };
 
     (void)kode_retry(&mqtt_watch_attempt, &w, KODE_MQTT_WAIT_MS);
-    *no_net = (MQTT_ANSWERED == w.outcome) && (KODE_SYS_MQTT_ERR_NO_NET == w.err);
     switch ( w.outcome )
     {
     case MQTT_JOINED:
@@ -445,24 +444,11 @@ static bool mqtt_has_address(void)
     return (kode_sys_wifi_status(&st) == KODE_OK) && (KODE_SYS_WIFI_STATE_GOT_IP == st.state);
 }
 
-/** @brief A connect and how it ended. */
-typedef struct {
-    const char *uri;     /**< The broker.                              */
-    bool        up;      /**< The client is up on it.                  */
-    bool        no_net;  /**< AO_Net answered that it has no network.  */
-} mqtt_dial_t;
-
-/** @brief One connect: true unless AO_Net has not yet taken in the address the board holds. */
-static bool mqtt_dial_attempt(void *ctx)
+/** @brief One look: true once AO_Net is online, or when the board holds no address for it to take in. */
+static bool mqtt_net_heard(void *ctx)
 {
-    /* cppcheck-suppress misra-c2012-11.5 ; the context is the mqtt_dial_t mqtt_open() passed */
-    mqtt_dial_t *const d = (mqtt_dial_t *)ctx;
-    mqtt_post_t        p = { MQTT_OP_CONNECT, d->uri, NULL, 0U, KODE_ERROR, 0U };
-
-    d->no_net = false;
-    d->up     = mqtt_post(&p) && mqtt_wait_up(d->uri, p.answers, &d->no_net);
-    /* AO_Net goes online on the state AO_Radio publishes, a moment after the driver has the address. */
-    return d->up || !d->no_net || !mqtt_has_address();
+    (void)ctx;
+    return kode_sys_net_online() || !mqtt_has_address();
 }
 
 /**
@@ -485,10 +471,11 @@ static bool mqtt_open(const char *uri)
     }
     else if ( ok )
     {
-        mqtt_dial_t d = { uri, false, false };
+        mqtt_post_t p = { MQTT_OP_CONNECT, uri, NULL, 0U, KODE_ERROR, st.answers };
 
-        (void)kode_retry(&mqtt_dial_attempt, &d, MQTT_NET_MS);
-        ok = d.up;
+        /* AO_Net goes online on the state AO_Radio publishes, a moment after the driver has the address. */
+        (void)kode_retry(&mqtt_net_heard, NULL, MQTT_NET_MS);
+        ok = mqtt_post(&p) && mqtt_wait_up(uri, p.answers);
     }
     else
     {
