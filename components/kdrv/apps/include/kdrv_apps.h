@@ -246,7 +246,9 @@ kode_status_t kdrv_apps_erase_header(uint32_t offset);
  *               mailbox adoption asks for it). KAPPS_REQ_STATE_ARMED is the
  *               bootloader's to write, never kodeOS's, so it is refused here.
  * @return KODE_OK; KODE_DENIED before init; KODE_ERROR on a bad geometry, a
- *         state that is neither of the two, or a flash failure.
+ *         state that is neither of the two, an image whose header chain does
+ *         not hold together in @p size bytes, or a flash failure. A request
+ *         that is refused leaves the one standing as it was.
  */
 kode_status_t kdrv_apps_req_set(uint32_t offset, uint32_t size, uint32_t state);
 
