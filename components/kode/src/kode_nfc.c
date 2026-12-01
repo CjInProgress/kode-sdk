@@ -89,6 +89,9 @@ static atomic_bool s_nfc_running;
 /** @brief The reading is to end; the task reads it between windows. */
 static atomic_bool s_nfc_stop;
 
+/** @brief The reading's task waits in a watch of the antenna, or is about to. */
+static atomic_bool s_nfc_watching;
+
 /** @brief What a profile presents. */
 typedef enum {
     NFC_TYPE_TEXT,     /**< A Type-2 tag with a Text record.        */
@@ -693,7 +696,10 @@ static void reading_rest(uint32_t ms)
     }
 }
 
-/** @brief The reading's task: a window after a window until told to stop. */
+/**
+ * @brief The reading's task, until told to stop: a window, and after one that found nothing the reader
+ *        watches its antenna with the field down until something comes near.
+ */
 static void reading_task(void *arg)
 {
     knfc_tag_t tag;
@@ -701,25 +707,38 @@ static void reading_task(void *arg)
     (void)arg;
     while ( !atomic_load(&s_nfc_stop) )
     {
-        uint32_t rest = KODE_RETRY_STEP_MS;
+        uint32_t      rest = KODE_RETRY_STEP_MS;
+        kode_status_t rc;
 
         khal_mutex_lock(s_nfc_turn_lock);
-        if ( kode_block_nfc_read_tag(&tag, KODE_NFC_POLL_MS) != KODE_TIMEOUT )
+        rc = kode_block_nfc_read_tag(&tag, KODE_NFC_POLL_MS);
+        khal_mutex_unlock(s_nfc_turn_lock);
+        if ( KODE_TIMEOUT == rc )
+        {
+            /* Out of the turn: a call that comes meanwhile takes the reader from the watch. */
+            atomic_store(&s_nfc_watching, true);
+            (void)kode_block_nfc_wait_touch(KODE_NFC_WATCH_MS);
+            atomic_store(&s_nfc_watching, false);
+        }
+        else
         {
             /* A tag is heard once a second; a reader held from outside or absent is not hammered. */
             rest = KODE_NFC_REPEAT_MS;
         }
-        khal_mutex_unlock(s_nfc_turn_lock);
         /* Out of the reader for a moment, so a call waiting for its turn gets it. */
         reading_rest(rest);
     }
     atomic_store(&s_nfc_running, false);
 }
 
-/** @brief Whether the reading's task has ended. */
+/** @brief Whether the reading's task has ended; a watch it waits in is ended, however late it began. */
 static bool reading_ended(void *ctx)
 {
     (void)ctx;
+    if ( atomic_load(&s_nfc_watching) )
+    {
+        kode_block_nfc_wait_touch_end();
+    }
     return !atomic_load(&s_nfc_running);
 }
 

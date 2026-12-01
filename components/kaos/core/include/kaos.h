@@ -973,6 +973,30 @@ void nfc_field_request(void *out, uint32_t *rc, khal_sem_t done, uint32_t ms,
                        uint32_t gen, uint32_t *ack, QActive *to);
 
 /**
+ * @brief Wait up to @p ms for something to come near the antenna, the field down
+ *        (NFC_WATCH_REQ_SIG).
+ *
+ * The reader watches its antenna by itself and says when it changes: a tag, a
+ * hand or a piece of metal, put there or taken away. What it was is the next
+ * read's to say. Any other request ends the watch and is served; a second
+ * watch takes its place.
+ *
+ * @param rc   Out: KODE_OK something came near, KODE_TIMEOUT nothing did,
+ *             KODE_DENIED another request took the reader, KODE_IO_ERROR no
+ *             reader, KODE_ERROR it would not start, KODE_NO_RESOURCES when
+ *             the event pool was empty (answered at once). May be NULL.
+ * @param done Signalled when the request is over. May be NULL.
+ * @param ms   How long to watch, not zero.
+ * @param gen  The caller's tag for this request.
+ * @param ack  Where @p gen is written back, just before @p done. May be NULL.
+ */
+void nfc_watch_request(uint32_t *rc, khal_sem_t done, uint32_t ms, uint32_t gen,
+                       uint32_t *ack);
+
+/** @brief End the watch there is, which answers KODE_DENIED. Nothing with none, or no event for it. */
+void nfc_watch_end_request(void);
+
+/**
  * @brief Present the Dot as a passive NFC-A card (NFC_EMU_REQ_SIG).
  *
  * The field stays off; a driver worker serves Type-2 READs and AO_Nfc publishes
