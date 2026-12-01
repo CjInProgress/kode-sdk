@@ -7246,7 +7246,8 @@ static void radio_reconcile_next(Radio * const me)
  *
  * Either way the chain goes on from its start: BLE, then the wifi step -
  * which is state alone after an adoption that worked, and the autojoin round
- * after one that did not.
+ * after one that did not. An adoption that worked pays an autojoin that
+ * waited for the link.
  *
  * @param me The AO.
  * @param rc What the adoption answered.
@@ -7258,6 +7259,12 @@ static void radio_adopt_done(Radio * const me, kode_status_t rc)
     {
         KLOG_N(TAG, "Wi-Fi adopted from the parked C5");
         me->wifi_adopted = true;
+        if ( (uint8_t)WOWED_AUTO == me->wifi_owed )
+        {
+            /* It asked for a network and the board is on one: a round now
+             * would step off it to join it again. */
+            wifi_owed_clear(me);
+        }
         radio_hint_learn(me);
         /* The C5 may hold the power save the last firmware left it in, so
          * what this side believes it holds is the opposite of what it wants:
