@@ -96,6 +96,33 @@ static void slot_chain(esp_partition_subtype_t sub, uint32_t data_len)
 /** @brief A segment length that fits any slot: the chain of an image that holds together. */
 #define SLOT_SEG_LEN  16U
 
+/**
+ * @brief The first byte of a slot: 0xE9 for one with the head of an image, 0xFF for one erased.
+ * @param sub The slot's subtype.
+ */
+static uint8_t slot_head(esp_partition_subtype_t sub)
+{
+    uint8_t head = 0U;
+
+    TEST_ASSERT_EQUAL_INT(ESP_OK, esp_partition_read(app_part(sub), 0U, &head, sizeof(head)));
+    return head;
+}
+
+/** @brief What an erased slot starts with. */
+#define SLOT_BLANK    0xFFU
+
+/** @brief Open a session on ota_1 and write to it, with the head of an image laid there. */
+static void slot_session_written(void)
+{
+    static const uint8_t data[8] = { 0 };
+
+    expect_begin_ok();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_slot_begin());
+    esp_ota_write_ExpectAnyArgsAndReturn(ESP_OK);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_slot_write(data, sizeof(data)));
+    slot_chain(ESP_PARTITION_SUBTYPE_APP_OTA_1, SLOT_SEG_LEN);
+}
+
 /* ---- Which slot ------------------------------------------------------------ */
 
 /* The ping-pong in one case. Running from ota_0 means the writable slot is
@@ -850,6 +877,95 @@ TEST_CASE("an image with no description to read is refused at the end",
     esp_ota_end_ExpectAnyArgsAndReturn(ESP_OK);
     esp_ota_get_partition_description_ExpectAnyArgsAndReturn(ESP_ERR_NOT_FOUND);
     TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_slot_end());
+
+    slot_done();
+}
+
+/* The bootloader that finds the running slot damaged boots whatever verifies in
+ * the other one, and an image that was refused or given up verifies when all of
+ * it was written: an app's would run in the OS's place, with no way back from
+ * the board. */
+TEST_CASE("an image refused at the end is not left to boot", "[kdrv_slot]")
+{
+    esp_app_desc_t desc;
+
+    slot_fresh(ESP_PARTITION_SUBTYPE_APP_OTA_0);
+    slot_session_written();
+    esp_ota_end_ExpectAnyArgsAndReturn(ESP_OK);
+    expect_desc(&desc, "buttons_led");
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_slot_end());
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(SLOT_BLANK, slot_head(ESP_PARTITION_SUBTYPE_APP_OTA_1),
+                                   "another project's");
+    slot_session_written();
+    esp_ota_end_ExpectAnyArgsAndReturn(ESP_OK);
+    esp_ota_get_partition_description_ExpectAnyArgsAndReturn(ESP_ERR_NOT_FOUND);
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_slot_end());
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(SLOT_BLANK, slot_head(ESP_PARTITION_SUBTYPE_APP_OTA_1),
+                                   "one with no description");
+    slot_session_written();
+    esp_ota_end_ExpectAnyArgsAndReturn(ESP_ERR_OTA_VALIDATE_FAILED);
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_slot_end());
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(SLOT_BLANK, slot_head(ESP_PARTITION_SUBTYPE_APP_OTA_1),
+                                   "one that does not verify");
+    slot_session_written();
+    slot_chain(ESP_PARTITION_SUBTYPE_APP_OTA_1, 0x7FFFFFF0U);
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_slot_end());
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(SLOT_BLANK, slot_head(ESP_PARTITION_SUBTYPE_APP_OTA_1),
+                                   "one whose segments leave the slot");
+
+    slot_done();
+}
+
+TEST_CASE("an image that is taken is left whole", "[kdrv_slot]")
+{
+    esp_app_desc_t   desc;
+    kdrv_slot_desc_t running;
+
+    slot_fresh(ESP_PARTITION_SUBTYPE_APP_OTA_0);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_running_desc(&running));
+    slot_session_written();
+    esp_ota_end_ExpectAnyArgsAndReturn(ESP_OK);
+    expect_desc(&desc, running.project);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_slot_end());
+    kdrv_slot_abort();
+    TEST_ASSERT_EQUAL_HEX8(ESP_IMAGE_HEADER_MAGIC, slot_head(ESP_PARTITION_SUBTYPE_APP_OTA_1));
+
+    slot_done();
+}
+
+TEST_CASE("an image given up is not left to boot", "[kdrv_slot]")
+{
+    slot_fresh(ESP_PARTITION_SUBTYPE_APP_OTA_0);
+    slot_session_written();
+    kdrv_slot_abort();
+    TEST_ASSERT_EQUAL_HEX8(SLOT_BLANK, slot_head(ESP_PARTITION_SUBTYPE_APP_OTA_1));
+
+    slot_done();
+}
+
+/* What was there is the kodeOS from before, and nothing has been written over it. */
+TEST_CASE("a session given up with nothing written leaves the slot as it was", "[kdrv_slot]")
+{
+    static const uint8_t data[8] = { 0 };
+
+    slot_fresh(ESP_PARTITION_SUBTYPE_APP_OTA_0);
+    slot_chain(ESP_PARTITION_SUBTYPE_APP_OTA_1, SLOT_SEG_LEN);
+    expect_begin_ok();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_slot_begin());
+    kdrv_slot_abort();
+    TEST_ASSERT_EQUAL_HEX8(ESP_IMAGE_HEADER_MAGIC, slot_head(ESP_PARTITION_SUBTYPE_APP_OTA_1));
+
+    /* Nor does a session before it count as this one's. */
+    expect_begin_ok();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_slot_begin());
+    esp_ota_write_ExpectAnyArgsAndReturn(ESP_OK);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_slot_write(data, sizeof(data)));
+    kdrv_slot_abort();
+    slot_chain(ESP_PARTITION_SUBTYPE_APP_OTA_1, SLOT_SEG_LEN);
+    expect_begin_ok();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_slot_begin());
+    kdrv_slot_abort();
+    TEST_ASSERT_EQUAL_HEX8(ESP_IMAGE_HEADER_MAGIC, slot_head(ESP_PARTITION_SUBTYPE_APP_OTA_1));
 
     slot_done();
 }

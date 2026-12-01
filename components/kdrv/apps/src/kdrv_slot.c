@@ -47,6 +47,7 @@ _Static_assert(KSLOT_SEQ_STRIDE == SPI_FLASH_SEC_SIZE,
 #define SLOT_ERASE_HDR (64U * 1024U)  /* enough to kill an image header */
 
 static esp_ota_handle_t s_ota;
+static bool             s_wrote;   /**< The open session has written to the slot. */
 
 /** @brief The partition table's subtype of each kdrv_slot_id_t. */
 static const esp_partition_subtype_t SLOT_SUBTYPES[KDRV_SLOT_ID_COUNT] = {
@@ -167,6 +168,7 @@ kode_status_t kdrv_slot_begin(void)
      * asked for its next update in the moments after the last one has answered
      * for this one, so it does not make whoever asked wait for AO_Boot. */
     (void)kdrv_slot_confirm_self();
+    s_wrote = false;
     esp_err_t const err = esp_ota_begin(p, OTA_WITH_SEQUENTIAL_WRITES, &s_ota);
     if ( ESP_OK != err )
     {
@@ -191,6 +193,7 @@ kode_status_t kdrv_slot_write(const void *data, size_t len)
     {
         return KODE_DENIED;
     }
+    s_wrote = true;
     esp_err_t const err = kdrv_bounce_write(&slot_put, NULL, data, len);
     if ( ESP_OK != err )
     {
@@ -235,12 +238,12 @@ static kode_status_t slot_is_ours(void)
     return KODE_OK;
 }
 
-kode_status_t kdrv_slot_end(void)
+/**
+ * @brief Judge the image in the slot and close the session.
+ * @return KODE_OK; KODE_ERROR when the image is not an update of this firmware.
+ */
+static kode_status_t slot_judge(void)
 {
-    if ( 0 == s_ota )
-    {
-        return KODE_DENIED;
-    }
     /* esp_ota_end() hashes the image by the lengths its own header declares
      * (see kdrv_image_walk.h): one whose segments leave the slot is refused
      * here, unhashed, and the session given up. */
@@ -264,12 +267,43 @@ kode_status_t kdrv_slot_end(void)
     return slot_is_ours();
 }
 
+/**
+ * @brief Erase the head of what the session wrote, when it wrote anything.
+ *
+ * The bootloader that finds the running slot damaged boots whatever verifies
+ * in the other: an image refused or given up must not be there for it. A
+ * session that wrote nothing leaves the kodeOS from before where it was.
+ */
+static void slot_unwrite(void)
+{
+    if ( s_wrote )
+    {
+        (void)kdrv_slot_erase();
+    }
+}
+
+kode_status_t kdrv_slot_end(void)
+{
+    if ( 0 == s_ota )
+    {
+        return KODE_DENIED;
+    }
+    kode_status_t const rc = slot_judge();
+
+    if ( KODE_OK != rc )
+    {
+        slot_unwrite();
+    }
+    return rc;
+}
+
 void kdrv_slot_abort(void)
 {
     if ( 0 != s_ota )
     {
         (void)esp_ota_abort(s_ota);
         s_ota = 0;
+        slot_unwrite();
     }
 }
 
