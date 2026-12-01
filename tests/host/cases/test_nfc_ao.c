@@ -2137,6 +2137,65 @@ TEST_CASE("an app AO's stop of a card the console opened is refused, and the con
     ask_down();
 }
 
+/* ---- The key sweep: every answer is an event, and every event goes back ------ */
+
+/** @brief The block a sweep is asked to open. */
+#define SWEEP_BLOCK  4U
+
+/** @brief Ticks that outlast the window in which a sweep or a dump finds its card. */
+#define SWEEP_TICKS  (QF_SUPPORT_STEPS(KODE_NFC_TEST_FIELD_MS) + 2U)
+
+/** @brief The free blocks of the pool a sweep's and a dump's answers come from. */
+static uint16_t answers_free(void)
+{
+    return QF_getPoolFree(1U);
+}
+
+/** @brief The spy's next event, which says the sweep tried no key of no card; then it goes back. */
+static void sweep_found_no_card(void)
+{
+    const NfcKeysRspEvt *const a = (const NfcKeysRspEvt *)ask_take(NFC_KEYS_RSP_SIG);
+
+    TEST_ASSERT_FALSE(a->found);
+    TEST_ASSERT_FALSE(a->have_tag);
+    TEST_ASSERT_EQUAL_UINT8(SWEEP_BLOCK, a->block);
+    TEST_ASSERT_EQUAL_UINT32(0U, a->tried);
+    ao_spy_drain();
+}
+
+TEST_CASE("a sweep refused, or with no card to sweep, gives its answer's block back",
+          "[nfc_ao][sweep]")
+{
+    uint16_t before;
+
+    ask_up();
+    before = answers_free();
+
+    /* The chip refuses the field. */
+    kdrv_st25r3916_discover_start_ExpectAndReturn(KODE_ERROR);
+    nfc_keys_request(ao_spy(), SWEEP_BLOCK);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    sweep_found_no_card();
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(before, answers_free(), "a refusal by the chip kept a block");
+
+    /* A card never comes: one sweep is under way, and a second is refused. */
+    kdrv_st25r3916_discover_start_ExpectAndReturn(KODE_OK);
+    nfc_keys_request(ao_spy(), SWEEP_BLOCK);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_settle(AO_Nfc));
+    nfc_keys_request(ao_spy(), SWEEP_BLOCK);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_settle(AO_Nfc));
+    sweep_found_no_card();
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(before, answers_free(), "a refusal by the reader kept a block");
+
+    kdrv_st25r3916_worker_Ignore();
+    kdrv_st25r3916_activated_IgnoreAndReturn(false);
+    kdrv_st25r3916_field_off_Expect();
+    (void)qf_support_tick(AO_Nfc, SWEEP_TICKS);
+    sweep_found_no_card();
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(before, answers_free(), "a sweep of no card kept a block");
+    ask_down();
+}
+
 /* ---- The board's rest ------------------------------------------------------- */
 
 /* The field down and the oscillator asleep is what field_off() is, and it is

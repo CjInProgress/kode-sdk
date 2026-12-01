@@ -158,6 +158,7 @@ static void row_retry(Nfc * const me);
 static void dump_step(Nfc * const me);
 static void dump_finish(Nfc * const me);
 static void dump_refuse(Nfc * const me, QActive *who);
+static void sweep_refuse(Nfc * const me, QActive *who, uint8_t block);
 
 /* ---- The asks: kode_sys's requests, answered to the asking AO --------------
  * One door per asker and kind: an ask takes it, the answer opens it again
@@ -463,17 +464,7 @@ static void req_empty(Nfc * const me)
     }
     if ( REQ_SWEEP == r->kind )
     {
-        NfcKeysRspEvt *ev = Q_NEW_X(NfcKeysRspEvt, 0U, NFC_KEYS_RSP_SIG);
-        if ( NULL != ev )
-        {
-            (void)memset(ev, 0, sizeof(*ev));
-            ev->super.sig = (QSignal)NFC_KEYS_RSP_SIG;
-            ev->block     = me->sweep_block;
-            if ( NULL != me->sweep_who )
-            {
-                QACTIVE_POST(me->sweep_who, &ev->super, &me->super);
-            }
-        }
+        sweep_refuse(me, me->sweep_who, me->sweep_block);
         me->sweep_who = NULL;
         me->windows  += 1U;
         r->kind = REQ_NONE;
@@ -1266,6 +1257,34 @@ static char sweep_type_ch(knfc_mfc_key_t t)
 }
 
 /**
+ * @brief Answer a sweep that swept no card: refused, or nothing was there.
+ *
+ * @param me    The AO.
+ * @param who   Who asked.
+ * @param block The block it was to open.
+ */
+static void sweep_refuse(Nfc * const me, QActive *who, uint8_t block)
+{
+    NfcKeysRspEvt *ev = NULL;
+
+    if ( NULL != who )
+    {
+        ev = Q_NEW_X(NfcKeysRspEvt, 0U, NFC_KEYS_RSP_SIG);
+    }
+    if ( NULL != ev )
+    {
+        /* Field by field: the event's own header is QP's. */
+        ev->found    = false;
+        ev->have_tag = false;
+        ev->block    = block;
+        (void)memset(ev->key, 0, sizeof(ev->key));
+        ev->type     = 0U;
+        ev->tried    = 0U;
+        QACTIVE_POST(who, &ev->super, &me->super);
+    }
+}
+
+/**
  * @brief Report a finished sweep and let the field down.
  *
  * @param me    The AO.
@@ -1629,17 +1648,7 @@ static void keys_start(Nfc * const me, QActive *who, uint8_t block)
 {
     if ( !me->present || (REQ_NONE != me->req.kind) || me->sweeping )
     {
-        NfcKeysRspEvt *ev = Q_NEW_X(NfcKeysRspEvt, 0U, NFC_KEYS_RSP_SIG);
-        if ( NULL != ev )
-        {
-            (void)memset(ev, 0, sizeof(*ev));
-            ev->super.sig = (QSignal)NFC_KEYS_RSP_SIG;
-            ev->block     = block;
-            if ( NULL != who )
-            {
-                QACTIVE_POST(who, &ev->super, &me->super);
-            }
-        }
+        sweep_refuse(me, who, block);
         return;
     }
 
@@ -1651,17 +1660,7 @@ static void keys_start(Nfc * const me, QActive *who, uint8_t block)
     if ( kdrv_st25r3916_discover_start() != KODE_OK )
     {
         me->req.kind = REQ_NONE;
-        NfcKeysRspEvt *ev = Q_NEW_X(NfcKeysRspEvt, 0U, NFC_KEYS_RSP_SIG);
-        if ( NULL != ev )
-        {
-            (void)memset(ev, 0, sizeof(*ev));
-            ev->super.sig = (QSignal)NFC_KEYS_RSP_SIG;
-            ev->block     = block;
-            if ( NULL != who )
-            {
-                QACTIVE_POST(who, &ev->super, &me->super);
-            }
-        }
+        sweep_refuse(me, who, block);
         return;
     }
     me->field = true;
