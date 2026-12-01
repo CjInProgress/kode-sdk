@@ -134,6 +134,35 @@ kode_status_t kdrv_st25r3916_active_tag(uint8_t *uid, uint8_t *uid_len,
 void kdrv_st25r3916_field_off(void);
 
 /**
+ * @brief Watch the antenna with the field and the oscillator down.
+ *
+ * The chip's wake-up mode: every 100 ms it drives the antenna for
+ * microseconds, measures the amplitude and raises its interrupt when it has
+ * moved from the reference. The reference is the last measurement of the
+ * watch before: what came or went since wakes this one at once. The first
+ * watch takes its own first measurement, and what is already on the antenna is
+ * part of it.
+ *
+ * @return KODE_OK when the chip watches; KODE_DENIED with no chip, with the
+ *         field up, or while a listen window, an emulation window or a watch
+ *         is open; KODE_ERROR when RFAL refused.
+ */
+kode_status_t kdrv_st25r3916_wakeup_start(void);
+
+/**
+ * @brief Has the antenna changed since kdrv_st25r3916_wakeup_start()?
+ *
+ * Also what takes the reference: nothing is noticed until it has been called
+ * once after the chip's first measurement, 100 ms at the most.
+ *
+ * @return true from the first change on; false with no watch open.
+ */
+bool kdrv_st25r3916_wakeup_woke(void);
+
+/** @brief End the watch and leave the reader at rest. Safe with none open. */
+void kdrv_st25r3916_wakeup_stop(void);
+
+/**
  * @brief Raise a continuous 13.56 MHz field at maximum drive, for FCC bench use.
  *
  * The certification path (FCC 15.225): the reader wakes from rest, its Tx

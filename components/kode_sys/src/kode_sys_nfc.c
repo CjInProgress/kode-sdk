@@ -67,12 +67,14 @@ static char        *s_nfc_block;              /**< A text and its NUL, or a mess
 static size_t       s_nfc_len;                /**< Bytes of s_nfc_block.              */
 uint32_t     kode_sys_nfc_rc;                 /**< The exchange's kode_status_t.      */
 static uint32_t     s_nfc_emu_reads;          /**< READs served, on a stop.           */
+khal_sem_t   kode_sys_nfc_watch_sem;          /**< AO_Nfc signals a watch's end.      */
 uint32_t     kode_sys_nfc_ack;                /**< Whose NFC answer that is.          */
 
 void kode_sys_nfc_init(void)
 {
     kode_sys_nfc_sem = khal_sem_create();
     s_nfc_lock       = khal_mutex_create();
+    kode_sys_nfc_watch_sem = khal_sem_create();
 }
 
 /**
@@ -148,6 +150,37 @@ kode_status_t kode_block_nfc_read_tag(knfc_tag_t *out, uint32_t ms)
     }
     kode_sys_nfc_release();
     return rc;
+}
+
+kode_status_t kode_block_nfc_wait_touch(uint32_t ms)
+{
+    kode_status_t rc = KODE_ERROR;
+
+    if ( 0U < ms )
+    {
+        static uint32_t s_gen;   /* This wait's; never 0. */
+        static uint32_t s_rc;    /* What AO_Nfc answered. */
+        static uint32_t s_ack;   /* Whose answer it is.   */
+
+        s_gen += 1U;
+        if ( 0U == s_gen )
+        {
+            s_gen = 1U;
+        }
+        s_rc = (uint32_t)KODE_TIMEOUT;
+        rc   = KODE_TIMEOUT;
+        nfc_watch_request(&s_rc, kode_sys_nfc_watch_sem, ms, s_gen, &s_ack);
+        if ( kode_sys_answer_await(kode_sys_nfc_watch_sem, &s_ack, s_gen, ms + KODE_NFC_WAIT_MARGIN_MS) )
+        {
+            rc = (kode_status_t)s_rc;
+        }
+    }
+    return rc;
+}
+
+void kode_block_nfc_wait_touch_end(void)
+{
+    nfc_watch_end_request();
 }
 
 /**

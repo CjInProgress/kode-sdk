@@ -96,6 +96,9 @@ static bool                 s_present;
 static bool                 s_field;
 static bool                 s_listening; /**< A listen window is open.      */
 static bool                 s_emulating; /**< An emulation window is open.   */
+static bool                 s_watching;  /**< The chip watches its antenna.  */
+static bool                 s_wake_kept; /**< s_wake_ref holds a reference.   */
+static uint8_t              s_wake_ref;  /**< What the last watch measured last. */
 static knfc_power_state_t   s_power;     /**< Rest/wake state; see nfc_power_set. */
 static uint8_t              s_identity;
 static uint32_t             s_tags;
@@ -591,8 +594,9 @@ kode_status_t kdrv_st25r3916_discover_start(void)
     /* A listen window measures with the transmitter off; a field raised under
      * it would be the Dot measuring itself. Its owner ends it first. An
      * emulation window is the same argument inverted - the chip is a target,
-     * not a poller - so a field refuses under it too. */
-    if ( !s_present || s_listening || s_emulating )
+     * not a poller - so a field refuses under it too, and under a watch, whose
+     * chip sleeps. */
+    if ( !s_present || s_listening || s_emulating || s_watching )
     {
         return KODE_DENIED;
     }
@@ -809,9 +813,9 @@ static void cert_carrier_stop(void)
 kode_status_t kdrv_st25r3916_cert_carrier(bool modulated)
 {
     /* Refused before the field_off() below, which would close an open listen
-     * or emulation window behind its owner's back: the owner ends it, not
-     * this. */
-    if ( !s_present || s_listening || s_emulating )
+     * or emulation window, or a watch, behind its owner's back: the owner ends
+     * it, not this. */
+    if ( !s_present || s_listening || s_emulating || s_watching )
     {
         return KODE_DENIED;
     }
@@ -1017,7 +1021,7 @@ kode_status_t kdrv_st25r3916_listen_begin(void)
     uint8_t       aux   = 0U;
     kode_status_t st    = KODE_OK;
 
-    if ( !s_present || s_field || s_listening || s_emulating )
+    if ( !s_present || s_field || s_listening || s_emulating || s_watching )
     {
         return KODE_DENIED;
     }
@@ -1190,6 +1194,8 @@ void kdrv_st25r3916_field_off(void)
     {
         (void)listen_close();
     }
+    /* And an open watch, for the same reason. */
+    kdrv_st25r3916_wakeup_stop();
 
 #if CONFIG_KODEOS_NFC_CERT
     /* A certification carrier is taken down here like any other field, but it
@@ -1207,6 +1213,88 @@ void kdrv_st25r3916_field_off(void)
     /* The request is over: drop the oscillator too, back to the resting state
      * the reader holds between uses. Harmless when already resting. */
     (void)nfc_power_set(KNFC_POWER_RESTING);
+}
+
+/* ==========================================================================
+ * The watch: the chip's wake-up mode, with the field and the oscillator down
+ * ========================================================================== */
+
+/** @brief How often the chip measures its antenna: a touch is noticed as soon as a discovery's next poll would see it. */
+#define WAKE_PERIOD  RFAL_WUM_PERIOD_100MS
+
+/** @brief How far the amplitude moves from its reference before it is a change, in the chip's steps. */
+#define WAKE_DELTA   2U
+
+kode_status_t kdrv_st25r3916_wakeup_start(void)
+{
+    rfalWakeUpConfig cfg = { 0 };
+
+    if ( !s_present || s_field || s_listening || s_emulating || s_watching )
+    {
+        return KODE_DENIED;
+    }
+    if ( nfc_power_set(KNFC_POWER_AWAKE) != KODE_OK )
+    {
+        return KODE_ERROR;
+    }
+
+    cfg.period         = WAKE_PERIOD;
+    cfg.indAmp.enabled = true;
+    cfg.indAmp.delta   = WAKE_DELTA;
+    if ( s_wake_kept )
+    {
+        cfg.indAmp.reference = s_wake_ref;
+    }
+    else
+    {
+        /* The reference is the mode's own first measurement: one taken in
+         * ready mode differs from what the chip measures asleep. */
+        cfg.refWU.enabled    = true;
+        cfg.refWU.refDelay   = RFAL_WUM_PERIOD_10MS;
+        cfg.indAmp.reference = RFAL_WUM_REFERENCE_AUTO;
+    }
+
+    ReturnCode rc = rfalWakeUpModeStart(&cfg);
+    if ( RFAL_ERR_NONE != rc )
+    {
+        KLOG_W(TAG, "the wake-up mode was refused: %d", (int)rc);
+        (void)nfc_power_set(KNFC_POWER_RESTING);
+        return KODE_ERROR;
+    }
+    s_watching = true;
+    return KODE_OK;
+}
+
+bool kdrv_st25r3916_wakeup_woke(void)
+{
+    bool woke = false;
+
+    if ( s_watching )
+    {
+        rfalWorker();
+        woke = rfalWakeUpModeHasWoke();
+    }
+    return woke;
+}
+
+void kdrv_st25r3916_wakeup_stop(void)
+{
+    if ( s_watching )
+    {
+        rfalWakeUpInfo info = { 0 };
+
+        rfalWorker();
+        /* What it measured last, a change or not: what moves between this watch and the next is a change too. */
+        if ( (rfalWakeUpModeGetInfo(true, &info) == RFAL_ERR_NONE) && (RFAL_WUM_REFERENCE_AUTO > info.indAmp.lastMeas) )
+        {
+            s_wake_kept = true;
+            s_wake_ref  = info.indAmp.lastMeas;
+        }
+        KLOG_D(TAG, "watch: reference %u, last %u", (unsigned)info.indAmp.reference, (unsigned)info.indAmp.lastMeas);
+        (void)rfalWakeUpModeStop();
+        s_watching = false;
+        (void)nfc_power_set(KNFC_POWER_RESTING);
+    }
 }
 
 /* ==========================================================================
@@ -1739,7 +1827,7 @@ kode_status_t kdrv_st25r3916_emulate_start(const knfc_emu_card_t *card)
     {
         return KODE_DENIED;
     }
-    if ( !s_present || s_field || s_listening || s_emulating )
+    if ( !s_present || s_field || s_listening || s_emulating || s_watching )
     {
         return KODE_DENIED;
     }

@@ -97,6 +97,8 @@ extern khal_sem_t kode_sys_nfc_sem;
 extern uint32_t   kode_sys_nfc_ack;
 /** @brief The kode_status_t of the NFC exchange or carrier in flight. */
 extern uint32_t   kode_sys_nfc_rc;
+/** @brief The semaphore AO_Nfc signals when a watch ends. */
+extern khal_sem_t kode_sys_nfc_watch_sem;
 /** @brief The semaphore AO_Rfid signals when a request ends. */
 extern khal_sem_t kode_sys_rfid_sem;
 /** @brief Whose answer the last RFID signal carried. */

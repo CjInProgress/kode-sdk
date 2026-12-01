@@ -319,6 +319,21 @@ kode_status_t kode_block_mag_cal_clear(void);
 kode_status_t kode_block_nfc_read_tag(knfc_tag_t *out, uint32_t ms);
 
 /**
+ * @brief Wait up to @p ms for something to come near the antenna, the field down.
+ * @note Blocks, for one task at a time. It holds the reader from nobody: any other NFC
+ *       request ends the wait.
+ * @param ms How long.
+ * @return KODE_OK when something came near or went away. KODE_TIMEOUT when nothing did.
+ *         KODE_DENIED when another request took the reader, or kode_block_nfc_wait_touch_end()
+ *         ended the wait. KODE_IO_ERROR with no reader, KODE_NO_RESOURCES with no event,
+ *         KODE_ERROR for a zero @p ms or a reader that would not watch.
+ */
+kode_status_t kode_block_nfc_wait_touch(uint32_t ms);
+
+/** @brief End kode_block_nfc_wait_touch()'s wait, from another task. Nothing when there is none. */
+void kode_block_nfc_wait_touch_end(void);
+
+/**
  * @brief Wait for a tag and copy its NDEF message into @p out as text (a URI record as its full URI).
  * @note Blocks (an AO uses kode_sys_nfc_ndef_read()). One NFC call at a time.
  * @param out Out: the message, NUL-terminated. Written only on KODE_OK.

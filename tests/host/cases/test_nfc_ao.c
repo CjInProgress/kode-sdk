@@ -21,6 +21,7 @@
 #include "kode_sys.h"
 #include "kode_sys_internal.h"
 #include "kode_cert.h"
+#include "kode_sys_priv.h"
 #include "knfc_field.h"
 #include "knfc_ndef.h"
 #include "kqp.h"
@@ -2194,6 +2195,335 @@ TEST_CASE("a sweep refused, or with no card to sweep, gives its answer's block b
     sweep_found_no_card();
     TEST_ASSERT_EQUAL_UINT16_MESSAGE(before, answers_free(), "a sweep of no card kept a block");
     ask_down();
+}
+
+/* ---- The watch: a touch waited for with the field down ---------------------- */
+
+/** @brief A watch's window, and the ticks it has. */
+#define WATCH_MS     200U
+#define WATCH_TICKS  20U
+
+/** @brief Ticks from one look at the chip to the next. */
+#define WATCH_LOOK_TICKS  5U
+
+static uint32_t s_watch_rc;
+static uint32_t s_watch_ack;
+
+/** @brief Open a watch of WATCH_MS, unanswered. */
+static void watch_open(void)
+{
+    s_watch_rc  = RC_UNWRITTEN;
+    s_watch_ack = 0U;
+    kdrv_st25r3916_wakeup_start_ExpectAndReturn(KODE_OK);
+    nfc_watch_request(&s_watch_rc, khal_sem_create(), WATCH_MS, 31U, &s_watch_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, fake_sem_signals(), "the watch answered as it opened");
+}
+
+/** @brief The watch is over and answered @p rc, once. */
+static void watch_answered(kode_status_t rc)
+{
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)rc, s_watch_rc);
+    TEST_ASSERT_EQUAL_UINT32(31U, s_watch_ack);
+}
+
+TEST_CASE("a watch answers when the chip says the antenna changed", "[nfc_ao][watch]")
+{
+    nfc_up();
+    watch_open();
+
+    /* A look every 50 ms, and nothing else in between. */
+    kdrv_st25r3916_wakeup_woke_ExpectAndReturn(false);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_tick(AO_Nfc, WATCH_LOOK_TICKS));
+    kdrv_st25r3916_wakeup_woke_ExpectAndReturn(true);
+    kdrv_st25r3916_wakeup_stop_Expect();
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_tick(AO_Nfc, WATCH_LOOK_TICKS));
+    watch_answered(KODE_OK);
+    TEST_ASSERT_EQUAL_UINT(1U, fake_sem_signals());
+    TEST_ASSERT_EQUAL_UINT(0U, qf_support_tick(AO_Nfc, 30U));
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a watch nothing wakes ends at its deadline", "[nfc_ao][watch]")
+{
+    nfc_up();
+    watch_open();
+
+    kdrv_st25r3916_wakeup_woke_IgnoreAndReturn(false);
+    (void)qf_support_tick(AO_Nfc, WATCH_TICKS - 1U);
+    TEST_ASSERT_EQUAL_UINT(0U, fake_sem_signals());
+    kdrv_st25r3916_wakeup_stop_Expect();
+    (void)qf_support_tick(AO_Nfc, 1U);
+    watch_answered(KODE_TIMEOUT);
+    TEST_ASSERT_EQUAL_UINT(1U, fake_sem_signals());
+    TEST_ASSERT_EQUAL_UINT(0U, qf_support_tick(AO_Nfc, 30U));
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a watch the chip refuses, or with no reader, is answered at once", "[nfc_ao][watch]")
+{
+    nfc_up();
+    s_watch_rc = RC_UNWRITTEN;
+    kdrv_st25r3916_wakeup_start_ExpectAndReturn(KODE_ERROR);
+    nfc_watch_request(&s_watch_rc, khal_sem_create(), WATCH_MS, 31U, &s_watch_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_ERROR);
+    TEST_ASSERT_EQUAL_UINT(1U, fake_sem_signals());
+
+    nfc_restart(false);
+    s_watch_rc = RC_UNWRITTEN;
+    nfc_watch_request(&s_watch_rc, khal_sem_create(), WATCH_MS, 31U, &s_watch_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_IO_ERROR);
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a watch asked while another request holds the reader is refused and disturbs nothing",
+          "[nfc_ao][watch]")
+{
+    knfc_field_t stats = { .min = 1U, .mean = 1U, .peak = 1U, .mod = 0U, .ext = false, .n = 16U };
+
+    nfc_up();
+    open_window(5U, NULL);
+    s_watch_rc = RC_UNWRITTEN;
+    kdrv_st25r3916_listen_end_ExpectAnyArgsAndReturn(KODE_OK);
+    kdrv_st25r3916_listen_end_ReturnThruPtr_out(&stats);
+    nfc_watch_request(&s_watch_rc, khal_sem_create(), WATCH_MS, 31U, &s_watch_ack);
+    /* An end with no watch touches nobody's window. */
+    nfc_watch_end_request();
+    (void)qf_support_tick(AO_Nfc, 1U);
+    watch_answered(KODE_DENIED);
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_OK, s_rc);
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a read takes the reader from a watch and is served", "[nfc_ao][watch]")
+{
+    static knfc_tag_t s_tag;
+    uint32_t          rc = RC_UNWRITTEN;
+
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_discover_start_ExpectAndReturn(KODE_OK);
+    nfc_read_request(&s_tag, &rc, khal_sem_create(), WIN_MS, 8U, &s_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+    TEST_ASSERT_EQUAL_UINT(1U, fake_sem_signals());
+
+    /* The read has its whole window: the watch's deadline went with it. */
+    tag_window_closes_empty();
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_TIMEOUT, rc);
+    TEST_ASSERT_EQUAL_UINT32(8U, s_ack);
+    TEST_ASSERT_EQUAL_UINT(2U, fake_sem_signals());
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a read of no time is refused and leaves the watch", "[nfc_ao][watch]")
+{
+    static knfc_tag_t s_tag;
+    uint32_t          rc = RC_UNWRITTEN;
+
+    nfc_up();
+    watch_open();
+    nfc_read_request(&s_tag, &rc, khal_sem_create(), 0U, 8U, &s_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_DENIED, rc);
+    TEST_ASSERT_EQUAL_UINT32(RC_UNWRITTEN, s_watch_rc);
+    kdrv_st25r3916_wakeup_stop_Expect();
+    nfc_watch_end_request();
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("every other request takes the reader from a watch", "[nfc_ao][watch]")
+{
+    knfc_field_t    stats = { .min = 1U, .mean = 1U, .peak = 1U, .mod = 0U, .ext = false, .n = 16U };
+    knfc_emu_stat_t gone  = { .active = false, .field = false, .selected = false,
+                              .sessions = 0U, .reads = 0U };
+    uint32_t        rc    = RC_UNWRITTEN;
+
+    /* A listen window. */
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_listen_begin_ExpectAndReturn(KODE_OK);
+    kdrv_st25r3916_listen_step_ExpectAndReturn(KODE_OK);
+    nfc_field_request(&s_out, &s_rc, khal_sem_create(), 5U, 7U, &s_ack, NULL);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+    kdrv_st25r3916_listen_end_ExpectAnyArgsAndReturn(KODE_OK);
+    kdrv_st25r3916_listen_end_ReturnThruPtr_out(&stats);
+    (void)qf_support_tick(AO_Nfc, 1U);
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_OK, s_rc);
+
+    /* A card to present. */
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    emu_start_link();
+    watch_answered(KODE_DENIED);
+    kdrv_st25r3916_emulate_snapshot_ExpectAnyArgs();
+    kdrv_st25r3916_emulate_snapshot_ReturnThruPtr_out(&gone);
+    kdrv_st25r3916_emulate_stop_ExpectAndReturn(KODE_OK);
+    kdrv_st25r3916_emulate_snapshot_ExpectAnyArgs();
+    kdrv_st25r3916_emulate_snapshot_ReturnThruPtr_out(&gone);
+    nfc_emulate_stop_request(NULL, NULL, NULL, 0U, NULL, ao_spy());
+    (void)qf_support_tick(AO_Nfc, 1U);
+    ao_spy_drain();
+
+    /* A certification carrier. */
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_cert_carrier_ExpectAndReturn(false, KODE_OK);
+    nfc_cert_request(1U, &rc, khal_sem_create(), 22U, &s_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_OK, rc);
+    kdrv_st25r3916_field_off_Expect();
+    nfc_cert_request(0U, &rc, khal_sem_create(), 23U, &s_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+
+    /* The production row. */
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_identity_ExpectAnyArgsAndReturn(KODE_ERROR);
+    nfc_test_request();
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+
+    /* A dictionary sweep and a dump, whose field the chip refuses. */
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_discover_start_ExpectAndReturn(KODE_ERROR);
+    nfc_keys_request(ao_spy(), 4U);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+    ao_spy_drain();
+
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_discover_start_ExpectAndReturn(KODE_ERROR);
+    nfc_dump_request(ao_spy());
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+    ao_spy_drain();
+
+    /* And another watch. */
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_wakeup_start_ExpectAndReturn(KODE_OK);
+    nfc_watch_request(&rc, khal_sem_create(), WATCH_MS, 32U, &s_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+    kdrv_st25r3916_wakeup_stop_Expect();
+    nfc_watch_end_request();
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_DENIED, rc);
+    TEST_ASSERT_EQUAL_UINT32(32U, s_ack);
+    TEST_ASSERT_EQUAL_UINT(0U, qf_support_tick(AO_Nfc, 30U));
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a watch is not a busy reader: nfc says free, and a round ends it and is answered ready",
+          "[nfc_ao][watch][lowpower]")
+{
+    const QEvt *e;
+
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_emulate_snapshot_ExpectAnyArgs();
+    nfc_info_request(ao_spy());
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    e = ao_spy_take();
+    TEST_ASSERT_NOT_NULL(e);
+    TEST_ASSERT_FALSE(((const NfcInfoEvt *)e)->busy);
+    TEST_ASSERT_FALSE(((const NfcInfoEvt *)e)->field);
+
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_field_off_Expect();
+    lp_round(AO_Nfc, KODE_LP_ASLEEP);
+    lp_expect_answer(false, NULL);
+    watch_answered(KODE_DENIED);
+    TEST_ASSERT_EQUAL_UINT(0U, qf_support_tick(AO_Nfc, 30U));
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a dry pool answers a watch at once and posts nothing", "[nfc_ao][watch]")
+{
+    static NfcWatchEvt *held[DRY_MAX];
+    uint32_t            n = 0U;
+
+    nfc_up();
+    while ( DRY_MAX > n )
+    {
+        held[n] = Q_NEW_X(NfcWatchEvt, 0U, NFC_WATCH_REQ_SIG);
+        if ( NULL == held[n] )
+        {
+            break;
+        }
+        n++;
+    }
+    TEST_ASSERT_LESS_THAN_UINT32_MESSAGE(DRY_MAX, n, "the pool never ran dry");
+    s_watch_rc = RC_UNWRITTEN;
+    nfc_watch_request(&s_watch_rc, khal_sem_create(), WATCH_MS, 31U, &s_watch_ack);
+    nfc_watch_end_request();
+    for ( uint32_t i = 0U; i < n; i++ )
+    {
+        QF_gc(&held[i]->super);
+    }
+    watch_answered(KODE_NO_RESOURCES);
+    TEST_ASSERT_EQUAL_UINT(1U, fake_sem_signals());
+    TEST_ASSERT_EQUAL_UINT32(0U, (uint32_t)uxQueueMessagesWaiting(AO_Nfc->eQueue));
+    Mockkdrv_st25r3916_Verify();
+}
+
+/** @brief The wait's hook: AO_Nfc opens the watch and the chip wakes at its first look. */
+static void watch_wakes_while_asleep(void)
+{
+    uint32_t gen = 0U;
+
+    kdrv_st25r3916_wakeup_start_ExpectAndReturn(KODE_OK);
+    (void)qf_support_pump(AO_Nfc, 4U);
+    /* The doors are nobody's while it watches. */
+    if ( kode_sys_nfc_claim(&gen) )
+    {
+        kode_sys_nfc_release();
+    }
+    s_rc = gen;
+    kdrv_st25r3916_wakeup_woke_ExpectAndReturn(true);
+    kdrv_st25r3916_wakeup_stop_Expect();
+    (void)qf_support_tick(AO_Nfc, WATCH_LOOK_TICKS);
+}
+
+TEST_CASE("kode_block_nfc_wait_touch answers a touch and holds the doors from nobody", "[nfc_ao][watch]")
+{
+    nfc_up();
+    if ( NULL == kode_sys_nfc_watch_sem )
+    {
+        kode_sys_nfc_watch_sem = khal_sem_create();
+    }
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_block_nfc_wait_touch(0U));
+    s_rc = 0U;
+    fake_sem_wait_hook(&watch_wakes_while_asleep);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_nfc_wait_touch(WATCH_MS));
+    TEST_ASSERT_NOT_EQUAL_UINT32_MESSAGE(0U, s_rc, "the watch held the NFC doors");
+    Mockkdrv_st25r3916_Verify();
+
+    /* Nobody answers: the wait ends by itself. */
+    TEST_ASSERT_EQUAL_INT(KODE_TIMEOUT, kode_block_nfc_wait_touch(WATCH_MS));
+    kdrv_st25r3916_wakeup_start_ExpectAndReturn(KODE_OK);
+    (void)qf_support_pump(AO_Nfc, 4U);
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kode_block_nfc_wait_touch_end();
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    Mockkdrv_st25r3916_Verify();
 }
 
 /* ---- The board's rest ------------------------------------------------------- */

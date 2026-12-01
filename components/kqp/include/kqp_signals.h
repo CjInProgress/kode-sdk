@@ -1249,6 +1249,10 @@ enum KodeSignals {
                                  *   window's statistics by value, the
                                  *   console's shape - an AO cannot wait on a
                                  *   semaphore, so it is told instead.      */
+    NFC_WATCH_REQ_SIG,          /**< AO_Nfc: wait for a touch with the field
+                                 *   down, the reader in its wake-up mode, or
+                                 *   end that wait (NfcWatchEvt). Any other
+                                 *   request ends it and is served.         */
     NFC_EMU_REQ_SIG,            /**< AO_Nfc: present the Dot as a passive NFC-A
                                  *   card, or stop (NfcEmuReqEvt). Held until a
                                  *   stop, like the certification carrier, and
@@ -4256,6 +4260,30 @@ typedef struct {
                          *   request; NULL for a console or a waiter.      */
     NfcFieldRspEvt *rsp; /**< Its answer.                                  */
 } NfcFieldEvt;
+
+/**
+ * @brief Wait for something to come near the antenna, the field down
+ *        (NFC_WATCH_REQ_SIG).
+ *
+ * The pointers are the requester's memory, lent for this one request, and
+ * @c gen and @c ack mean what NfcReadEvt's do. A watch holds the reader from
+ * nobody: any other request ends it and is served, and a second watch takes
+ * its place.
+ */
+typedef struct {
+    QEvt        super;
+    uint32_t   *rc;     /**< Out: the outcome as kode_status_t, written before
+                         *   @c done. KODE_OK something came near; KODE_TIMEOUT
+                         *   nothing did; KODE_DENIED another request took the
+                         *   reader, or the watch was ended; KODE_IO_ERROR no
+                         *   reader; KODE_ERROR it would not start. May be NULL. */
+    khal_sem_t  done;   /**< Posted when the request is over. May be NULL.  */
+    uint32_t    ms;     /**< How long to watch; 0 ends the watch there is,
+                         *   and is answered nothing.                       */
+    uint32_t    gen;    /**< The requester's tag for this request.          */
+    uint32_t   *ack;    /**< Where @c gen is written back, just before
+                         *   @c done. May be NULL.                          */
+} NfcWatchEvt;
 
 /**
  * @brief The answer to an NfcFieldEvt that named a @c to (NFC_FIELD_RSP_SIG).

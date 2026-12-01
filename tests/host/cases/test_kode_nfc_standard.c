@@ -111,6 +111,12 @@ static bool     s_emu_active;              /**< The driver's window is up.      
 static bool     s_emu_stopping;            /**< A stop was told to the driver, not yet released. */
 static bool     s_emu_hold;                /**< The driver never lets the reader go.             */
 static uint32_t s_delays;                  /**< Delays any task made.                            */
+static uint32_t s_window_ms[TEST_WINDOWS_MAX];  /**< The fake clock as each window opened.       */
+static uint32_t s_watches;                 /**< Watches AO_Nfc has opened.                       */
+static uint32_t s_watch_after;             /**< Windows opened before the last watch.            */
+static bool     s_watching;                /**< A watch is open.                                 */
+static bool     s_wakes;                   /**< The chip wakes at its first look.                */
+static bool     s_park_watch;              /**< The next watch parks the task that asked for it. */
 
 static TaskHandle_t      s_case_task;      /**< The task the case runs in.                       */
 static bool              s_park_at_end;    /**< The next window past the script parks the task.  */
@@ -172,8 +178,33 @@ static kode_status_t cb_discover(int calls)
 {
     (void)calls;
     s_tag_here = window_has_tag(s_windows);
+    if ( TEST_WINDOWS_MAX > s_windows )
+    {
+        s_window_ms[s_windows] = kode_sys_time_ms();
+    }
     s_windows++;
     return KODE_OK;
+}
+
+static kode_status_t cb_wakeup_start(int calls)
+{
+    (void)calls;
+    s_watches++;
+    s_watch_after = s_windows;
+    s_watching    = true;
+    return KODE_OK;
+}
+
+static bool cb_wakeup_woke(int calls)
+{
+    (void)calls;
+    return s_wakes;
+}
+
+static void cb_wakeup_stop(int calls)
+{
+    (void)calls;
+    s_watching = false;
 }
 
 static bool cb_activated(int calls)
@@ -277,6 +308,19 @@ static void world_serve(void)
     }
 }
 
+/** @brief The signal AO_Nfc will dispatch next, or 0 with nothing waiting. */
+static QSignal ao_next_sig(void)
+{
+    const QEvt *e   = NULL;
+    QSignal     sig = 0U;
+
+    if ( xQueuePeek(AO_Nfc->eQueue, &e, 0U) == pdTRUE )
+    {
+        sig = e->sig;
+    }
+    return sig;
+}
+
 /* Stand-ins only record: an assertion there would skip the extended layer's claim release. */
 /** @brief Whatever waits on AO_Nfc is answered, from inside the wait; the hook is armed again before anything is done. */
 static void world_hook(void)
@@ -285,6 +329,13 @@ static void world_hook(void)
     if ( (xTaskGetCurrentTaskHandle() != s_case_task) && s_park_at_end && (s_windows >= s_script_count) )
     {
         s_park_at_end = false;
+        (void)xSemaphoreGive(s_world_in);
+        (void)xSemaphoreTake(s_world_go, pdMS_TO_TICKS(TEST_WAIT_MS));
+    }
+    if ( (xTaskGetCurrentTaskHandle() != s_case_task) && s_park_watch
+        && (NFC_WATCH_REQ_SIG == ao_next_sig()) )
+    {
+        s_park_watch = false;
         (void)xSemaphoreGive(s_world_in);
         (void)xSemaphoreTake(s_world_go, pdMS_TO_TICKS(TEST_WAIT_MS));
     }
@@ -381,12 +432,16 @@ static void world_fresh(void)
     atomic_store(&kode_sys_init_once.state, KHAL_ONCE_DONE);
     /* The sys init is skipped, so its answer semaphore is made here: AO_Nfc signals none that is NULL. */
     kode_sys_nfc_sem = khal_sem_create();
+    kode_sys_nfc_watch_sem = khal_sem_create();
     nfc_ao_up();
     fake_sem_reset();
     fake_time_reset();
 
     kdrv_st25r3916_discover_start_StubWithCallback(&cb_discover);
     kdrv_st25r3916_worker_Ignore();
+    kdrv_st25r3916_wakeup_start_StubWithCallback(&cb_wakeup_start);
+    kdrv_st25r3916_wakeup_woke_StubWithCallback(&cb_wakeup_woke);
+    kdrv_st25r3916_wakeup_stop_StubWithCallback(&cb_wakeup_stop);
     kdrv_st25r3916_activated_StubWithCallback(&cb_activated);
     kdrv_st25r3916_active_tag_StubWithCallback(&cb_active_tag);
     kdrv_st25r3916_field_off_Ignore();
@@ -418,6 +473,11 @@ static void world_fresh(void)
     s_emu_stopping  = false;
     s_emu_hold      = false;
     s_delays        = 0U;
+    s_watches       = 0U;
+    s_watch_after   = 0U;
+    s_watching      = false;
+    s_wakes         = true;
+    (void)memset(s_window_ms, 0, sizeof(s_window_ms));
     (void)memset(&s_card, 0, sizeof(s_card));
     (void)memset(s_hit_ms, 0, sizeof(s_hit_ms));
 
@@ -434,6 +494,7 @@ static void world_fresh(void)
     }
     s_case_task          = xTaskGetCurrentTaskHandle();
     s_park_at_end        = false;
+    s_park_watch         = false;
     s_release_next_delay = false;
     s_yield_case         = false;
     s_yield_others       = true;
@@ -1435,6 +1496,97 @@ TEST_CASE("a tag left on the antenna is heard once a second", "[kode_nfc_standar
     TEST_ASSERT_TRUE((s_hit_ms[1] - s_hit_ms[0]) >= KODE_NFC_REPEAT_MS);
     TEST_ASSERT_TRUE((s_hit_ms[2] - s_hit_ms[1]) >= KODE_NFC_REPEAT_MS);
     TEST_ASSERT_TRUE_MESSAGE(reading_stopped(), kode_error());
+    world_end();
+}
+
+TEST_CASE("the field is up only after the antenna changed, or once every watch", "[kode_nfc_standard]")
+{
+    /* Woken: the window is there at once. */
+    world_fresh();
+    s_tag_default  = false;
+    s_script[0]    = false;
+    s_script[1]    = true;
+    s_script_count = 2U;
+    reading_parked();
+    TEST_ASSERT_EQUAL_UINT32(1U, s_watches);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_watch_after);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_hits);
+    TEST_ASSERT_TRUE_MESSAGE((s_window_ms[1] - s_window_ms[0]) <= (KODE_NFC_POLL_MS + 100U),
+                             "a touch waited for the field");
+    TEST_ASSERT_TRUE_MESSAGE(reading_stopped(), kode_error());
+    world_end();
+
+    /* Never woken: a look every KODE_NFC_WATCH_MS all the same. */
+    world_fresh();
+    s_wakes        = false;
+    s_tag_default  = false;
+    s_script[0]    = false;
+    s_script[1]    = true;
+    s_script_count = 2U;
+    reading_parked();
+    TEST_ASSERT_EQUAL_UINT32(1U, s_watches);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_hits);
+    TEST_ASSERT_TRUE((s_window_ms[1] - s_window_ms[0]) >= KODE_NFC_WATCH_MS);
+    TEST_ASSERT_TRUE((s_window_ms[1] - s_window_ms[0]) <= (KODE_NFC_WATCH_MS + KODE_NFC_POLL_MS + 100U));
+    TEST_ASSERT_TRUE_MESSAGE(reading_stopped(), kode_error());
+    world_end();
+}
+
+TEST_CASE("a tag that is there is read with the field, never watched for", "[kode_nfc_standard]")
+{
+    world_fresh();
+    s_tag_default  = false;
+    s_script[0]    = true;
+    s_script[1]    = true;
+    s_script_count = 2U;
+    reading_parked();
+    TEST_ASSERT_EQUAL_UINT32(2U, s_hits);
+    TEST_ASSERT_EQUAL_UINT32(0U, s_watches);
+    TEST_ASSERT_TRUE_MESSAGE(reading_stopped(), kode_error());
+    world_end();
+}
+
+/** @brief Start a background reading and wait until its task has asked for a watch. */
+static void reading_watching(void)
+{
+    s_wakes        = false;
+    s_tag_default  = false;
+    s_script[0]    = false;
+    s_script_count = 1U;
+    s_park_watch   = true;
+    TEST_ASSERT_TRUE_MESSAGE(kode_nfc_scan_start(), kode_error());
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreTake(s_world_in, pdMS_TO_TICKS(TEST_WAIT_MS)));
+}
+
+TEST_CASE("a read made while the antenna is watched has the reader at once", "[kode_nfc_standard]")
+{
+    kode_tag_t t;
+
+    world_fresh();
+    reading_watching();
+    s_tag_default = true;
+    t             = kode_nfc_read_id(2000U);
+    TEST_ASSERT_TRUE_MESSAGE(t.ok, kode_error());
+    TEST_ASSERT_EQUAL_STRING(TEST_ID, t.id);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_watches);
+    TEST_ASSERT_FALSE_MESSAGE(s_watching, "the watch outlived the read");
+    s_tag_default = false;
+    (void)xSemaphoreGive(s_world_go);
+    TEST_ASSERT_TRUE_MESSAGE(reading_stopped(), kode_error());
+    world_end();
+}
+
+TEST_CASE("a stop while the antenna is watched ends the watch, and does not wait for it", "[kode_nfc_standard]")
+{
+    world_fresh();
+    reading_watching();
+
+    const uint32_t before = kode_sys_time_ms();
+
+    TEST_ASSERT_TRUE_MESSAGE(reading_stopped(), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE((kode_sys_time_ms() - before) < KODE_NFC_POLL_MS, "the stop waited for the watch");
+    TEST_ASSERT_FALSE(s_watching);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_windows);
     world_end();
 }
 
