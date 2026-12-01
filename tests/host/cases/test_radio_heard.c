@@ -18,6 +18,7 @@
 #include "radio_harness.h"
 
 #include "kdrv_ble_heard.h"
+#include "kdrv_c5img.h"
 
 /** @brief The length of a passive scan a case asks the scan doors for, ms. */
 #define AD_SCAN_MS       2000U
@@ -1456,6 +1457,14 @@ static void make_image(void)
     (void)snprintf(d.project_name, sizeof(d.project_name), "%s", "kode_c5");
     (void)snprintf(d.version, sizeof(d.version), "%s", "9.9.9");
     (void)memcpy(&s_img[0x20], &d, sizeof(d));
+
+    kode_mark_t m;
+
+    (void)memset(&m, 0, sizeof(m));
+    m.magic     = KODE_MARK_MAGIC;
+    m.version   = KODE_MARK_VERSION;
+    m.table_off = KDRV_C5IMG_TABLE_OFF;
+    (void)memcpy(&s_img[KODE_MARK_OFF], &m, sizeof(m));
 }
 
 /** @brief Empty AO_Log's queue, where the console's arming lands. */

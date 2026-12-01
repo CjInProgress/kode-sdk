@@ -65,6 +65,7 @@
 #define KODE_SELF_INFO       1U  /**< -> kode_info_t.                        */
 /* cppcheck-suppress misra-c2012-2.5 ; the wire is shared with the C5, which answers it; the P4 asks it from AO_Radio */
 #define KODE_SELF_PARK       2U  /**< ->; keep the station, drop the host.   */
+#define KODE_SELF_EVT_DROPS  0x81U /**< kode_self_drops_t: after each INFO, and as it grows. */
 
 #define KODE_VAULT_REMEMBER  1U  /**< kode_vault_cred_t ->.                  */
 #define KODE_VAULT_JOIN      2U  /**< kode_vault_ssid_t ->.                  */
@@ -152,6 +153,12 @@ typedef struct __attribute__((packed)) {
     uint32_t misses;         /**< Tokens seen and not known.                */
 } kode_info_t;
 _Static_assert(sizeof(kode_info_t) == 24U, "kode_info_t layout");
+
+/** @brief KODE_SELF_EVT_DROPS: packets between the two chips that the C5 threw away. */
+typedef struct __attribute__((packed)) {
+    uint32_t total;          /**< Since its boot, either way.               */
+} kode_self_drops_t;
+_Static_assert(sizeof(kode_self_drops_t) == 4U, "kode_self_drops_t layout");
 
 #define KODE_SSID_MAX        32U  /**< Bytes of an SSID, at most.               */
 #define KODE_PASS_MAX        64U  /**< Bytes of a Wi-Fi password, at most.      */
@@ -298,5 +305,21 @@ _Static_assert(sizeof(kode_sniff_batch_t) == 12U, "kode_sniff_batch_t layout");
 _Static_assert((sizeof(kode_sniff_batch_t)
                 + (KODE_SNIFF_BATCH_MAX * sizeof(kode_sniff_rec_t))) <= KODE_MAX_PAYLOAD,
                "a full kode_sniff_batch_t fits KODE_MAX_PAYLOAD");
+
+/* ---- The image's mark ----------------------------------------------------- */
+#define KODE_MARK_OFF       0x120U      /**< Where an image holds its kode_mark_t: after IDF's descriptor. */
+#define KODE_MARK_MAGIC     0x4D35434BUL /**< "KC5M".                        */
+#define KODE_MARK_VERSION   1U          /**< Of kode_mark_t.                 */
+#define KODE_MARK_F_CLOSED  0x01U       /**< Built closed: an open C5 does not boot it. */
+
+/** @brief What an image of kode_c5 says of itself, for whoever is about to write it into a C5. */
+typedef struct __attribute__((packed)) {
+    uint32_t magic;     /**< KODE_MARK_MAGIC.                                  */
+    uint8_t  version;   /**< KODE_MARK_VERSION.                                */
+    uint8_t  flags;     /**< KODE_MARK_F_*.                                    */
+    uint16_t reserved;  /**< 0.                                                */
+    uint32_t table_off; /**< Where in the flash it reads the partition table.  */
+} kode_mark_t;
+_Static_assert(sizeof(kode_mark_t) == 12U, "kode_mark_t layout");
 
 #endif /* KODE_WIRE_H_ */

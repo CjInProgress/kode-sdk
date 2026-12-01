@@ -301,6 +301,84 @@ TEST_CASE("an event does not complete a request in flight", "[c5svc]")
         kdrv_c5svc_send(KODE_SVC_SNIFF, KODE_SNIFF_STATE, NULL, 0U));
 }
 
+/** @brief The C5 says it threw away @p total packets, in @p len bytes. */
+static void event_drops(uint32_t total, uint16_t len)
+{
+    uint8_t m[sizeof(kode_hdr_t) + sizeof(kode_self_drops_t) + 4U];
+    kode_hdr_t const h = { KODE_WIRE_VERSION, KODE_SVC_SELF, KODE_SELF_EVT_DROPS, 0U,
+                           KODE_ST_OK, 0U, len };
+    (void)memset(m, 0, sizeof(m));
+    (void)memcpy(m, &h, sizeof(h));
+    (void)memcpy(&m[sizeof(h)], &total, sizeof(total));
+    fake_peer_deliver(KODE_MSG_RSP, m, sizeof(h) + (size_t)len);
+}
+
+TEST_CASE("the packets the C5 threw away are kept, until the link is forgotten", "[c5svc]")
+{
+    uint32_t n = 99U;
+
+    fresh();
+    /* A C5 that does not count them says nothing: not known, not none. */
+    TEST_ASSERT_FALSE(kdrv_c5svc_drops(&n));
+    TEST_ASSERT_FALSE(kdrv_c5svc_drops(NULL));
+
+    event_drops(0U, (uint16_t)sizeof(kode_self_drops_t));
+    TEST_ASSERT_TRUE(kdrv_c5svc_drops(&n));
+    TEST_ASSERT_EQUAL_UINT32(0U, n);
+
+    event_drops(3U, (uint16_t)sizeof(kode_self_drops_t));
+    TEST_ASSERT_TRUE(kdrv_c5svc_drops(&n));
+    TEST_ASSERT_EQUAL_UINT32(3U, n);
+
+    /* A longer event is a later C5's: its first four bytes say the same. */
+    event_drops(4U, (uint16_t)(sizeof(kode_self_drops_t) + 4U));
+    TEST_ASSERT_TRUE(kdrv_c5svc_drops(&n));
+    TEST_ASSERT_EQUAL_UINT32(4U, n);
+
+    /* One too short to hold the count changes nothing. */
+    event_drops(9U, (uint16_t)(sizeof(kode_self_drops_t) - 1U));
+    TEST_ASSERT_TRUE(kdrv_c5svc_drops(&n));
+    TEST_ASSERT_EQUAL_UINT32(4U, n);
+
+    kdrv_c5svc_forget();
+    TEST_ASSERT_FALSE(kdrv_c5svc_drops(&n));
+}
+
+TEST_CASE("a packet the C5 threw away is warned about, once each time the count grows",
+          "[c5svc]")
+{
+    fresh();
+    fake_klog_reset();
+    event_drops(0U, (uint16_t)sizeof(kode_self_drops_t));
+    TEST_ASSERT_FALSE_MESSAGE(logged_text("threw away"), "none thrown away was warned about");
+
+    event_drops(1U, (uint16_t)sizeof(kode_self_drops_t));
+    TEST_ASSERT_TRUE(logged_text("packets the C5 threw away: 1 more, 1 since its boot"));
+
+    fake_klog_reset();
+    event_drops(4U, (uint16_t)sizeof(kode_self_drops_t));
+    TEST_ASSERT_TRUE(logged_text("packets the C5 threw away: 3 more, 4 since its boot"));
+
+    /* Said again after an INFO, and it has not moved. */
+    fake_klog_reset();
+    event_drops(4U, (uint16_t)sizeof(kode_self_drops_t));
+    TEST_ASSERT_FALSE(logged_text("threw away"));
+
+    /* A C5 that started again counts from zero. */
+    event_drops(2U, (uint16_t)sizeof(kode_self_drops_t));
+    TEST_ASSERT_TRUE(logged_text("packets the C5 threw away: 2 more, 2 since its boot"));
+}
+
+TEST_CASE("the packets thrown away complete no request in flight", "[c5svc]")
+{
+    fresh();
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+        kdrv_c5svc_send(KODE_SVC_SELF, KODE_SELF_INFO, NULL, 0U));
+    event_drops(1U, (uint16_t)sizeof(kode_self_drops_t));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED,
+        kdrv_c5svc_send(KODE_SVC_SELF, KODE_SELF_INFO, NULL, 0U));
+}
+
 TEST_CASE("a bad-request answer is delivered", "[c5svc]")
 {
     fresh();

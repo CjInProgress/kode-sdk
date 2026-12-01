@@ -110,6 +110,15 @@ void kdrv_c5svc_forget(void);
  */
 bool kdrv_c5svc_info(kode_info_t *out);
 
+/**
+ * @brief The packets between the two chips that the C5 threw away since its
+ *        boot. A count that grows is a warning in the log.
+ * @param total Out: the count, when it is known.
+ * @return true when the C5 said it since the link was last forgotten; false
+ *         for a C5 that does not count them, or NULL @p total.
+ */
+bool kdrv_c5svc_drops(uint32_t *total);
+
 #ifdef __cplusplus
 }
 #endif

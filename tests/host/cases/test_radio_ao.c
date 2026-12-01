@@ -37,6 +37,7 @@
 #include "kdrv_ble_hid_table.h"
 #include "kdrv_ble_app.h"
 #include "kdrv_c5.h"
+#include "kdrv_c5img.h"
 #include "kdrv_c5svc.h"
 #include "khal_identity.h"
 #include "kode_wire.h"
@@ -3136,7 +3137,20 @@ TEST_CASE("a pairing record left over from before the link went down is "
 /** @brief A synthetic image: header, chip id, and IDF's descriptor at 0x20. */
 static uint8_t s_img[0x140];
 
-/** @brief Lay an image for @p chip that says it is @p project @p version. */
+/** @brief Give s_img its mark: built closed or not, and where it reads the partition table. */
+static void mark_image(uint8_t flags, uint32_t table_off)
+{
+    kode_mark_t m;
+
+    (void)memset(&m, 0, sizeof(m));
+    m.magic     = KODE_MARK_MAGIC;
+    m.version   = KODE_MARK_VERSION;
+    m.flags     = flags;
+    m.table_off = table_off;
+    (void)memcpy(&s_img[KODE_MARK_OFF], &m, sizeof(m));
+}
+
+/** @brief Lay an open image for @p chip that says it is @p project @p version. */
 static void make_image(uint16_t chip, const char *project, const char *version)
 {
     esp_app_desc_t d;
@@ -3161,6 +3175,7 @@ static void make_image(uint16_t chip, const char *project, const char *version)
     (void)snprintf(d.project_name, sizeof(d.project_name), "%s", project);
     (void)snprintf(d.version, sizeof(d.version), "%s", version);
     (void)memcpy(&s_img[0x20], &d, sizeof(d));
+    mark_image(0U, KDRV_C5IMG_TABLE_OFF);
 }
 
 /** @brief The CRC the host would promise for the whole of s_img. */
@@ -3518,6 +3533,146 @@ TEST_CASE("an image built for another chip is refused before the C5 is touched",
     TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
     TEST_ASSERT_TRUE(logged("the C5 was not touched"));
 }
+
+/** @brief Deliver s_img as it stands; it must be refused with the C5 not touched. */
+static void inst_refused(void)
+{
+    unsigned ready, ack, done, fail, stall;
+    unsigned submits;
+
+    radio_fresh();
+    go_up();
+    recv_spy();
+    submits = job_submits();   /* the connect above is not the point */
+
+    inst_request((uint32_t)sizeof(s_img), image_crc(sizeof(s_img)));
+    inst_armed(true);
+    inst_feed(s_img, (uint16_t)sizeof(s_img));
+
+    inst_answers(&ready, &ack, &done, &fail, &stall);
+    TEST_ASSERT_EQUAL_UINT(1U, ready);
+    TEST_ASSERT_EQUAL_UINT(0U, done);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, fail, "refused, and said so");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(submits, job_submits(),
+        "no job reached the worker");
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
+    TEST_ASSERT_TRUE(logged("the C5 was not touched"));
+}
+
+TEST_CASE("an image that reads its partition table elsewhere is refused before "
+          "the C5 is touched", "[radio_ao][c5img]")
+{
+    make_image(0x0017U, "kode_c5", "9.9.9");
+    mark_image(0U, 0x8000U);
+    inst_refused();
+}
+
+TEST_CASE("an image that does not say which C5 it is for is refused before the "
+          "C5 is touched", "[radio_ao][c5img]")
+{
+    make_image(0x0017U, "kode_c5", "9.9.9");
+    (void)memset(&s_img[KODE_MARK_OFF], 0, sizeof(kode_mark_t));
+    inst_refused();
+}
+
+TEST_CASE("the job that opens the C5's session carries the whole image",
+          "[radio_ao][c5img]")
+{
+    radio_fresh();
+    go_up();
+    recv_spy();
+
+    inst_deliver();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_C5_BEGIN, running_job());
+    TEST_ASSERT_EQUAL_UINT32(sizeof(s_img), held_req()->len);
+    TEST_ASSERT_EQUAL_MEMORY(s_img, held_req()->data, sizeof(s_img));
+    inst_complete();
+    inst_restart();
+}
+
+TEST_CASE("an open C5 is not given an image for a closed one, and the install says why",
+          "[radio_ao][c5img]")
+{
+    unsigned ready, ack, done, fail, stall;
+
+    radio_fresh();
+    go_up();
+    recv_spy();
+
+    inst_deliver();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_C5_BEGIN, running_job());
+    finish(KDRV_RADIO_JOB_C5_BEGIN, KODE_DENIED);
+
+    inst_answers(&ready, &ack, &done, &fail, &stall);
+    TEST_ASSERT_EQUAL_UINT(0U, done);
+    TEST_ASSERT_EQUAL_UINT(1U, fail);
+    TEST_ASSERT_TRUE(logged("the image is for a closed C5, and this one is open"));
+    TEST_ASSERT_TRUE_MESSAGE((int)KDRV_RADIO_JOB_C5_WRITE != running_job(), "a byte went to the C5");
+    TEST_ASSERT_TRUE_MESSAGE((int)KDRV_RADIO_JOB_C5_FINISH != running_job(), "the session was activated");
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
+}
+
+/** @brief Lose the link, or let the guard go, under a job that reads the image. */
+static void inst_image_outlives(kdrv_radio_job_t job, bool guard)
+{
+    radio_fresh();
+    go_up();
+    recv_spy();
+
+    inst_deliver();
+    if ( KDRV_RADIO_JOB_C5_WRITE == job )
+    {
+        finish(KDRV_RADIO_JOB_C5_BEGIN, KODE_OK);
+    }
+    TEST_ASSERT_EQUAL_INT((int)job, running_job());
+    const uint8_t * const img = held_req()->data;
+    TEST_ASSERT_EQUAL_MEMORY(s_img, img, sizeof(s_img));
+    fake_task_slot_watch((void *)(uintptr_t)img);
+
+    if ( guard )
+    {
+        tick(QF_SUPPORT_STEPS(KODE_RADIO_GUARD_MS) + 4U);
+    }
+    else
+    {
+        fake_radio_lose_link(KODE_ERROR);
+    }
+    (void)radio_settle();
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, fake_task_slot_watch_frees(),
+        "the image was given back while the worker still read it");
+
+    deliver_held(KODE_ERROR);
+    pump();
+    unsigned const frees = fake_task_slot_watch_frees();
+
+    fake_task_slot_watch(NULL);
+    if ( !guard )
+    {
+        finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
+    }
+    ao_spy_drain();
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, frees,
+        "the image was not given back once, when the job was");
+}
+
+TEST_CASE("a link lost while the C5's session opens leaves the image to the job",
+          "[radio_ao][c5img][worker]")
+{
+    inst_image_outlives(KDRV_RADIO_JOB_C5_BEGIN, false);
+}
+
+TEST_CASE("a link lost under a write leaves the image to the job",
+          "[radio_ao][c5img][worker]")
+{
+    inst_image_outlives(KDRV_RADIO_JOB_C5_WRITE, false);
+}
+
+TEST_CASE("a write whose guard fires leaves the image to the job",
+          "[radio_ao][c5img][worker]")
+{
+    inst_image_outlives(KDRV_RADIO_JOB_C5_WRITE, true);
+}
+
 
 TEST_CASE("a wire that betrays its CRC fails the install and touches no job",
           "[radio_ao]")

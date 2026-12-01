@@ -7,6 +7,7 @@
 
 #include "fakes.h"
 #include "kapp_desc.h"
+#include "kdrv_c5img.h"
 #include "kdrv_radio.h"
 #include "sdkconfig.h"
 #if CONFIG_KODEOS_BLE
@@ -422,15 +423,17 @@ kode_status_t kdrv_radio_fwversion(kdrv_radio_fwver_t *ver)
     return KODE_OK;
 }
 
-bool kdrv_radio_image_header_ok(const uint8_t *head, uint32_t len)
+bool kdrv_radio_image_ok(const uint8_t *img, uint32_t len)
 {
-    /* The real one, minus the log line: the same pure reader, and the same
+    /* The real one, minus the log lines: the same pure readers, and the same
      * chip id (ESP_CHIP_ID_ESP32C5, 0x0017, spelled out because the IDF
      * header that names it is not in this binary). */
-    uint16_t chip = 0U;
+    uint16_t           chip  = 0U;
+    kdrv_c5img_t const which = kdrv_c5img_judge(img, len);
 
-    return (kapp_image_chip(head, (size_t)len, &chip) == KODE_OK)
-           && (0x0017U == chip);
+    return (kapp_image_chip(img, (size_t)len, &chip) == KODE_OK)
+           && (0x0017U == chip)
+           && (KDRV_C5IMG_TABLE != which) && (KDRV_C5IMG_NO_MARK != which);
 }
 
 /* ---- Peer data ------------------------------------------------------------
