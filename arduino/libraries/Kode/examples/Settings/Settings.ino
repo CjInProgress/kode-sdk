@@ -9,7 +9,7 @@ void setup() {
   KodeWidget startsLine = Kode.screen.addText("");
   int starts = String(Kode.setting.get(STARTS_KEY)).toInt() + 1;
   if (Kode.setting.set(STARTS_KEY, String(starts).c_str())) {
-    startsLine.setText("Started %d times", starts);
+    startsLine.setText("Starts: %d", starts);
   } else {
     startsLine.setText("Not kept: %s", Kode.error());
   }
