@@ -356,11 +356,11 @@ kode_status_t khal_exp_lend(const uint8_t *io, size_t n, const char *tag,
                             uint8_t *gpio)
 {
     if ( (NULL == io) || (NULL == tag) || (NULL == gpio) || (0U == n)
-        || ((size_t)KBSP_EXP_COUNT < n) )
+        || (KBSP_EXP_COUNT < n) )
     {
         /* No tag to name here: a NULL one is exactly what this refuses. */
         KLOG_D(TAG, "lend: io, tag and gpio are wanted, and n is 1..%u",
-               (unsigned)KBSP_EXP_COUNT);
+               KBSP_EXP_COUNT);
         return KODE_DENIED;
     }
     /* Check every pin before marking any: all or nothing. */

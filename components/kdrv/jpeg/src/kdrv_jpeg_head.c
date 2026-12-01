@@ -49,14 +49,6 @@ typedef struct {
     uint8_t px;        /**< Bytes a pixel of what comes out.                 */
 } jpeg_square_t;
 
-static const jpeg_square_t COLOUR[] = {
-    { 0x11U, 8U, 8U, 32U, 2U },    /* 4:4:4 */
-    { 0x21U, 16U, 8U, 64U, 2U },   /* 4:2:2 */
-    { 0x22U, 16U, 16U, 48U, 2U },  /* 4:2:0 */
-};
-
-static const jpeg_square_t GRAY = { ONE_SQUARE, 8U, 8U, 96U, 1U };
-
 /**
  * @brief Two bytes of a file, its first the high one.
  * @param p Where they are.
@@ -147,6 +139,13 @@ static bool has_end(const uint8_t *jpeg, uint32_t from, uint32_t len)
  */
 static const jpeg_square_t *square_of(const uint8_t *head)
 {
+    static const jpeg_square_t COLOUR[] = {
+        { 0x11U, 8U, 8U, 32U, 2U },    /* 4:4:4 */
+        { 0x21U, 16U, 8U, 64U, 2U },   /* 4:2:2 */
+        { 0x22U, 16U, 16U, 48U, 2U },  /* 4:2:0 */
+    };
+    static const jpeg_square_t GRAY = { ONE_SQUARE, 8U, 8U, 96U, 1U };
+
     const jpeg_square_t *sq   = NULL;
     uint32_t const       seg  = two_bytes(&head[MARK_BYTES]);
     bool const           gray = (seg >= (HEAD_LEN_FIXED + PART_BYTES)) && (PRECISION == head[HEAD_PRECISION])

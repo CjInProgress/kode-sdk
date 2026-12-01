@@ -94,8 +94,8 @@ static kode_status_t led_wake(void)
  */
 static uint8_t level_to_code(uint8_t level)
 {
-    uint32_t const full  = (uint32_t)s_full_ma * KTD_STEPS_PER_MA;
-    uint32_t       steps = ((full * (uint32_t)level) + KTD_LEVEL_ROUND) / KTD_LEVEL_MAX;
+    uint32_t const top   = (uint32_t)s_full_ma * KTD_STEPS_PER_MA;
+    uint32_t       steps = ((top * (uint32_t)level) + KTD_LEVEL_ROUND) / KTD_LEVEL_MAX;
 
     if ( 0U == steps )
     {
