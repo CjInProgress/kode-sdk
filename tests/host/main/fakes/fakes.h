@@ -188,6 +188,12 @@ void fake_temp_set(kode_status_t status, int32_t deci_c);
  *         to ESP_OK by fake_system_reset(). */
 void fake_image_verify_set_result(int r);
 
+/**
+ * @brief Put the head of an image that holds together at @p offset of the apps
+ *        region: what a boot request that names that offset needs.
+ */
+void fake_app_image(uint32_t offset);
+
 /** @brief How many times khal_restart() was reached. */
 unsigned fake_system_restarts(void);
 

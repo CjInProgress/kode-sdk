@@ -532,6 +532,7 @@ TEST_CASE("the app end has a name for each class and a mark for none", "[boot_ao
 static void app_request_write(uint32_t offset, uint32_t state)
 {
     TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_apps_init());
+    fake_app_image(offset);
     TEST_ASSERT_EQUAL_INT(KODE_OK,
         kdrv_apps_req_set(offset, TRIED_APP_SIZE, state));
 }
@@ -1365,6 +1366,7 @@ TEST_CASE("a boot request still standing at boot is cleared", "[boot_ao]")
 {
     Mockkdrv_slot_Init();
     TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_apps_init());
+    fake_app_image(KAPPS_DATA_OFF);
     TEST_ASSERT_EQUAL_INT(KODE_OK,
         kdrv_apps_req_set(KAPPS_DATA_OFF, TRIED_APP_SIZE, KAPPS_REQ_STATE_ALWAYS));
     TEST_ASSERT_TRUE(kdrv_apps_req_present());
@@ -1686,6 +1688,7 @@ TEST_CASE("a once-only app run writes NEW and resets", "[boot_ao]")
     Mockkdrv_slot_Init();
     boot_fresh();
     TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_apps_init());
+    fake_app_image(e.offset);
 
     if ( setjmp(*fake_system_arm_restart()) == 0 )
     {
@@ -1717,6 +1720,7 @@ TEST_CASE("a sticky app run writes ALWAYS and resets", "[boot_ao]")
     Mockkdrv_slot_Init();
     boot_fresh();
     TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_apps_init());
+    fake_app_image(e.offset);
 
     if ( setjmp(*fake_system_arm_restart()) == 0 )
     {
@@ -1750,6 +1754,7 @@ TEST_CASE("an adopted app's sticky run names it once the bootloader retired it",
     Mockkdrv_slot_Init();
     boot_fresh();
     TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_apps_init());
+    fake_app_image(e.offset);
 
     if ( setjmp(*fake_system_arm_restart()) == 0 )
     {
@@ -3195,6 +3200,10 @@ static void answer_find(bool installed, uint32_t off, uint32_t size,
 
     (void)snprintf(e.project, sizeof(e.project), "%s",
                    CONFIG_KODEOS_WELCOME_APP);
+    if ( installed && (off < boot_region()->size) )
+    {
+        fake_app_image(off);
+    }
     QASM_DISPATCH(AO_Boot, &e.super, 0U);
     reset_pump();
 }

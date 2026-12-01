@@ -1056,6 +1056,17 @@ kode_status_t kdrv_apps_req_set(uint32_t offset, uint32_t size, uint32_t state)
                (unsigned long)offset, (unsigned long)size);
         return KODE_ERROR;
     }
+    /* The bootloader hashes the image before it marks the request as tried,
+     * and by the lengths its header declares: one that declares more than the
+     * flash holds keeps it reading until its watchdog resets it, with the
+     * request still live, boot after boot. */
+    if ( 0U == kdrv_image_walk_len(s_part, offset, size) )
+    {
+        KLOG_E(TAG, "boot request @0x%06lx: the image does not hold together "
+                    "in its %lu bytes; not written",
+               (unsigned long)offset, (unsigned long)size);
+        return KODE_ERROR;
+    }
     esp_err_t err = esp_partition_erase_range(s_part, KAPPS_REQ_OFF, APPS_SECTOR);
     if ( ESP_OK != err )
     {
