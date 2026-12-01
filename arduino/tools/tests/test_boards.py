@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Tests for arduino/boards.txt: the board's name and its esptool lines for Burn Bootloader and Upload Using
-Programmer.
+"""Tests for arduino/boards.txt: the board's name, its esptool lines for Burn Bootloader and Upload Using
+Programmer, and the spec file every compile line is handed.
 
     python3 -m unittest discover -s arduino/tools/tests
 
 Needs nothing installed: it reads arduino/boards.txt as the package ships it.
 The platform's own recipes for those two menu actions erase the whole chip
 and write the sketch at 0x10000, over kodeOS; the board's lines take their
-place.
+place. The libraries' C and C++ flags leave the instruction set to
+flags/arch.specs, so a compile line without that file builds for another chip.
 """
 import re
 import sys
@@ -18,6 +19,9 @@ sys.dont_write_bytecode = True
 BOARDS = Path(__file__).resolve().parent.parent.parent / "boards.txt"
 
 NAME_KEY = "kodedot.name"
+DEFINES_KEY = "kodedot.build.defines"
+# The spec file as the compile line names it: one quoted word, under the libraries' own folder.
+ARCH_SPECS_WORD = '"-specs={compiler.sdk.path}/flags/arch.specs"'
 ERASE_KEY = "kodedot.tools.esptool_py.erase.pattern_args"
 PROGRAM_KEY = "kodedot.tools.esptool_py.program.pattern_args"
 # A flash address written as a number, not as a property of the build.
@@ -88,6 +92,15 @@ class Boards(unittest.TestCase):
 
     def test_the_board_carries_the_products_name(self):
         self.assertEqual("Kode Dot", self.value(NAME_KEY))
+
+    def test_every_compile_line_is_handed_the_spec_file(self):
+        """build.defines reaches the C, C++ and assembly recipes through the platform's build.extra_flags."""
+        self.assertEqual(1, self.value(DEFINES_KEY).count(ARCH_SPECS_WORD))
+
+    def test_no_line_chooses_the_instruction_set_itself(self):
+        for key, text in self.lines.items():
+            with self.subTest(key=key):
+                self.assertIsNone(re.search(r"(?<![\w-])-m(?:arch|abi|tune)=", text), text)
 
 
 if __name__ == "__main__":

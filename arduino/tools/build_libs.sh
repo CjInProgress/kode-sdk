@@ -35,6 +35,14 @@
 #      their comments and the headers the work folder, the SDK or ESP-IDF.
 #      sdkconfig and sdkconfig.h, which name the partition table by its path,
 #      are the configuration and are not read for it.
+#   8. Moves the options that choose the chip's instruction set (-march,
+#      -mabi, -mtune) out of c_flags and cpp_flags and into flags/arch.specs,
+#      a spec file boards.txt hands to the compiler on every compile line.
+#      GCC reads them there as if they were on the line. An editor's language
+#      server reads the same line with clang, which knows neither the
+#      ESP32-P4's -march nor its -mtune and reads no spec file: with them on
+#      the line it parses nothing of a sketch and completes no call. S_flags
+#      and ld_flags, which no editor reads, keep them.
 #
 # Steps 2 to 4 each stop the run when the file they edit has changed so that
 # the edit no longer applies.
@@ -43,8 +51,8 @@
 #           arduino/tools/build_libs.sh --relocate DIR
 #           --configure-only stops after step 5, leaving
 #           WORK_DIR/lib-builder/sdkconfig
-#           --relocate runs step 7 alone on libraries built already, DIR
-#           being the folder that holds flags/
+#           --relocate runs steps 7 and 8 alone on libraries built already,
+#           DIR being the folder that holds flags/
 #   output: WORK_DIR/lib-builder/out/tools/esp32-arduino-libs/esp32p4
 #   exit:   0 the libraries (or the configuration) are there, 1 a step failed
 #
@@ -108,12 +116,50 @@ relocate() {
     echo "build_libs: $libs is relocatable"
 }
 
+# The spec file step 8 writes, beside the flags.
+arch_specs="arch.specs"
+
+# The -march, -mabi and -mtune options a flags file carries, in its order.
+arch_options() {
+    perl -0777 -ne 'print join(" ", m{(?<![\w-])(-m(?:arch|abi|tune)=[^"\s]+)}g)' "$1"
+}
+
+# 8. The options that choose the instruction set, out of the C and C++ compile
+# lines of $1 and into its spec file. Run again on libraries it has seen to,
+# it changes nothing.
+arch_to_specs() {
+    local libs="$1"
+    local c cpp file
+    c="$(arch_options "$libs/flags/c_flags")"
+    cpp="$(arch_options "$libs/flags/cpp_flags")"
+    if [ -z "$c" ] && [ -z "$cpp" ]; then
+        if [ -f "$libs/flags/$arch_specs" ] && [ -n "$(arch_options "$libs/flags/$arch_specs")" ]; then
+            echo "build_libs: flags/$arch_specs chooses the instruction set already"
+            return 0
+        fi
+        fail "c_flags and cpp_flags choose no instruction set, and no flags/$arch_specs does"
+    fi
+    if [ "$c" != "$cpp" ]; then
+        fail "c_flags and cpp_flags choose different instruction sets: '$c' and '$cpp'"
+    fi
+    case " $c " in
+        *" -march="*) ;;
+        *) fail "the flags name no -march: '$c'" ;;
+    esac
+    printf '*self_spec:\n+ %s\n\n' "$c" > "$libs/flags/$arch_specs"
+    for file in c_flags cpp_flags; do
+        perl -pi -e 's{(?:^|\s+)"?-m(?:arch|abi|tune)=[^"\s]+"?}{}g' "$libs/flags/$file"
+    done
+    echo "build_libs: flags/$arch_specs chooses the instruction set: $c"
+}
+
 if [ "$relocate_only" -eq 1 ]; then
     if [ ! -d "$1" ]; then
         fail "$1 is not a folder"
     fi
     libs="$(cd "$1" && pwd)"
     relocate "$libs" "$sdk" "$libs"
+    arch_to_specs "$libs"
     exit 0
 fi
 
@@ -256,4 +302,7 @@ idf.py copy-bootloader
 
 # 7. Relocatable.
 relocate "$builder/out/tools/esp32-arduino-libs/$target" "$work" "$sdk"
+
+# 8. The instruction set's options in a spec file.
+arch_to_specs "$builder/out/tools/esp32-arduino-libs/$target"
 echo "build_libs: $builder/out/tools/esp32-arduino-libs/$target"

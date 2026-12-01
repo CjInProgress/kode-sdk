@@ -23,7 +23,9 @@ DIR is the ESP32-P4 libraries the library builder made with the SDK inside:
 the folder that holds flags/, include/, lib/ and sdkconfig. Libraries whose
 flags name a spec file by its path, or a path of their own build tree (the
 folder above out/, DIR itself when there is none), work only on the machine
-that built them, and stop the run.
+that built them, and stop the run. So do libraries whose C or C++ compile line
+still chooses the instruction set (-march, -mabi, -mtune) instead of
+flags/arch.specs: an editor's language server could read no sketch with them.
 
 The index lists the platform, the libraries and, copied from Espressif's
 index with every host's address, checksum and size, the tools Espressif's
@@ -82,6 +84,10 @@ LIBS_SKIPPED = ("pioarduino-build.py",)
 BUILDER_OUT = "out"
 # A spec file given by a path rather than by the name the toolchain looks up.
 SPECS_BY_PATH = re.compile(r'-?-specs=([^\s"]*/[^\s"]*)')
+# The spec file that chooses the instruction set, and the flags files that must leave it to that file.
+ARCH_SPECS = "arch.specs"
+ARCH_FREE = ("c_flags", "cpp_flags")
+ARCH_OPTION = re.compile(r'(?<![\w-])-m(?:arch|abi|tune)=')
 JUNK = (".DS_Store", "__pycache__")
 # Our files carry one date, one mode and one system, so the same tree makes the same archive anywhere.
 FIXED_TIME = (1980, 1, 1, 0, 0, 0)
@@ -394,11 +400,25 @@ def relocatable(libs):
             fail(f"{rel} names {tree}, where the libraries were built: they work nowhere else")
 
 
+def arch_in_specs(libs):
+    """Stop the run when a C or C++ compile line chooses the instruction set, or the spec file does not."""
+    for name in ARCH_FREE:
+        file = libs / "flags" / name
+        if file.is_file() and ARCH_OPTION.search(file.read_text(encoding="utf-8")) is not None:
+            fail(f"flags/{name} chooses the instruction set on the compile line: "
+                 f"run build_libs.sh --relocate on the libraries, which moves it to flags/{ARCH_SPECS}")
+    specs = libs / "flags" / ARCH_SPECS
+    if not specs.is_file() or "-march=" not in specs.read_text(encoding="utf-8"):
+        fail(f"flags/{ARCH_SPECS} does not choose the instruction set: "
+             f"run build_libs.sh --relocate on the libraries")
+
+
 def libs_archive(libs, version, out):
     """The libraries under one folder, named as the tool."""
     if not (libs / "flags").is_dir() or not (libs / "sdkconfig").is_file():
         fail(f"{libs} has no flags/ and sdkconfig: is it the ESP32-P4 libraries?")
     relocatable(libs)
+    arch_in_specs(libs)
     path = out / f"{LIBS_TOOL}-{version}.zip"
     with zipfile.ZipFile(path, "w") as ours:
         for file in files_of(libs):

@@ -125,6 +125,10 @@ def build(version=VERSION, previous=None, espressif=None):
     return make_package.index(espressif, RELEASE, version, core, libs, BASE_URL, old)
 
 
+# The spec file build_libs.sh writes: the options that choose the instruction set, added to GCC's own line.
+ARCH_SPECS_TEXT = "*self_spec:\n+ -mabi=ilp32f -march=rv32imafc_zicsr_zifencei -mtune=esp-base\n\n"
+
+
 def refusal(call):
     """What the script said when it stopped."""
     with unittest.TestCase().assertRaises(SystemExit) as stopped:
@@ -337,6 +341,7 @@ class LibsArchive(unittest.TestCase):
             (libs / "flags").mkdir(parents=True)
             (libs / "lib").mkdir()
             (libs / "flags" / "defines").write_text("-DX\n")
+            (libs / "flags" / "arch.specs").write_text(ARCH_SPECS_TEXT)
             (libs / "lib" / "libkode.a").write_bytes(b"!<arch>\n")
             (libs / "sdkconfig").write_text("CONFIG_X=y\n")
             (libs / "dependencies.lock").write_text("x\n")
@@ -348,6 +353,7 @@ class LibsArchive(unittest.TestCase):
             with zipfile.ZipFile(path) as made:
                 self.assertEqual(sorted(made.namelist()), [
                     "kodedot-libs/dependencies.lock",
+                    "kodedot-libs/flags/arch.specs",
                     "kodedot-libs/flags/defines",
                     "kodedot-libs/lib/libkode.a",
                     "kodedot-libs/sdkconfig",
@@ -369,8 +375,11 @@ class Relocatable(unittest.TestCase):
         self.libs = self.tree / "out" / "tools" / "esp32-arduino-libs" / "esp32p4"
         (self.libs / "flags").mkdir(parents=True)
         (self.libs / "sdkconfig").write_text(f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{self.tree}/partitions.csv"\n')
-        for name in ("c_flags", "cpp_flags", "S_flags", "ld_flags"):
+        for name in ("c_flags", "cpp_flags"):
+            (self.libs / "flags" / name).write_text("-specs=picolibc.specs -ffunction-sections")
+        for name in ("S_flags", "ld_flags"):
             (self.libs / "flags" / name).write_text("-mabi=ilp32f -specs=picolibc.specs -ffunction-sections")
+        (self.libs / "flags" / "arch.specs").write_text(ARCH_SPECS_TEXT)
         (self.libs / "flags" / "includes").write_text("-iwithprefixbefore esp_libc/platform_include")
         self.out = Path(self.tmp.name) / "out"
         self.out.mkdir()
@@ -382,11 +391,11 @@ class Relocatable(unittest.TestCase):
         path = make_package.libs_archive(self.libs, VERSION, self.out)
         with zipfile.ZipFile(path) as made:
             self.assertEqual(made.read("kodedot-libs/flags/c_flags"),
-                             b"-mabi=ilp32f -specs=picolibc.specs -ffunction-sections")
+                             b"-specs=picolibc.specs -ffunction-sections")
 
     def test_a_spec_file_by_its_path_is_refused_naming_the_file(self):
         specs = "/app/kodediy/kode-sdk/build_arduino_libs/lib-builder/build/specs/picolibc.specs"
-        (self.libs / "flags" / "cpp_flags").write_text(f'-mabi=ilp32f "-specs={specs}" -fno-rtti')
+        (self.libs / "flags" / "cpp_flags").write_text(f'"-specs={specs}" -fno-rtti')
         said = refusal(lambda: make_package.libs_archive(self.libs, VERSION, self.out))
         self.assertIn("flags/cpp_flags", said)
         self.assertIn(specs, said)
@@ -399,6 +408,43 @@ class Relocatable(unittest.TestCase):
         self.assertIn("flags/includes", said)
         self.assertIn(str(self.tree), said)
         self.assertEqual(list(self.out.iterdir()), [])
+
+
+class ArchInSpecs(Relocatable):
+    """The instruction set is chosen by flags/arch.specs, never on the C or C++ compile line."""
+
+    def test_the_spec_file_is_packed_and_the_other_two_lines_keep_their_options(self):
+        path = make_package.libs_archive(self.libs, VERSION, self.out)
+        with zipfile.ZipFile(path) as made:
+            self.assertEqual(made.read("kodedot-libs/flags/arch.specs"), ARCH_SPECS_TEXT.encode())
+            self.assertIn(b"-mabi=ilp32f", made.read("kodedot-libs/flags/S_flags"))
+            self.assertIn(b"-mabi=ilp32f", made.read("kodedot-libs/flags/ld_flags"))
+
+    def test_a_compile_line_that_chooses_the_instruction_set_is_refused_naming_it(self):
+        for name, option in (("c_flags", "-march=rv32imafc_zicsr"), ("cpp_flags", "-mabi=ilp32f"),
+                             ("cpp_flags", "-mtune=esp-base")):
+            with self.subTest(name=name, option=option):
+                (self.libs / "flags" / name).write_text(f"{option} -specs=picolibc.specs -ffunction-sections")
+                said = refusal(lambda: make_package.libs_archive(self.libs, VERSION, self.out))
+                self.assertIn(f"flags/{name}", said)
+                self.assertIn("--relocate", said)
+                self.assertEqual(list(self.out.iterdir()), [])
+                (self.libs / "flags" / name).write_text("-specs=picolibc.specs -ffunction-sections")
+
+    def test_libraries_without_the_spec_file_are_refused(self):
+        (self.libs / "flags" / "arch.specs").unlink()
+        said = refusal(lambda: make_package.libs_archive(self.libs, VERSION, self.out))
+        self.assertIn("flags/arch.specs", said)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_a_spec_file_that_chooses_no_architecture_is_refused(self):
+        (self.libs / "flags" / "arch.specs").write_text("*self_spec:\n+ -mtune=esp-base\n\n")
+        said = refusal(lambda: make_package.libs_archive(self.libs, VERSION, self.out))
+        self.assertIn("flags/arch.specs", said)
+
+    def test_a_word_that_only_ends_like_one_of_the_options_is_no_choice(self):
+        (self.libs / "flags" / "c_flags").write_text("-Wl,--no-march=x -DX-mabi=1 -specs=picolibc.specs")
+        make_package.libs_archive(self.libs, VERSION, self.out)
 
 
 if __name__ == "__main__":
