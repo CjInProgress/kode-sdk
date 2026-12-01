@@ -216,6 +216,7 @@ kode_status_t kdrv_jpeg_encode_into(const uint8_t *rgb565, uint32_t w, uint32_t 
     {
         /* The whole cache lines in the buffer: the engine writes memory under
          * the cache, and a line shared with something else would be lost. */
+        /* cppcheck-suppress misra-c2012-11.4 ; the address is judged, never used: a cache line's multiple or not */
         uintptr_t const over = (uintptr_t)dst % JPEG_LINE;
         uint32_t        skip = 0U;
         uint32_t        room = 0U;
@@ -286,6 +287,7 @@ kode_status_t kdrv_jpeg_decode(const uint8_t *jpeg, uint32_t len, bool gray, uin
 {
     kode_status_t rc = KODE_DENIED;
 
+    /* cppcheck-suppress misra-c2012-11.4 ; the address is judged, never used: a cache line's multiple or not */
     if ( (NULL == jpeg) || (0U == len) || (NULL == block) || (((uintptr_t)block % KDRV_JPEG_BLOCK_ALIGN) != 0U)
          || (0U == bytes) || ((bytes % KDRV_JPEG_BLOCK_ALIGN) != 0U) )
     {

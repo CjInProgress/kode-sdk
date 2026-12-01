@@ -1098,6 +1098,7 @@ static void shape_block(const kode_raster_t *r, const shape_t *s)
     kode_raster_copy(r, s->x, s->y, s->block->px, s->block->stride, (uint32_t)s->p, (uint32_t)s->q);
 }
 
+/* cppcheck-suppress misra-c2012-8.7 ; a facade call: the apps outside this tree call it */
 bool kode_draw_pixels(kode_canvas_t c, int32_t x, int32_t y, int32_t w, int32_t h,
                       const uint16_t *rgb565, size_t stride_px)
 {

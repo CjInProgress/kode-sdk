@@ -144,6 +144,7 @@ bool kode_led_toggle(void)
     return taken;
 }
 
+/* cppcheck-suppress misra-c2012-8.7 ; a facade call: the apps outside this tree call it */
 bool kode_led_set_max_current(uint32_t ma)
 {
     bool taken = false;
