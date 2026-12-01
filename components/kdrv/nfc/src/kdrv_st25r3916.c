@@ -89,6 +89,7 @@ static SemaphoreHandle_t    s_spi_lock;  /**< One SPI transaction at a time. */
 static SemaphoreHandle_t    s_comm;      /**< Recursive: RFAL nests it.     */
 static SemaphoreHandle_t    s_worker;    /**< Recursive, and independent.   */
 static SemaphoreHandle_t    s_irq_sem;   /**< The ISR wakes the servicer.   */
+static SemaphoreHandle_t    s_emu_sem;   /**< The servicer wakes the card's worker. */
 static TaskHandle_t         s_irq_task;
 static void               (*s_chip_isr)(void);
 static bool                 s_present;
@@ -317,6 +318,7 @@ static void irq_service(void *arg)
         {
             s_chip_isr();
         }
+        (void)xSemaphoreGive(s_emu_sem);
         khal_gpio_irq_enable(KBSP_PIN_NFC_IRQ);
     }
 }
@@ -452,8 +454,9 @@ kode_status_t kdrv_st25r3916_init(void)
     s_comm    = xSemaphoreCreateRecursiveMutex();
     s_worker  = xSemaphoreCreateRecursiveMutex();
     s_irq_sem = xSemaphoreCreateBinary();
+    s_emu_sem = xSemaphoreCreateBinary();
     if ( (NULL == s_comm) || (NULL == s_worker) || (NULL == s_irq_sem)
-        || (NULL == s_spi_lock) )
+        || (NULL == s_emu_sem) || (NULL == s_spi_lock) )
     {
         KLOG_E(TAG, "no memory for the reader's locks");
         return KODE_ERROR;
@@ -1470,22 +1473,23 @@ kode_status_t kdrv_st25r3916_reselect(void)
  * Stopping is cooperative: kdrv_st25r3916_emulate_stop() clears s_emu_run and
  * returns at once, so an Active Object may call it, and the worker tears the
  * window down in its own context - where nothing else is touching RFAL - and
- * clears s_emulating. It checks the flag between sessions and between the
- * frames of one, so a stop takes effect as soon as the reader in front of it
- * pauses; a reader held on without pause holds the session, exactly as it
- * holds a real card.
+ * clears s_emulating. It checks the flag each time it wakes, a reader in front
+ * of it or not, so a stop ends a session too.
  */
 
-/** @brief The worker pumps RFAL's listen worker this often. */
+/** @brief The worker's longest wait for an interrupt of the chip. */
 #define KDRV_ST25_EMU_PERIOD_MS  1U
+/** @brief Steps of RFAL's worker at each wake: the interrupt's, and the one of
+ *         the state it leads to, which takes no interrupt. */
+#define KDRV_ST25_EMU_STEPS      2U
 /** @brief Below the interrupt servicer, like the certification task: the
  *         servicer must preempt it to feed the interrupts it waits on. */
 #define KDRV_ST25_EMU_PRIO       5U
 /** @brief The worker answers short frames and needs no depth. */
 #define KDRV_ST25_EMU_STACK      4096U
-/** @brief PT_MOD load modulation: ptm_res 0, the most depth, for the small
- *         ANT2 antenna. RFAL's card-mode default (0x2E) is weaker. */
-#define KDRV_ST25_EMU_PT_MOD     0x0EU
+/** @brief PT_MOD load modulation: ptm_res 0 and pt_res 15, the most depth, for
+ *         the small ANT2 antenna. RFAL's card-mode default (0x2E) is weaker. */
+#define KDRV_ST25_EMU_PT_MOD     0x0FU
 /** @brief The listen rx buffer; NFC-A frames here are short. */
 #define KDRV_ST25_EMU_RX         256U
 
@@ -1513,9 +1517,16 @@ static void emu_apply_lma(void)
     (void)st25r3916WriteRegister(ST25R3916_REG_PT_MOD, KDRV_ST25_EMU_PT_MOD);
 }
 
-/** @brief Arm NFC-A listen with the presented identity. */
+/**
+ * @brief Arm NFC-A listen with the presented identity.
+ *
+ * The modulation goes in twice: the chip takes its resistance when it enters
+ * passive target mode, so it is written before, and rfalListenStart() puts the
+ * analog configuration's value back, so it is written after.
+ */
 static ReturnCode emu_listen_arm(void)
 {
+    emu_apply_lma();
     ReturnCode rc = rfalListenStart(RFAL_LM_MASK_NFCA, &s_emu_conf, NULL, NULL,
                                     s_emu_rx,
                                     (uint16_t)rfalConvBytesToBits(
@@ -1534,13 +1545,61 @@ static void emu_relisten(void)
 }
 
 /**
- * @brief Answer the reader after it selected us, until it leaves or halts.
+ * @brief Wait for the chip's next interrupt, KDRV_ST25_EMU_PERIOD_MS at most.
+ *
+ * The other tasks run meanwhile: a reader may hold the card for as long as it
+ * likes, silent or not.
+ */
+static void emu_wait(void)
+{
+    (void)xSemaphoreTake(s_emu_sem, pdMS_TO_TICKS(KDRV_ST25_EMU_PERIOD_MS));
+}
+
+/**
+ * @brief Send an answer and take the reader's next command.
+ *
+ * FWT_NONE: a reader's presence checks are some 125 ms apart and a reader may
+ * say nothing at all, so the wait has no limit but the worker's stop flag.
+ *
+ * @param reply The answer. Read until this returns.
+ * @return RFAL_ERR_NONE with the command in @c s_emu_rx (@c s_emu_rx_len in
+ *         bits), RFAL_ERR_BUSY when the worker was told to stop, or RFAL's
+ *         error: the reader's field went away, or its frame was no good.
+ */
+static ReturnCode emu_exchange(const knfc_emu_reply_t *reply)
+{
+    rfalTransceiveContext ctx;
+
+    /* cppcheck-suppress misra-c2012-11.8 ; RFAL only reads what it transmits, and takes it without const */
+    rfalCreateByteFlagsTxRxContext(ctx, reply->data, reply->len, s_emu_rx,
+                                   sizeof(s_emu_rx), &s_emu_rx_len,
+                                   RFAL_TXRX_FLAGS_DEFAULT, RFAL_FWT_NONE);
+    ReturnCode rc = rfalStartTransceive(&ctx);
+    if ( RFAL_ERR_NONE == rc )
+    {
+        rc = RFAL_ERR_BUSY;
+    }
+    while ( s_emu_run && (RFAL_ERR_BUSY == rc) )
+    {
+        for ( uint32_t i = 0U; i < KDRV_ST25_EMU_STEPS; i++ )
+        {
+            rfalWorker();
+        }
+        rc = rfalGetTransceiveStatus();
+        if ( RFAL_ERR_BUSY == rc )
+        {
+            emu_wait();
+        }
+    }
+    return rc;
+}
+
+/**
+ * @brief Answer the reader after it selected us, until it leaves or halts, or
+ *        the worker is told to stop.
  *
  * The first command is already in @c s_emu_rx (@c s_emu_rx_len in bits).
  * knfc_emu_answer() decides; a command it does not serve drops back to listen.
- * FWT_NONE waits for the next command indefinitely so the reader's
- * presence-check gap does not tear the session down; the worker's stop flag is
- * checked between frames so a stop still lands when the reader pauses.
  */
 static void emu_service(void)
 {
@@ -1550,12 +1609,8 @@ static void emu_service(void)
     s_emu_stat.sessions += 1U;
     taskEXIT_CRITICAL(&s_emu_mux);
 
-    for ( ;; )
+    while ( s_emu_run )
     {
-        if ( !s_emu_run )
-        {
-            return;
-        }
         if ( 0U == n )
         {
             emu_relisten();
@@ -1584,17 +1639,15 @@ static void emu_service(void)
             taskEXIT_CRITICAL(&s_emu_mux);
         }
 
-        uint16_t   got = 0U;
-        /* cppcheck-suppress misra-c2012-11.8 ; RFAL only reads what it transmits, and takes it without const */
-        ReturnCode rc  = rfalTransceiveBlockingTxRx((uint8_t *)reply.data, reply.len, s_emu_rx,
-                             (uint16_t)sizeof(s_emu_rx), &got,
-                             (uint32_t)RFAL_TXRX_FLAGS_DEFAULT, RFAL_FWT_NONE);
-        if ( RFAL_ERR_NONE != rc )
+        if ( emu_exchange(&reply) != RFAL_ERR_NONE )
         {
-            emu_relisten();   /* the reader's field went away */
+            if ( s_emu_run )
+            {
+                emu_relisten();   /* the reader's field went away */
+            }
             return;
         }
-        n = got;
+        n = (uint16_t)rfalConvBitsToBytes(s_emu_rx_len);
     }
 }
 
@@ -1661,7 +1714,7 @@ static void emu_task(void *arg)
             emu_relisten();
         }
 
-        khal_delay_ms(KDRV_ST25_EMU_PERIOD_MS);
+        emu_wait();
     }
 
     /* Teardown in the worker's own context, so nothing else touches RFAL
