@@ -34,7 +34,23 @@
 #define KODE_SCREEN_GAP_H     12U  /**< Between two widgets: the kit's KUI_SPACE_LG.              */
 #define KODE_SCREEN_LINE_H    34U  /**< A text, or a value's unit: one line of the body face.   */
 #define KODE_SCREEN_NUMBER_H  48U  /**< A value's number: one line of the big face.             */
-#define KODE_SCREEN_BUTTON_H  80U  /**< A button: the kit's KUI_PILL_H.                          */
+#define KODE_SCREEN_BUTTON_H  80U  /**< A button, on a screen that holds a canvas or an image. */
+
+/* ---- The look of a screen: where things stand and how big they are, px ---- */
+
+#define KODE_LOOK_TITLE_Y      30U   /**< The title's top.                                               */
+#define KODE_LOOK_TITLE_W      300U  /**< The title's width: clear of the glass's corners at that height. */
+#define KODE_LOOK_BODY_Y       80U   /**< Where the body starts under a title.                           */
+#define KODE_LOOK_BODY_H       382U  /**< The body's height under a title.                               */
+#define KODE_LOOK_ROW_GAP      8U    /**< Between two rows.                                              */
+#define KODE_LOOK_ROW_RADIUS   28U   /**< A row's corners: half a row of one line.                       */
+#define KODE_LOOK_ROW_PAD_V    11U   /**< Over and under a row's text: a row of one line is 56 px.       */
+#define KODE_LOOK_ROW_PAD_H    26U   /**< At a row's sides.                                              */
+#define KODE_LOOK_VALUE_PAD_V  12U   /**< Over and under a value in its row.                             */
+#define KODE_LOOK_NAME_GAP     4U    /**< Between a name and the number under it.                        */
+#define KODE_LOOK_UNIT_GAP     8U    /**< Between a number and the unit beside it.                       */
+#define KODE_LOOK_BUTTON_H     76U   /**< A button, on a screen with no canvas and no image.             */
+#define KODE_LOOK_BUTTON_PAD_H 24U   /**< At a button's sides: a long label ends in dots inside it.      */
 
 /** @brief Bytes of one canvas pixel (RGB565). */
 #define KODE_CANVAS_PIXEL_BYTES 2U

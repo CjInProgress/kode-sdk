@@ -240,7 +240,8 @@ public:
      * @brief kode_widget_set_color(): Paint a widget: a button's fill, a text's letters or a value's number.
      *
      * A button keeps its label readable: dark letters on a light fill, light ones
-     * on a dark fill, and it still greys while a finger holds it. The colour stays
+     * on a dark fill, and it still greys while a finger holds it. A text is drawn
+     * whole in its colour, its numbers too. The colour stays
      * until the next Kode.screen.show(). A canvas or an image has no colour of its own.
      *
      * @param color The colour, such as KODE_BLUE or Kode.rgb(r, g, b); the top byte is ignored.
@@ -2730,6 +2731,15 @@ public:
 
     /**
      * @brief kode_screen_add_text(): Add a line of text under the screen's last widget; a long one wraps.
+     *
+     * A number that stands by itself in the text is drawn in yellow; digits a
+     * letter or an underscore touches, as in `IO8`, `GPIO_8` or a serial, are
+     * not. Alone on its screen, a text of the form `name: number` or
+     * `name: number unit`, or one made only of digits, spaces and `% + - . / :`,
+     * is drawn as that number, as Kode.screen.addValue() draws one; when the
+     * number is too wide for the screen, as a date with its time is, the text
+     * stays a sentence.
+     *
      * @param text At most KODE_WIDGET_TEXT_MAX - 1 bytes; copied.
      * @return The widget; 0 with Kode.error() saying why, also when the screen
      *         already holds KODE_WIDGETS_MAX.
@@ -2741,10 +2751,17 @@ public:
     }
 
     /**
-     * @brief kode_screen_add_value(): Add a value: a number in the kit's big face, its unit under it.
+     * @brief kode_screen_add_value(): Add a value: a number in the biggest face that fits, its unit beside it.
      *
-     * The big face draws digits and a space; a sign or a point comes out in the
-     * kit's title face, smaller. A number wider than the glass is clipped.
+     * The kit has three faces for a number. The biggest draws digits, a space and
+     * `%`; the next those and `+ - . / :`; the smallest draws digits and a space,
+     * and any other character comes out in the kit's title face, smaller. Alone
+     * on its screen a number is tried in the biggest first, with one or two other
+     * widgets in the next, and on any other screen it is drawn in the smallest.
+     * It takes the first of them that has all its characters and fits the
+     * screen's width with its unit beside it. When none does, the unit goes under
+     * the number in the smallest; a number too wide for that face by itself is
+     * clipped.
      *
      * @param number At most KODE_VALUE_NUMBER_MAX - 1 bytes; copied.
      * @param unit   At most KODE_VALUE_UNIT_MAX - 1 bytes; copied. NULL for none.
@@ -2758,10 +2775,10 @@ public:
     }
 
     /**
-     * @brief kode_screen_add_button(): Add a button: a pill with the label on it.
-     * @param label At most KODE_BUTTON_LABEL_MAX - 1 bytes; copied. Another
-     *              button of the screen may not spell it the same apart from ASCII
-     *              case.
+     * @brief kode_screen_add_button(): Add a button: a yellow pill with the label on it.
+     * @param label At most KODE_BUTTON_LABEL_MAX - 1 bytes; copied. One too long
+     *              for the pill ends in dots. Another button of the screen may
+     *              not spell it the same apart from ASCII case.
      * @return The widget; 0 with Kode.error() saying why, also when the screen
      *         already holds KODE_WIDGETS_MAX.
      *         A KodeWidget here, which tests false for 0.
