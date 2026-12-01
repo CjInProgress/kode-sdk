@@ -1011,17 +1011,13 @@ static kode_status_t job_clone(const uint8_t src[5], uint8_t id[5],
 #define RFID_EMU_HALF_DIV        2U
 /** @brief Bits per byte of the DMA buffer. */
 #define RFID_EMU_BYTE_BITS       8U
-/** @brief The most copies of the loop that make it whole bytes. */
-#define RFID_EMU_COPIES_MAX      8U
 /** @brief PARLIO transfers that may queue. */
 #define RFID_EMU_QUEUE_DEPTH     4U
 /** @brief PARLIO data lines in use. */
 #define RFID_EMU_DATA_WIDTH      1U
-/** @brief The modulator level that sets a DMA bit (EM4100 polarity). */
-#define RFID_EMU_BIT_LEVEL       1U
-/** @brief The most bits the DMA buffer holds: the loop on the internal clock,
- *         two bits a period. */
-#define RFID_EMU_MAX_BITS        (KRFID_MOD_EM4100_LEVELS * RFID_EMU_INT_REP)
+
+_Static_assert((KRFID_MOD_LOOP_FRAMES % RFID_EMU_BYTE_BITS) == 0U,
+               "a loop is whole bytes for the DMA buffer, whatever its frame is");
 
 /** @brief The PARLIO unit while a tag plays, else NULL. */
 static parlio_tx_unit_handle_t s_emu_tx;
@@ -1117,7 +1113,8 @@ static void emu_release(void)
         heap_caps_free(s_emu_buf);
         s_emu_buf = NULL;
     }
-    pull_pin_config();
+    /* The PARLIO gave the pad up with its output off and itself routed to it. */
+    (void)gpio_set_direction((gpio_num_t)KBSP_PIN_RFID_PULL, GPIO_MODE_OUTPUT);
     pull_set(PULL_LISTEN);
     ldo_release();   /* hand VO4 back; the SD keeps its own hold */
 }
@@ -1252,7 +1249,6 @@ static kode_status_t emu_start(const uint8_t id[5])
 {
     uint32_t hz    = RFID_EMU_CLASS_125K_HZ;
     uint32_t rep   = 1U;
-    uint32_t copy  = 1U;
     uint32_t loop;
     uint32_t nbits;
     uint32_t klass;
@@ -1306,18 +1302,7 @@ static kode_status_t emu_start(const uint8_t id[5])
             }
         }
     }
-    while ( (((loop * rep * copy) % RFID_EMU_BYTE_BITS) != 0U)
-           && (RFID_EMU_COPIES_MAX > copy) )
-    {
-        ++copy;                   /* whole bytes for the DMA buffer */
-    }
-    nbits = loop * rep * copy;
-    if ( (RFID_EMU_MAX_BITS < nbits) || ((nbits % RFID_EMU_BYTE_BITS) != 0U) )
-    {
-        khal_free(lv);
-        KLOG_E(TAG, "emulation loop does not fit the DMA buffer");
-        return KODE_ERROR;
-    }
+    nbits = loop * rep * KRFID_MOD_LOOP_FRAMES;
 
     /* The bit buffer exists for this play alone: emu_release() gives it back
      * on every path out, a stop included. */
@@ -1334,7 +1319,7 @@ static kode_status_t emu_start(const uint8_t id[5])
     }
     for ( i = 0U; i < nbits; ++i )
     {
-        if ( RFID_EMU_BIT_LEVEL == lv[(i / rep) % loop] )
+        if ( krfid_mod_play(lv, loop, i / rep) != 0U )
         {
             s_emu_buf[i / RFID_EMU_BYTE_BITS] |=
                 (uint8_t)(1U << (i % RFID_EMU_BYTE_BITS));   /* LSB-first */
