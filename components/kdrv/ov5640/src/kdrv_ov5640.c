@@ -1380,7 +1380,11 @@ kode_status_t kdrv_ov5640_apply(const kdrv_ov5640_cfg_t *cfg)
     return st;
 }
 
-void *kdrv_ov5640_bus(void)
+void *kdrv_ov5640_bus(uint8_t *ctrl)
 {
+    if ( (NULL != s_bus) && (NULL != ctrl) )
+    {
+        *ctrl = s_i2c_id;
+    }
     return (void *)s_bus;
 }

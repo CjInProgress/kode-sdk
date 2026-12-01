@@ -2340,7 +2340,7 @@ bool kode_pin_power_5v(bool on);
 
 #define KODE_I2C_HZ_MIN      10000U  /**< Slowest I2C clock, Hz.                                   */
 #define KODE_I2C_HZ_MAX      400000U /**< Fastest I2C clock, Hz.                                   */
-#define KODE_I2C_TIMEOUT_MS  100U    /**< Longest the wire may stay silent within each command segment of an I2C transfer, ms; a probe tries twice. */
+#define KODE_I2C_TIMEOUT_MS  100U    /**< Longest the wire may stay silent within each command segment of an I2C transfer, ms. */
 #define KODE_I2C_ADDR_MAX    0x7FU   /**< The highest 7-bit address.                               */
 
 /**

@@ -10,6 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "esp_codec_dev.h"
+
 /** @brief One thing the driver did to the I2S driver, the codec or the pad. */
 typedef enum {
     EV_I2S_INIT,        /**< i2s_channel_init_std_mode(): the pins are routed.   */
@@ -47,6 +49,7 @@ extern bool g_fail_data_if;    /**< The codec's data interface cannot be made.  
 extern bool g_fail_codec_new;  /**< The codec object cannot be made.                */
 extern bool g_fail_dev_new;    /**< The codec device cannot be made.                */
 extern bool g_fail_vol_curve;  /**< The codec layer refuses the volume curve.       */
+extern bool g_fail_i2c;        /**< The bus says no to every register access.       */
 
 extern bool     g_psram;       /**< khal_alloc_psram() and khal_sem_create() hand something
                                 *   out: off, as the pad's cases were written, until a case
@@ -69,6 +72,12 @@ extern int g_read_result;
 extern uint32_t g_viol_pad;
 /** @brief Control interface accesses while a channel was enabled and the clock pad was not routed. */
 extern uint32_t g_viol_ctrl;
+
+/**
+ * @brief The control interface the driver gave the component.
+ * @return NULL until the codec object was made.
+ */
+const audio_codec_ctrl_if_t *fake_ctrl(void);
 
 /**
  * @brief Make one write through the codec's control interface, as the component does.
