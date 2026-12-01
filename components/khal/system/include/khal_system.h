@@ -20,6 +20,16 @@ extern "C" {
 void khal_restart(void) __attribute__((noreturn));
 
 /**
+ * @brief Reset the chip by its RTC watchdog. Does not return.
+ *
+ * The reset an app's sticky boot request does not outlive (kapps_fmt.h), where
+ * khal_restart() starts the same app again. About KHAL_RESTART_HARD_MS.
+ */
+void khal_restart_hard(void) __attribute__((noreturn));
+
+#define KHAL_RESTART_HARD_MS 100U  /**< Until the watchdog fires: the last log line leaves first. */
+
+/**
  * @brief Stop the chip through the panic handler, leaving a core dump.
  * @param why One line, into the panic log and the core dump.
  */

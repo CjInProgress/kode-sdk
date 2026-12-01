@@ -32,6 +32,7 @@ static SemaphoreHandle_t     s_slot_ended;           /**< Given once its owner h
 static jmp_buf  s_landing;
 static bool     s_armed;
 static unsigned s_restarts;
+static unsigned s_hard_restarts;
 static unsigned s_panics;
 
 /* The entropy source, made repeatable. A case about the infrared row asserts
@@ -111,6 +112,7 @@ void fake_system_reset(void)
 {
     s_armed                = false;
     s_restarts             = 0U;
+    s_hard_restarts        = 0U;
     s_panics               = 0U;
     s_rng                  = RNG_SEED;
     s_image_verify_result  = ESP_OK;
@@ -205,6 +207,23 @@ void khal_restart(void)
      * the process is the honest answer: a case that reaches a restart it did
      * not expect has already stopped testing what it thought it was. */
     (void)fprintf(stderr, "khal_restart() with no landing point armed\n");
+    exit(99);
+}
+
+unsigned fake_system_hard_restarts(void)
+{
+    return s_hard_restarts;
+}
+
+void khal_restart_hard(void)
+{
+    ++s_hard_restarts;
+    if ( s_armed )
+    {
+        s_armed = false;
+        longjmp(s_landing, 1);
+    }
+    (void)fprintf(stderr, "khal_restart_hard() with no landing point armed\n");
     exit(99);
 }
 
