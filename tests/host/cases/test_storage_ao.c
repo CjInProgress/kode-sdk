@@ -10083,6 +10083,39 @@ TEST_CASE("the sweep leaves the temporary written last for its move",
     TEST_ASSERT_FALSE_MESSAGE(on_sd("dead.bin.tmp"), "the temporary of a cut copy stayed");
 }
 
+/* A file written by path is one too: the facade writes a copy beside the file
+ * and puts it on the name with a second request, and the write can be what
+ * mounts the card. */
+TEST_CASE("the sweep leaves the copy a write by path has just made",
+          "[storage_ao][sweep]")
+{
+    sys_fresh();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_storage_card_rest());   /* the next path asked mounts it */
+    storage_write_abandon_request(ao_spy());    /* any event served: the card is told gone */
+    (void)qf_support_pump(AO_Storage, 1U);
+    ao_spy_drain();
+    fake_media_put_sd_path("dead.bin.tmp", "half", 4U);
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_file_write(ao_spy(), "/sdcard/save.bin.tmp",
+                                                       s_keep, 4U, false));
+    settle_card();
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_OK, sys_take(FILE_WRITE_RSP_SIG)->rc);
+    for ( unsigned i = 0U; 32U > i; ++i )
+    {
+        (void)qf_support_tick(AO_Storage, 2U);
+    }
+    ao_spy_drain();
+
+    TEST_ASSERT_TRUE_MESSAGE(on_sd("save.bin.tmp"), "the sweep took the copy of a file being written");
+    TEST_ASSERT_FALSE_MESSAGE(on_sd("dead.bin.tmp"), "the temporary of a cut copy stayed");
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_file_rename(ao_spy(), "/sdcard/save.bin.tmp",
+                                                        "/sdcard/save.bin"));
+    settle_card();
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_OK, sys_take(FILE_RENAME_RSP_SIG)->rc);
+    TEST_ASSERT_TRUE(on_sd("save.bin"));
+    ao_spy_drain();
+}
+
 /* A root of any size is walked a few names a step, so the AOs below this one
  * run between two (rule 5). */
 TEST_CASE("the sweep walks the root a few names at a time",

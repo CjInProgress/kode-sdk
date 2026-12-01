@@ -390,6 +390,9 @@ typedef struct {
                                                 *   write: a copy's temporary waits
                                                 *   there for its move, and the sweep
                                                 *   leaves it alone. */
+    char           by_path[KODE_PATH_MAX];     /**< The file the last write by path went to, which
+                                                *   the sweep leaves alone too: a copy of a file
+                                                *   being written waits there for its move. */
 
     /* The card's mount, as STORAGE_CARD_SIG last told it. */
     bool           card_told;                  /**< A mounted card was the last news. */
@@ -5084,6 +5087,9 @@ static void answer_text_write(Storage * const me, const StorageTextEvt *q)
     }
 
     warn_change("write", q->path);
+    /* Before the write: it may be what mounts the card, and the pass over the
+     * card's root runs at the end of this event. */
+    (void)snprintf(me->by_path, sizeof(me->by_path), "%s", q->path);
     if ( q->over )
     {
         rc = kdrv_storage_over_path(q->path);
@@ -10096,21 +10102,23 @@ static void sweep_stop(Storage * const me)
 }
 
 /**
- * @brief Whether a name of the card's root is the file this AO wrote last.
+ * @brief Whether a name of the card's root is the file this AO wrote last, as
+ *        a whole file or by path.
  *
  * A copy's temporary is written whole, then put on its name by a second
  * request: a pass can come between the two, and the file is not a leftover.
+ * kode_file_write() does the same a part at a time.
  *
  * @param me   The AO.
  * @param name A name of the card's root.
- * @return true for the file the last write went to.
+ * @return true for the file either write went to.
  */
 static bool sweep_is_live(const Storage * const me, const char *name)
 {
     char path[KODE_PATH_MAX];
 
     (void)snprintf(path, sizeof(path), STORAGE_SD_ROOT "/%s", name);
-    return strcmp(path, me->w_name) == 0;
+    return (strcmp(path, me->w_name) == 0) || (strcmp(path, me->by_path) == 0);
 }
 
 /**
