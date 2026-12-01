@@ -1049,6 +1049,24 @@ static void rearm(Ir * const me, bool loud)
 }
 
 /**
+ * @brief Whether a capture holds a mark a remote could have sent.
+ *
+ * @param sym The symbols.
+ * @param n   How many.
+ * @return true when one mark is KDRV_IR_MARK_MIN_US or longer.
+ */
+static bool has_a_mark(const kdrv_ir_symbol_t *sym, size_t n)
+{
+    bool found = false;
+
+    for ( size_t i = 0U; (i < n) && !found; ++i )
+    {
+        found = (uint32_t)KDRV_IR_MARK_MIN_US <= (uint32_t)sym[i].mark_us;
+    }
+    return found;
+}
+
+/**
  * @brief Read the capture out, listen again, and decide who hears of it.
  *
  * The receiver takes one capture per arming, so the re-arm goes to the worker
@@ -1056,6 +1074,7 @@ static void rearm(Ir * const me, bool loud)
  * re-arms and loses what was in flight, so an empty take is reachable with the
  * receiver already listening. A readiness event while a call is out is served
  * when it returns (pump()), or before a deadline or the echo window's end.
+ * A capture with no mark a remote could have sent is dropped.
  *
  * @param me The AO.
  */
@@ -1075,6 +1094,15 @@ static void heard(Ir * const me)
     }
 
     rearm(me, true);
+
+    if ( !has_a_mark(me->sym, me->n) )
+    {
+        /* A spike on the line: nobody is told, and whoever waits for a frame
+         * keeps waiting. */
+        KLOG_D(TAG, "a capture of %u symbols with no mark of %u us is not a "
+                    "frame; dropped", (unsigned)me->n, (unsigned)KDRV_IR_MARK_MIN_US);
+        return;
+    }
 
     nec = knec_decode(me->sym, me->n, &addr, &cmd);
 
