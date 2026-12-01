@@ -5,7 +5,7 @@ menu.DebugLevel=Core Debug Level
 # 0x1A00000; kodeOS installs it as an app and runs it in place. Upload Using
 # Programmer does the same, and Tools -> Burn Bootloader reads the board's MAC
 # and writes nothing (the two esptool lines after the debug settings).
-kodedot.name=Kode Dot (SDK)
+kodedot.name=Kode Dot
 
 kodedot.bootloader.tool=esptool_py
 kodedot.bootloader.tool.default=esptool_py
@@ -47,7 +47,12 @@ kodedot.build.img_freq=80m
 kodedot.build.flash_mode=dio
 kodedot.build.boot=dio
 kodedot.build.partitions=default
-kodedot.build.defines=-DBOARD_HAS_PSRAM -DKODE_SKETCH_NAME="{build.project_name}"
+# The last word hands the compiler the spec file that chooses the instruction
+# set (-march, -mabi, -mtune), on every compile line. The libraries' c_flags
+# and cpp_flags leave those options to it: the editor's language server reads
+# the compile line with a clang that does not know the ESP32-P4's and, with
+# them on the line, completes no call of a sketch.
+kodedot.build.defines=-DBOARD_HAS_PSRAM -DKODE_SKETCH_NAME="{build.project_name}" "-specs={compiler.sdk.path}/flags/arch.specs"
 
 kodedot.recipe.hooks.objcopy.postobjcopy.3.pattern=
 kodedot.recipe.hooks.objcopy.postobjcopy.3.pattern_args=
