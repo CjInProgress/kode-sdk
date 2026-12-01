@@ -1462,13 +1462,13 @@ static size_t rows_n(uint8_t l)
 /** @brief Row @p i of list @p l. */
 static const char *rows_name(uint8_t l, uint8_t i)
 {
-    const char *n = ROWS_AFTER[i];
+    const char *const *list = ROWS_AFTER;
 
     if ( 0U == l )
     {
-        n = ROWS_FIRST[i];
+        list = ROWS_FIRST;
     }
-    return n;
+    return list[i];
 }
 
 /** @brief Keep @p ms as row @p name's time. */
