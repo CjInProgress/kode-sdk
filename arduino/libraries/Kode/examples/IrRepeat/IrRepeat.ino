@@ -26,7 +26,7 @@ void loop() {
   } else if (Kode.button.wasPressed(KODE_BUTTON_TOP)) {
     if (Kode.ir.sendRaw(code->us, code->count, code->carrier_hz)) {
       sends++;
-      sendLine.setText("Sent %d times", sends);
+      sendLine.setText("Sends: %d", sends);
     } else {
       sendLine.setText("Not sent: %s", Kode.error());
     }
