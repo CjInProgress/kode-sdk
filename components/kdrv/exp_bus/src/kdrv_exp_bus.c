@@ -17,13 +17,14 @@
 #include "sdkconfig.h"
 
 #include "kbsp_board.h"
+#include "khal_gpio.h"
+#include "khal_i2c.h"
 #include "kode_log.h"
 #include "soc/soc_caps.h"
 
 #define TAG "kdrv.exp_bus"
 
 #define EXP_I2C_GLITCH_CYCLES  7U  /**< Pulses shorter than this many clock cycles are ignored. */
-#define EXP_I2C_PROBE_ANSWERS  2U  /**< Probes that must all answer for an address to count.    */
 #define EXP_SPI_QUEUE          1U  /**< Transactions the device's queue holds: polling uses none, IDF wants one. */
 #define EXP_UART_TX_BYTES      0   /**< The UART's transmit ring: none, a write waits for the FIFO.   */
 #define EXP_UART_EVENTS        0   /**< The UART's event queue: none, nobody listens for its events.  */
@@ -37,6 +38,9 @@ _Static_assert(KDRV_EXP_UART_RX_BYTES > (uint32_t)SOC_UART_FIFO_LEN,
 static i2c_master_bus_handle_t s_i2c_bus;       /**< The open bus; NULL while none is.        */
 static i2c_master_dev_handle_t s_i2c_dev;       /**< The one device, added at the first transfer. */
 static uint32_t                s_i2c_hz;        /**< The clock the bus was opened at.          */
+static uint8_t                 s_i2c_ctrl;      /**< The controller it is open on.             */
+static uint8_t                 s_i2c_sda;       /**< The GPIO behind its data.                 */
+static uint8_t                 s_i2c_scl;       /**< The GPIO behind its clock.                */
 static spi_device_handle_t     s_spi_dev;       /**< The SPI bus's one device; NULL while no bus is open. */
 static spi_host_device_t       s_spi_host;      /**< The host the SPI bus is open on.          */
 static bool                    s_uart_open;     /**< Whether the UART is open.                 */
@@ -70,34 +74,6 @@ static kode_status_t i2c_xfer_status(esp_err_t err)
     return st;
 }
 
-/**
- * @brief What an IDF answer to a probe means here: a probe names the acknowledge and the timeout apart.
- * @param err The driver's answer.
- * @return KODE_OK, KODE_IO_ERROR for no acknowledge, KODE_TIMEOUT for a stuck bus, or KODE_ERROR.
- */
-static kode_status_t i2c_probe_status(esp_err_t err)
-{
-    kode_status_t st = KODE_ERROR;
-
-    if ( ESP_OK == err )
-    {
-        st = KODE_OK;
-    }
-    else if ( ESP_ERR_NOT_FOUND == err )
-    {
-        st = KODE_IO_ERROR;
-    }
-    else if ( ESP_ERR_TIMEOUT == err )
-    {
-        st = KODE_TIMEOUT;
-    }
-    else
-    {
-        st = KODE_ERROR;
-    }
-    return st;
-}
-
 kode_status_t kdrv_exp_i2c_open(uint8_t ctrl, uint32_t sda_gpio, uint32_t scl_gpio, uint32_t hz)
 {
     kode_status_t st = KODE_OK;
@@ -123,7 +99,10 @@ kode_status_t kdrv_exp_i2c_open(uint8_t ctrl, uint32_t sda_gpio, uint32_t scl_gp
 
         if ( ESP_OK == err )
         {
-            s_i2c_hz = hz;
+            s_i2c_hz   = hz;
+            s_i2c_ctrl = ctrl;
+            s_i2c_sda  = (uint8_t)sda_gpio;
+            s_i2c_scl  = (uint8_t)scl_gpio;
             KLOG_I(TAG, "I2C%u up (SDA=%lu SCL=%lu @%luHz)", (unsigned)ctrl,
                    (unsigned long)sda_gpio, (unsigned long)scl_gpio, (unsigned long)hz);
         }
@@ -193,6 +172,10 @@ kode_status_t kdrv_exp_i2c_xfer(uint8_t addr, const uint8_t *out, size_t out_len
             {
                 err = i2c_master_receive(s_i2c_dev, in, in_len, (int)ms);
             }
+            if ( ESP_OK != err )
+            {
+                khal_i2c_drop_pending((uint32_t)s_i2c_ctrl);
+            }
         }
         st = i2c_xfer_status(err);
     }
@@ -201,19 +184,18 @@ kode_status_t kdrv_exp_i2c_xfer(uint8_t addr, const uint8_t *out, size_t out_len
 
 kode_status_t kdrv_exp_i2c_probe(uint8_t addr)
 {
-    /* One probe can answer ESP_OK for an address nobody holds: after a NACK,
-     * IDF's master driver can take the late completion of the transfer before
-     * for this one's (espressif/esp-idf#13547). Measured on the Kode Dot's own
-     * bus at about one empty address in a hundred; twice running, about one in
-     * ten thousand. So an address counts only when it answers each time. */
     kode_status_t st = KODE_DENIED;
 
     if ( (NULL != s_i2c_bus) && (KDRV_EXP_I2C_ADDR_MAX >= addr) )
     {
-        st = KODE_OK;
-        for ( uint32_t i = 0U; (KODE_OK == st) && (EXP_I2C_PROBE_ANSWERS > i); ++i )
+        st = i2c_xfer_status(i2c_dev_at(addr, KDRV_EXP_I2C_PROBE_MS));
+        if ( KODE_OK == st )
         {
-            st = i2c_probe_status(i2c_master_probe(s_i2c_bus, addr, (int)KDRV_EXP_I2C_PROBE_MS));
+            st = khal_i2c_ask(s_i2c_dev, (uint32_t)s_i2c_ctrl, KDRV_EXP_I2C_PROBE_MS);
+        }
+        if ( (KODE_OK != st) && (!khal_gpio_level(s_i2c_sda) || !khal_gpio_level(s_i2c_scl)) )
+        {
+            st = KODE_TIMEOUT;
         }
     }
     return st;

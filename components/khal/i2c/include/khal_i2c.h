@@ -34,19 +34,18 @@ kode_status_t khal_i2c_init(void);
 
 /**
  * @brief The raw bus handle, for vendor components that build their own device on it.
+ *
+ * A transfer of that device that fails owes khal_i2c_drop_pending().
+ *
  * @return NULL before a successful khal_i2c_init().
  */
 struct i2c_master_bus_t *khal_i2c_bus(void);
 
 /**
  * @brief Whether anything acknowledges @p addr.
- *
- * Asks twice and counts the address only when both answer: a single probe of
- * an empty address can come back answered (espressif/esp-idf#13547).
- *
  * @param addr       A 7-bit address.
- * @param timeout_ms How long to wait for each answer.
- * @return true when a device answered both times.
+ * @param timeout_ms How long to wait for the answer.
+ * @return true when a device answered.
  */
 bool khal_i2c_probe(uint16_t addr, uint32_t timeout_ms);
 
@@ -99,6 +98,37 @@ kode_status_t khal_i2c_read_reg(khal_i2c_dev_t dev, uint8_t reg,
  */
 kode_status_t khal_i2c_write_regs(khal_i2c_dev_t dev, uint8_t reg,
                                   const uint8_t *buf, size_t len);
+
+/* ---- For a driver with a bus of its own ---- */
+
+/**
+ * @brief Drop what a transfer that failed left pending in an I2C controller.
+ *
+ * An address nobody acknowledges leaves the STOP's completion pending when the
+ * controller's interrupt runs on the other core, and ESP-IDF's master driver
+ * takes it for the end of the next transfer: a read answers with bytes it never
+ * read, an empty address answers as taken (espressif/esp-idf#13547). Owed after
+ * every transfer that failed, before anything else can start one on that
+ * controller. The calls above do it for the board's bus.
+ *
+ * @param ctrl The controller, in ESP-IDF's numbers (I2C1 is 1).
+ */
+void khal_i2c_drop_pending(uint32_t ctrl);
+
+/**
+ * @brief Whether the address of @p dev is acknowledged: a START, the address and a STOP.
+ *
+ * Instead of i2c_master_probe(), which starts from the index a read that
+ * failed left in ESP-IDF's driver: its interrupt follows it past the end of
+ * the probe's own list, and the board panics.
+ *
+ * @param dev        The device, on a controller nobody else is using meanwhile.
+ * @param ctrl       Its controller, in ESP-IDF's numbers.
+ * @param timeout_ms How long to wait for the answer.
+ * @return KODE_OK when it was acknowledged; KODE_IO_ERROR when it was not, a
+ *         bus held low included; KODE_ERROR when the driver refused to ask.
+ */
+kode_status_t khal_i2c_ask(khal_i2c_dev_t dev, uint32_t ctrl, uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

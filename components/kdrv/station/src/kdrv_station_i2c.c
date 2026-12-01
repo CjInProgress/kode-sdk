@@ -10,10 +10,12 @@
 
 #include "kbsp_station.h"
 #include "kdrv_ov5640.h"
+#include "khal_i2c.h"
 
-/** @brief The three kinds of transfer, for xfer(). */
+/** @brief The four kinds of transfer, for xfer(). */
 typedef enum {
-    XFER_WRITE = 0,  /**< Bytes out.                       */
+    XFER_ASK = 0,    /**< The address alone.               */
+    XFER_WRITE,      /**< Bytes out.                       */
     XFER_READ,       /**< Bytes in.                        */
     XFER_WRITE_READ, /**< Bytes out, a repeated start, in. */
 } xfer_t;
@@ -47,15 +49,15 @@ static kode_status_t xfer_status(esp_err_t err)
 static kode_status_t xfer(xfer_t kind, uint8_t addr, const uint8_t *tx, size_t ntx, uint8_t *rx,
                           size_t nrx)
 {
-    const i2c_master_bus_handle_t bus = (i2c_master_bus_handle_t)kdrv_ov5640_bus();
-    const i2c_device_config_t     dc  = {
+    uint8_t                       ctrl = 0U;
+    const i2c_master_bus_handle_t bus  = (i2c_master_bus_handle_t)kdrv_ov5640_bus(&ctrl);
+    const i2c_device_config_t     dc   = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address  = addr,
         .scl_speed_hz    = KBSP_STATION_I2C_HZ,
     };
     i2c_master_dev_handle_t dev = NULL;
     kode_status_t           st  = KODE_OK;
-    esp_err_t               err = ESP_OK;
 
     if ( NULL == bus )
     {
@@ -67,7 +69,13 @@ static kode_status_t xfer(xfer_t kind, uint8_t addr, const uint8_t *tx, size_t n
     }
     else
     {
-        if ( XFER_WRITE == kind )
+        esp_err_t err = ESP_OK;
+
+        if ( XFER_ASK == kind )
+        {
+            st = khal_i2c_ask(dev, (uint32_t)ctrl, KDRV_STATION_I2C_MS);
+        }
+        else if ( XFER_WRITE == kind )
         {
             err = i2c_master_transmit(dev, tx, ntx, (int)KDRV_STATION_I2C_MS);
         }
@@ -79,7 +87,11 @@ static kode_status_t xfer(xfer_t kind, uint8_t addr, const uint8_t *tx, size_t n
         {
             err = i2c_master_transmit_receive(dev, tx, ntx, rx, nrx, (int)KDRV_STATION_I2C_MS);
         }
-        st = xfer_status(err);
+        if ( ESP_OK != err )
+        {
+            khal_i2c_drop_pending((uint32_t)ctrl);
+            st = xfer_status(err);
+        }
         (void)i2c_master_bus_rm_device(dev);
     }
     return st;
@@ -121,12 +133,5 @@ kode_status_t kdrv_station_i2c_write_read(uint8_t addr, const uint8_t *tx, size_
 
 bool kdrv_station_i2c_probe(uint8_t addr)
 {
-    const i2c_master_bus_handle_t bus = (i2c_master_bus_handle_t)kdrv_ov5640_bus();
-    bool                          ack = false;
-
-    if ( NULL != bus )
-    {
-        ack = (ESP_OK == i2c_master_probe(bus, addr, (int)KDRV_STATION_I2C_MS));
-    }
-    return ack;
+    return KODE_OK == xfer(XFER_ASK, addr, NULL, 0U, NULL, 0U);
 }

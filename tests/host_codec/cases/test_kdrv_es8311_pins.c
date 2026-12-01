@@ -328,3 +328,27 @@ TEST_CASE("the witnesses see a pad let go or a register written while a channel 
     g_viol_pad  = 0U;
     g_viol_ctrl = 0U;
 }
+
+TEST_CASE("the component reaches the chip over the board's bus, and is told when the bus said no",
+          "[kdrv_es8311][pins]")
+{
+    const audio_codec_ctrl_if_t *ctrl = fake_ctrl();
+    uint8_t                      v    = 0U;
+
+    driver_idle();
+
+    TEST_ASSERT_NOT_NULL(ctrl);
+    TEST_ASSERT_TRUE(ctrl->is_open(ctrl));
+    TEST_ASSERT_EQUAL_INT(ESP_CODEC_DEV_OK, ctrl->read_reg(ctrl, 0xFD, 1, &v, 1));
+    TEST_ASSERT_EQUAL_HEX8(KDRV_ES8311_ID1, v);
+    TEST_ASSERT_EQUAL_INT(ESP_CODEC_DEV_OK, ctrl->write_reg(ctrl, 0x00, 1, &v, 1));
+
+    g_fail_i2c = true;
+    v = 0x5AU;
+    TEST_ASSERT_EQUAL_INT(ESP_CODEC_DEV_READ_FAIL, ctrl->read_reg(ctrl, 0xFD, 1, &v, 1));
+    TEST_ASSERT_EQUAL_HEX8(0x5AU, v);
+    TEST_ASSERT_EQUAL_INT(ESP_CODEC_DEV_WRITE_FAIL, ctrl->write_reg(ctrl, 0x00, 1, &v, 1));
+    TEST_ASSERT_EQUAL_INT(KODE_IO_ERROR, kdrv_es8311_reg_read(0xFDU, &v));
+    TEST_ASSERT_EQUAL_INT(KODE_IO_ERROR, kdrv_es8311_reg_write(0x00U, 0U));
+    g_fail_i2c = false;
+}

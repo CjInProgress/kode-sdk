@@ -11,9 +11,11 @@
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_rom_sys.h"
+#include "hal/i2c_ll.h"     /* the controller's pending interrupts - see khal_i2c_drop_pending() */
 
 #include "kbsp_board.h"
 #include "kbsp_pins.h"
+#include "khal_sync.h"
 #include "kode_log.h"
 #include "soc/soc_caps.h"
 
@@ -23,12 +25,15 @@ _Static_assert(KBSP_I2C_BOARD < (uint32_t)SOC_HP_I2C_NUM,
 #define TAG               "khal.i2c"
 #define I2C_TIMEOUT_MS    100     /**< Longest a transaction may take. */
 #define I2C_GLITCH_CYCLES 7U      /**< Pulses shorter than this many clock cycles are ignored. */
-#define I2C_PROBE_ANSWERS 2U      /**< Probes that must all answer for an address to count. */
+#define I2C_PROBE_HZ      100000U /**< A probe's clock: one every device keeps up with. */
+#define I2C_ADDR_MAX      0x7FU   /**< The highest 7-bit address. */
 
 #define I2C_FREE_PULSES   18U     /**< Clocks given to a device holding SDA: nine are the rule, twice to be sure. */
 #define I2C_FREE_HALF_US  5U      /**< Half a clock of them: 100 kHz. */
 
 static i2c_master_bus_handle_t s_bus;
+static i2c_master_dev_handle_t s_i2c_probe; /**< The device the probes go through, moved to each address. */
+static khal_mutex_t            s_i2c_lock;  /**< Held from a transfer's start until what it left pending is dropped. */
 
 /**
  * @brief Free a bus a device was left holding, before the driver takes it.
@@ -115,10 +120,27 @@ kode_status_t khal_i2c_init(void)
             .glitch_ignore_cnt            = I2C_GLITCH_CYCLES,
             .flags.enable_internal_pullup = true,
         };
+        const i2c_device_config_t probe = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address  = 0U,
+            .scl_speed_hz    = I2C_PROBE_HZ,
+        };
+        esp_err_t err = ESP_ERR_NO_MEM;
 
         i2c_bus_free();
 
-        esp_err_t const err = i2c_new_master_bus(&cfg, &s_bus);
+        if ( NULL == s_i2c_lock )
+        {
+            s_i2c_lock = khal_mutex_create();
+        }
+        if ( NULL != s_i2c_lock )
+        {
+            err = i2c_new_master_bus(&cfg, &s_bus);
+        }
+        if ( ESP_OK == err )
+        {
+            err = i2c_master_bus_add_device(s_bus, &probe, &s_i2c_probe);
+        }
         if ( ESP_OK == err )
         {
             KLOG_D(TAG, "I2C%u up (SDA=%u SCL=%u @%luHz)",
@@ -128,30 +150,68 @@ kode_status_t khal_i2c_init(void)
         }
         else
         {
+            if ( NULL != s_bus )
+            {
+                (void)i2c_del_master_bus(s_bus);
+            }
             s_bus = NULL;
             st = KODE_ERROR;
-            KLOG_E(TAG, "i2c_new_master_bus failed (%s)", esp_err_to_name(err));
+            KLOG_E(TAG, "the bus would not come up (%s)", esp_err_to_name(err));
         }
     }
     return st;
 }
 
+/* cppcheck-suppress misra-c2012-8.7 ; the vendor components outside this tree call it */
 i2c_master_bus_handle_t khal_i2c_bus(void)
 {
     return s_bus;
 }
 
+void khal_i2c_drop_pending(uint32_t ctrl)
+{
+    if ( (uint32_t)SOC_HP_I2C_NUM > ctrl )
+    {
+        /* cppcheck-suppress [misra-c2012-10.4,misra-c2012-10.8,misra-c2012-12.2] ; IDF's own macros for the controller and its interrupts */
+        i2c_ll_clear_intr_mask(I2C_LL_GET_HW(ctrl), (uint32_t)I2C_LL_MASTER_EVENT_INTR);
+    }
+}
+
+kode_status_t khal_i2c_ask(khal_i2c_dev_t dev, uint32_t ctrl, uint32_t timeout_ms)
+{
+    i2c_operation_job_t ops[] = {
+        { .command = I2C_MASTER_CMD_START },
+        { .command = I2C_MASTER_CMD_STOP },
+    };
+    esp_err_t const err = i2c_master_execute_defined_operations(dev, ops, sizeof(ops) / sizeof(ops[0]),
+                                                                (int)timeout_ms);
+    kode_status_t st = KODE_OK;
+
+    if ( ESP_OK != err )
+    {
+        khal_i2c_drop_pending(ctrl);
+        st = KODE_ERROR;
+        if ( ESP_ERR_INVALID_RESPONSE == err )
+        {
+            st = KODE_IO_ERROR;
+        }
+    }
+    return st;
+}
+
 bool khal_i2c_probe(uint16_t addr, uint32_t timeout_ms)
 {
-    /* One probe can answer ESP_OK for an address nobody holds: after a
-     * NACK, IDF's master driver can take the late completion of the transfer
-     * before for this one's (espressif/esp-idf#13547). Measured on the Kode
-     * Dot at about one empty address in a hundred; twice running, about one
-     * in ten thousand. So an address counts only when it answers each time. */
-    bool found = ( NULL != s_bus );
-    for ( uint32_t i = 0U; found && (I2C_PROBE_ANSWERS > i); ++i )
+    bool found = false;
+
+    /* Over the limit, the driver keeps its own lock for good. */
+    if ( (NULL != s_bus) && (I2C_ADDR_MAX >= addr) )
     {
-        found = ( ESP_OK == i2c_master_probe(s_bus, addr, (int)timeout_ms) );
+        khal_mutex_lock(s_i2c_lock);
+        if ( i2c_master_device_change_address(s_i2c_probe, addr, (int)timeout_ms) == ESP_OK )
+        {
+            found = ( KODE_OK == khal_i2c_ask(s_i2c_probe, (uint32_t)KBSP_I2C_BOARD, timeout_ms) );
+        }
+        khal_mutex_unlock(s_i2c_lock);
     }
     return found;
 }
@@ -188,28 +248,49 @@ kode_status_t khal_i2c_remove(khal_i2c_dev_t dev)
     return KODE_OK;
 }
 
+/**
+ * @brief End a transfer: drop what it left pending if it failed, and give the bus back.
+ * @param err The driver's answer.
+ * @return KODE_OK, or KODE_ERROR when the bus said no.
+ */
+static kode_status_t i2c_end(esp_err_t err)
+{
+    kode_status_t st = KODE_OK;
+
+    if ( ESP_OK != err )
+    {
+        khal_i2c_drop_pending((uint32_t)KBSP_I2C_BOARD);
+        st = KODE_ERROR;
+    }
+    khal_mutex_unlock(s_i2c_lock);
+    return st;
+}
+
+/**
+ * @brief Write @p len bytes to @p dev, with the bus held meanwhile.
+ * @param dev The device.
+ * @param buf The bytes.
+ * @param len How many.
+ * @return KODE_OK, or KODE_ERROR when the bus said no.
+ */
+static kode_status_t i2c_write(khal_i2c_dev_t dev, const uint8_t *buf, size_t len)
+{
+    khal_mutex_lock(s_i2c_lock);
+    return i2c_end(i2c_master_transmit(dev, buf, len, I2C_TIMEOUT_MS));
+}
+
 kode_status_t khal_i2c_write_reg(khal_i2c_dev_t dev, uint8_t reg, uint8_t val)
 {
     uint8_t const buf[2] = { reg, val };
-    esp_err_t const err = i2c_master_transmit(dev, buf, sizeof(buf),
-                                              I2C_TIMEOUT_MS);
-    if ( ESP_OK != err )
-    {
-        return KODE_ERROR;
-    }
-    return KODE_OK;
+
+    return i2c_write(dev, buf, sizeof(buf));
 }
 
 kode_status_t khal_i2c_read_reg(khal_i2c_dev_t dev, uint8_t reg,
                                 uint8_t *buf, size_t len)
 {
-    esp_err_t const err = i2c_master_transmit_receive(dev, &reg, 1U, buf, len,
-                                                      I2C_TIMEOUT_MS);
-    if ( ESP_OK != err )
-    {
-        return KODE_ERROR;
-    }
-    return KODE_OK;
+    khal_mutex_lock(s_i2c_lock);
+    return i2c_end(i2c_master_transmit_receive(dev, &reg, 1U, buf, len, I2C_TIMEOUT_MS));
 }
 
 kode_status_t khal_i2c_write_regs(khal_i2c_dev_t dev, uint8_t reg,
@@ -223,9 +304,5 @@ kode_status_t khal_i2c_write_regs(khal_i2c_dev_t dev, uint8_t reg,
     }
     frame[0] = reg;
     (void)memcpy(&frame[1], buf, len);
-    if ( i2c_master_transmit(dev, frame, len + 1U, I2C_TIMEOUT_MS) != ESP_OK )
-    {
-        return KODE_ERROR;
-    }
-    return KODE_OK;
+    return i2c_write(dev, frame, len + 1U);
 }

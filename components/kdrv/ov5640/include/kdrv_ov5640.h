@@ -141,9 +141,10 @@ kode_status_t kdrv_ov5640_apply(const kdrv_ov5640_cfg_t *cfg);
 
 /**
  * @brief J3's I2C bus, the one the SCCB runs on, for the station's chips (kdrv only).
+ * @param ctrl Receives the controller it is on, in IDF's numbers; as it was when there is no bus.
  * @return IDF's bus handle from a successful probe until the close; NULL otherwise.
  */
-void *kdrv_ov5640_bus(void);
+void *kdrv_ov5640_bus(uint8_t *ctrl);
 
 #ifdef __cplusplus
 }

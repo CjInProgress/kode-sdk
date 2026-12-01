@@ -176,7 +176,7 @@ _Static_assert((ES_DRAIN_BLOCKS * ES_BLOCK_BYTES) > ES_DMA_RING_BYTES,
 
 /* ---- State --------------------------------------------------------------- */
 
-static const audio_codec_ctrl_if_t *s_ctrl;
+static khal_i2c_dev_t               s_i2c;    /**< The chip on the board's bus; NULL until init adds it. */
 static const audio_codec_data_if_t *s_data;
 static const audio_codec_gpio_if_t *s_gpio;
 static const audio_codec_if_t      *s_codec;
@@ -206,17 +206,17 @@ static int16_t s_txb[KTONE_BLOCK_FRAMES * ES_SLOTS];
 static int16_t s_rxb[KTONE_BLOCK_FRAMES * ES_SLOTS];
 static int16_t s_mono[KTONE_BLOCK_FRAMES];
 
-/* ---- Registers, through the control interface ---------------------------- */
+/* ---- Registers, over the board's bus ------------------------------------- */
 
 kode_status_t kdrv_es8311_reg_read(uint8_t reg, uint8_t *val)
 {
     uint8_t v = 0U;
 
-    if ( (NULL == val) || (NULL == s_ctrl) )
+    if ( (NULL == val) || (NULL == s_i2c) )
     {
         return KODE_DENIED;
     }
-    if ( s_ctrl->read_reg(s_ctrl, (int)reg, 1, &v, 1) != 0 )
+    if ( khal_i2c_read_reg(s_i2c, reg, &v, sizeof(v)) != KODE_OK )
     {
         return KODE_IO_ERROR;
     }
@@ -228,17 +228,88 @@ kode_status_t kdrv_es8311_reg_read(uint8_t reg, uint8_t *val)
 
 kode_status_t kdrv_es8311_reg_write(uint8_t reg, uint8_t val)
 {
-    uint8_t v = val;
-
-    if ( NULL == s_ctrl )
+    if ( NULL == s_i2c )
     {
         return KODE_DENIED;
     }
-    if ( s_ctrl->write_reg(s_ctrl, (int)reg, 1, &v, 1) != 0 )
+    if ( khal_i2c_write_reg(s_i2c, reg, val) != KODE_OK )
     {
         return KODE_IO_ERROR;
     }
     return KODE_OK;
+}
+
+/* The codec component's door to the chip. Not its own I2C layer, whose device
+ * on the bus would start transfers without the lock the others take. */
+
+/** @brief Open the interface: the chip is on the bus already. @return ESP_CODEC_DEV_OK. */
+static int ctrl_open(const audio_codec_ctrl_if_t *ctrl, void *cfg, int cfg_len)
+{
+    (void)ctrl;
+    (void)cfg;
+    (void)cfg_len;
+    return ESP_CODEC_DEV_OK;
+}
+
+/** @brief Whether the chip is on the bus. @return true once kdrv_es8311_init() added it. */
+static bool ctrl_is_open(const audio_codec_ctrl_if_t *ctrl)
+{
+    (void)ctrl;
+    return NULL != s_i2c;
+}
+
+/** @brief Close the interface: there is nothing to give back. @return ESP_CODEC_DEV_OK. */
+static int ctrl_close(const audio_codec_ctrl_if_t *ctrl)
+{
+    (void)ctrl;
+    return ESP_CODEC_DEV_OK;
+}
+
+/**
+ * @brief Read registers for the component.
+ * @param ctrl     The interface.
+ * @param reg      The first register.
+ * @param reg_len  How long its number is: one byte, on this chip.
+ * @param data     Where the bytes go.
+ * @param data_len How many.
+ * @return ESP_CODEC_DEV_OK, or ESP_CODEC_DEV_READ_FAIL when the bus said no.
+ */
+static int ctrl_read(const audio_codec_ctrl_if_t *ctrl, int reg, int reg_len, void *data,
+                     int data_len)
+{
+    int rc = ESP_CODEC_DEV_OK;
+
+    (void)ctrl;
+    (void)reg_len;
+    if ( khal_i2c_read_reg(s_i2c, (uint8_t)reg, data, (size_t)data_len) != KODE_OK )
+    {
+        rc = ESP_CODEC_DEV_READ_FAIL;
+    }
+    return rc;
+}
+
+/**
+ * @brief Write registers for the component.
+ * @param ctrl     The interface.
+ * @param reg      The first register.
+ * @param reg_len  How long its number is: one byte, on this chip.
+ * @param data     The bytes.
+ * @param data_len How many.
+ * @return ESP_CODEC_DEV_OK, or ESP_CODEC_DEV_WRITE_FAIL when the bus said no.
+ */
+/* cppcheck-suppress constParameterCallback ; the signature is the component's */
+static int ctrl_write(const audio_codec_ctrl_if_t *ctrl, int reg, int reg_len, void *data,
+                      int data_len)
+{
+    int rc = ESP_CODEC_DEV_OK;
+
+    (void)ctrl;
+    (void)reg_len;
+    if ( khal_i2c_write_regs(s_i2c, (uint8_t)reg, data, (size_t)data_len) != KODE_OK )
+    {
+        rc = ESP_CODEC_DEV_WRITE_FAIL;
+    }
+    return rc;
 }
 
 /* ---- Bring-up ------------------------------------------------------------ */
@@ -466,13 +537,13 @@ kode_status_t kdrv_es8311_park(void)
 
 kode_status_t kdrv_es8311_init(void)
 {
-    audio_codec_i2c_cfg_t i2c = {
-        .port = (uint8_t)KBSP_I2C_BOARD,
-        /* The component's I2C layer shifts this right by one, so it wants the
-         * eight-bit form. kbsp keeps the seven-bit one, like every other
-         * address on the bus. Unshifted, it addresses 0x0C, where nothing answers. */
-        .addr = (uint8_t)(KBSP_I2C_ADDR_CODEC << 1U),
-        .bus_handle = NULL,
+    /** @brief The control interface the component is given. */
+    static const audio_codec_ctrl_if_t es_ctrl = {
+        .open      = ctrl_open,
+        .is_open   = ctrl_is_open,
+        .read_reg  = ctrl_read,
+        .write_reg = ctrl_write,
+        .close     = ctrl_close,
     };
 
     if ( s_started )
@@ -486,12 +557,10 @@ kode_status_t kdrv_es8311_init(void)
         KLOG_E(TAG, "no I2C bus; the codec stays down");
         return KODE_ERROR;
     }
-    i2c.bus_handle = (void *)khal_i2c_bus();
-
-    s_ctrl = audio_codec_new_i2c_ctrl(&i2c);
-    if ( NULL == s_ctrl )
+    if ( khal_i2c_add(KBSP_I2C_ADDR_CODEC, &s_i2c) != KODE_OK )
     {
-        KLOG_E(TAG, "no control interface for the codec");
+        s_i2c = NULL;
+        KLOG_E(TAG, "the codec would not go on the bus");
         return KODE_ERROR;
     }
 
@@ -534,7 +603,7 @@ kode_status_t kdrv_es8311_init(void)
     }
 
     es8311_codec_cfg_t cfg = {
-        .ctrl_if     = s_ctrl,
+        .ctrl_if     = &es_ctrl,
         .gpio_if     = s_gpio,
         .codec_mode  = ESP_CODEC_DEV_WORK_MODE_BOTH,
         /* The amplifier's enable is the C5's IO4, driven by the C5's own

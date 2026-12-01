@@ -61,13 +61,11 @@ kode_status_t kdrv_exp_i2c_xfer(uint8_t addr, const uint8_t *out, size_t out_len
 /**
  * @brief Whether a device answers at @p addr.
  *
- * An address counts only when it answers two probes running: after a NACK,
- * IDF's driver can take the late completion of the transfer before for this
- * one's (espressif/esp-idf#13547). Each probe waits KDRV_EXP_I2C_PROBE_MS.
+ * Asked at the bus's own clock; waits KDRV_EXP_I2C_PROBE_MS for the answer.
  * @param addr The 7-bit address.
  * @return KODE_OK when a device answered. KODE_IO_ERROR when none did.
- *         KODE_TIMEOUT when the bus timed out (SDA or SCL held low, no
- *         pull-ups): a probe, unlike a transfer, tells the two apart.
+ *         KODE_TIMEOUT when SDA or SCL reads low after asking (held low, or
+ *         no pull-ups): a probe, unlike a transfer, tells the two apart.
  *         KODE_DENIED with no bus open or an address over KDRV_EXP_I2C_ADDR_MAX.
  *         KODE_ERROR otherwise.
  */
