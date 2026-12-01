@@ -22,7 +22,9 @@
 #include "kode_tag.h"
 #include "kqp.h"
 
-_Static_assert(KODE_NFC_TEXT_MAX == (KODE_SYS_NFC_TEXT_MAX + 1U),
+_Static_assert(KODE_NFC_MESSAGE_MAX == KODE_SYS_NFC_MESSAGE_MAX,
+               "the NFC message and the facade's longest have drifted apart");
+_Static_assert(KODE_NFC_TEXT_MAX == KODE_SYS_NFC_TEXT_MAX,
                "the NFC text and the facade's longest message have drifted apart");
 _Static_assert(KODE_NFC_TEXT_MAX == (KNFC_EMU_NDEF_MAX + 1U),
                "the NFC text and the longest emulated message have drifted apart");
@@ -89,9 +91,10 @@ static atomic_bool s_nfc_stop;
 
 /** @brief What a profile presents. */
 typedef enum {
-    NFC_TYPE_TEXT,  /**< A Type-2 tag with a Text record.  */
-    NFC_TYPE_URI,   /**< A Type-2 tag with a URI record.   */
-    NFC_TYPE_UID    /**< A clone of a card's identity.     */
+    NFC_TYPE_TEXT,     /**< A Type-2 tag with a Text record.        */
+    NFC_TYPE_URI,      /**< A Type-2 tag with a URI record.         */
+    NFC_TYPE_MESSAGE,  /**< A Type-2 tag with a ready-made message. */
+    NFC_TYPE_UID       /**< A clone of a card's identity.           */
 } nfc_type_t;
 
 /** @brief One emulation profile. */
@@ -101,7 +104,8 @@ typedef struct {
     uint8_t    uid_len;                           /**< Bytes of @c uid, for a UID.        */
     uint8_t    uid[KNFC_UID_MAX];                 /**< The identity, for a UID.           */
     char       name[KODE_NFC_PROFILE_NAME_MAX];   /**< Its name, in lower case.           */
-    char       text[KODE_NFC_TEXT_MAX];           /**< The text or link, for those types. */
+    uint8_t   *data;                              /**< The text, link or message, in PSRAM; NULL for a UID. */
+    uint32_t   len;                               /**< Bytes of @c data, no NUL.          */
 } nfc_profile_t;
 
 /** @brief The profiles; read and written under the lock. */
@@ -252,9 +256,10 @@ static bool data_check(const char *data, uint32_t max)
 
 /** @brief What a call to the reader asks of it. */
 typedef enum {
-    NFC_OP_TAG,    /**< Find a tag.                      */
-    NFC_OP_READ,   /**< Read the text or link on a tag.  */
-    NFC_OP_WRITE   /**< Write a text or link to a tag.   */
+    NFC_OP_TAG,      /**< Find a tag.                      */
+    NFC_OP_READ,     /**< Read the text or link on a tag.  */
+    NFC_OP_MESSAGE,  /**< Read the message on a tag.       */
+    NFC_OP_WRITE     /**< Write a text or link to a tag.   */
 } nfc_op_t;
 
 /** @brief What one try of a call carries. */
@@ -262,8 +267,10 @@ typedef struct {
     nfc_op_t      op;        /**< What is asked.                                           */
     knfc_tag_t    tag;       /**< The tag found, or the card a probe met.                  */
     char         *text;      /**< A read: where the text goes, KODE_NFC_TEXT_MAX bytes.    */
+    void         *buf;       /**< A message read: where it goes.                           */
+    uint32_t      cap;       /**< A message read: bytes of @c buf.                         */
     const char   *data;      /**< A write: what to write.                                  */
-    size_t        len;       /**< A read: bytes of text.                                   */
+    size_t        len;       /**< A read: bytes of text or of message.                     */
     bool          uri;       /**< A read: the record was a link. A write: write a link.    */
     bool          unusable;  /**< A card is on the antenna and cannot be used this way.    */
     uint32_t      start;     /**< When the call began, in ms.                              */
@@ -293,6 +300,9 @@ static bool nfc_attempt(void *ctx)
         {
         case NFC_OP_READ:
             t->rc = kode_block_nfc_ndef_read(t->text, KODE_NFC_TEXT_MAX, &t->len, &t->uri, t->window);
+            break;
+        case NFC_OP_MESSAGE:
+            t->rc = kode_block_nfc_ndef_message(t->buf, t->cap, &t->len, t->window);
             break;
         case NFC_OP_WRITE:
             if ( t->uri )
@@ -336,6 +346,22 @@ static const char *card_name(const knfc_tag_t *tag)
 }
 
 /**
+ * @brief Say why a message read failed.
+ * @param t The last try.
+ */
+static void message_fail(const nfc_try_t *t)
+{
+    if ( KODE_NO_RESOURCES == t->rc )
+    {
+        kode_err_set("the tag's message is longer than %" PRIu32 " bytes", t->cap);
+    }
+    else
+    {
+        nfc_fail(t->rc, "the tag holds no message", "");
+    }
+}
+
+/**
  * @brief Say why a call ended without its answer.
  * @param t  The last try.
  * @param ms The time the call had.
@@ -346,13 +372,17 @@ static void nfc_explain(const nfc_try_t *t, uint32_t ms)
     {
         kode_err_set("no NFC tag in %" PRIu32 " ms", ms);
     }
-    else if ( t->unusable && (NFC_OP_READ == t->op) )
+    else if ( t->unusable && (NFC_OP_WRITE != t->op) )
     {
         kode_err_set("this card's data cannot be read (%s)", card_name(&t->tag));
     }
     else if ( t->unusable )
     {
         kode_err_set("this card cannot be written (%s)", card_name(&t->tag));
+    }
+    else if ( NFC_OP_MESSAGE == t->op )
+    {
+        message_fail(t);
     }
     else if ( NFC_OP_READ == t->op )
     {
@@ -516,6 +546,93 @@ const char *kode_nfc_read(const char *type, uint32_t ms)
         }
     }
     return result;
+}
+
+/* cppcheck-suppress misra-c2012-8.7 ; a facade call: the apps outside this tree call it */
+bool kode_nfc_read_message(void *buf, uint32_t cap, uint32_t *len, uint32_t ms)
+{
+    bool ok = false;
+
+    if ( NULL != len )
+    {
+        *len = 0U;
+    }
+    if ( kode_enter("kode_nfc_read_message") )
+    {
+        if ( (NULL == buf) || (0U == cap) || (NULL == len) )
+        {
+            kode_err_set("no room for the message given");
+        }
+        else if ( nfc_card_free() && nfc_lock_take("kode_nfc_read_message") )
+        {
+            if ( !nfc_card_free() )
+            {
+                /* The error is set. */
+            }
+            else if ( 0U == ms )
+            {
+                kode_err_set(KODE_NFC_NO_TIME_TEXT);
+            }
+            else
+            {
+                nfc_try_t t;
+
+                (void)memset(&t, 0, sizeof(t));
+                t.op  = NFC_OP_MESSAGE;
+                t.buf = buf;
+                t.cap = cap;
+                ok    = nfc_run(&t, ms);
+                if ( ok )
+                {
+                    *len = (uint32_t)t.len;
+                }
+            }
+            nfc_leave();
+        }
+        else
+        {
+            /* The error is set. */
+        }
+    }
+    return ok;
+}
+
+/* cppcheck-suppress misra-c2012-8.7 ; a facade call: the apps outside this tree call it */
+kode_nfc_record_t kode_nfc_record(const void *message, uint32_t len, uint32_t index)
+{
+    kode_nfc_record_t     r   = { false, "", NULL, 0U, "", NULL, 0U };
+    kode_sys_nfc_record_t rec;
+    uint32_t              pos = 0U;
+    uint32_t              at  = 0U;
+    kode_status_t         rc  = kode_sys_nfc_record(message, len, &pos, &rec);
+
+    while ( (KODE_OK == rc) && (index > at) )
+    {
+        rc = kode_sys_nfc_record(message, len, &pos, &rec);
+        at++;
+    }
+    if ( KODE_OK == rc )
+    {
+        r.ok       = true;
+        r.type     = rec.type;
+        r.type_len = rec.type_len;
+        r.prefix   = rec.prefix;
+        r.data     = rec.data;
+        r.len      = rec.len;
+        if ( KODE_SYS_NFC_RECORD_URI == rec.kind )
+        {
+            r.kind = KODE_NFC_URI;
+        }
+        else if ( KODE_SYS_NFC_RECORD_TEXT == rec.kind )
+        {
+            r.kind = KODE_NFC_TEXT;
+        }
+        else
+        {
+            /* neither: "" */
+        }
+    }
+    return r;
 }
 
 bool kode_nfc_write(const char *type, const char *data, uint32_t ms)
@@ -793,10 +910,15 @@ static void card_build(const nfc_profile_t *p, knfc_emu_card_t *card)
             card->sak = KODE_NFC_SAK_SINGLE;
         }
     }
+    else if ( NFC_TYPE_MESSAGE == p->type )
+    {
+        (void)memcpy(card->raw, p->data, p->len);
+        card->raw_len = (uint16_t)p->len;
+    }
     else
     {
         card->uri = (NFC_TYPE_URI == p->type);
-        (void)snprintf(card->ndef, sizeof(card->ndef), "%s", p->text);
+        (void)memcpy(card->ndef, p->data, p->len);
     }
 }
 
@@ -855,11 +977,16 @@ static bool card_present(const char *name)
     }
     else if ( card_release() )
     {
-        knfc_emu_card_t card;
-        card_try_t      t = { &card, KODE_ERROR };
+        /* cppcheck-suppress misra-c2012-11.5 ; khal_alloc_psram() answers void *: PSRAM is taken by name (rule 8) */
+        knfc_emu_card_t *const card = (knfc_emu_card_t *)khal_alloc_psram(sizeof(uint32_t), sizeof(knfc_emu_card_t));
+        card_try_t             t    = { card, KODE_NO_RESOURCES };
 
-        card_build(p, &card);
-        (void)kode_retry(&card_attempt, &t, KODE_NFC_BUSY_MS);
+        if ( NULL != card )
+        {
+            card_build(p, card);
+            (void)kode_retry(&card_attempt, &t, KODE_NFC_BUSY_MS);
+            khal_free(card);
+        }
         ok = (KODE_OK == t.rc);
         if ( !ok )
         {
@@ -973,6 +1100,29 @@ static bool profile_name_check(const char *name)
 }
 
 /**
+ * @brief Give a profile its own copy of what it presents.
+ * @param data The text, link or message.
+ * @param len  Its bytes, not 0.
+ * @param p    Out: @c data and @c len.
+ * @return false with the error set when there is no memory.
+ */
+static bool profile_copy(const void *data, uint32_t len, nfc_profile_t *p)
+{
+    /* cppcheck-suppress misra-c2012-11.5 ; khal_alloc_psram() answers void *: PSRAM is taken by name (rule 8) */
+    p->data = (uint8_t *)khal_alloc_psram(sizeof(uint32_t), len);
+    if ( NULL == p->data )
+    {
+        kode_err_set("out of memory");
+    }
+    else
+    {
+        (void)memcpy(p->data, data, len);
+        p->len = len;
+    }
+    return NULL != p->data;
+}
+
+/**
  * @brief Check a profile's arguments and make it.
  * @param name As typed.
  * @param type As typed.
@@ -1002,7 +1152,7 @@ static bool profile_make(const char *name, const char *type, const char *data, n
             }
             if ( ok )
             {
-                (void)snprintf(p->text, sizeof(p->text), "%s", data);
+                ok = profile_copy(data, (uint32_t)strlen(data), p);
             }
         }
     }
@@ -1028,7 +1178,7 @@ static void name_store(char *dst, const char *src)
 
 /**
  * @brief Keep a profile in the slot of its name, or the first free one; the lock is held.
- * @param p The profile, made.
+ * @param p The profile, made; what it presents is the slot's from here.
  * @return true when kept; false with the error set (the table is full).
  */
 static bool profile_keep(nfc_profile_t *p)
@@ -1048,10 +1198,35 @@ static bool profile_keep(nfc_profile_t *p)
     }
     else
     {
+        khal_free(slot->data);
         p->used = true;
         *slot   = *p;
     }
     return NULL != slot;
+}
+
+/**
+ * @brief Name a profile and keep it, or give back what it presents.
+ * @param api  The public name of the call.
+ * @param name Its name, checked.
+ * @param p    The profile, made.
+ * @return true when kept; false with the error set.
+ */
+static bool profile_add(const char *api, const char *name, nfc_profile_t *p)
+{
+    bool ok = false;
+
+    if ( nfc_lock_take(api) )
+    {
+        name_store(p->name, name);
+        ok = profile_keep(p);
+        nfc_leave();
+    }
+    if ( !ok )
+    {
+        khal_free(p->data);
+    }
+    return ok;
 }
 
 bool kode_nfc_add_profile(const char *name, const char *type, const char *data)
@@ -1062,11 +1237,39 @@ bool kode_nfc_add_profile(const char *name, const char *type, const char *data)
     {
         nfc_profile_t p;
 
-        if ( profile_make(name, type, data, &p) && nfc_lock_take("kode_nfc_add_profile") )
+        if ( profile_make(name, type, data, &p) )
         {
-            name_store(p.name, name);
-            ok = profile_keep(&p);
-            nfc_leave();
+            ok = profile_add("kode_nfc_add_profile", name, &p);
+        }
+    }
+    return ok;
+}
+
+/* cppcheck-suppress misra-c2012-8.7 ; a facade call: the apps outside this tree call it */
+bool kode_nfc_add_message_profile(const char *name, const void *message, uint32_t len)
+{
+    bool ok = false;
+
+    if ( kode_enter("kode_nfc_add_message_profile") && profile_name_check(name) )
+    {
+        if ( (NULL == message) || (0U == len) )
+        {
+            kode_err_set("no data given");
+        }
+        else if ( KODE_NFC_MESSAGE_MAX < len )
+        {
+            kode_err_set("%" PRIu32 " bytes is too long (%" PRIu32 " at most)", len, (uint32_t)KODE_NFC_MESSAGE_MAX);
+        }
+        else
+        {
+            nfc_profile_t p;
+
+            (void)memset(&p, 0, sizeof(p));
+            p.type = NFC_TYPE_MESSAGE;
+            if ( profile_copy(message, len, &p) )
+            {
+                ok = profile_add("kode_nfc_add_message_profile", name, &p);
+            }
         }
     }
     return ok;

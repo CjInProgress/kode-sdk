@@ -8,6 +8,7 @@
 #include "unity.h"
 
 #include "knfc_ndef.h"
+#include "ndef_support.h"
 
 /* ---- encoding ---------------------------------------------------------- */
 
@@ -118,7 +119,7 @@ static kode_status_t round_trip(const char *s, bool uri, char *out, size_t cap)
     {
         return rc;
     }
-    return knfc_ndef_parse(tlv, tlv_len, out, cap, NULL);
+    return ndef_support_show(tlv, tlv_len, out, cap, NULL);
 }
 
 TEST_CASE("every writable prefix survives a round trip", "[knfc_ndef]")
@@ -171,13 +172,13 @@ TEST_CASE("the TLV walk steps over lock and memory control TLVs",
     size_t len = 0U;
 
     TEST_ASSERT_EQUAL(KODE_OK,
-        knfc_ndef_find_tlv(tag, sizeof(tag), &off, &len));
+        ndef_support_find(tag, sizeof(tag), &off, &len));
     TEST_ASSERT_EQUAL_UINT(12U, off);
     TEST_ASSERT_EQUAL_UINT(9U, len);
 
     char out[64];
     TEST_ASSERT_EQUAL(KODE_OK,
-        knfc_ndef_parse(tag, sizeof(tag), out, sizeof(out), NULL));
+        ndef_support_show(tag, sizeof(tag), out, sizeof(out), NULL));
     TEST_ASSERT_EQUAL_STRING("https://a.io", out);
 }
 
@@ -189,7 +190,7 @@ TEST_CASE("a terminator before any message means there is none",
     size_t len = 0U;
 
     TEST_ASSERT_EQUAL(KODE_ERROR,
-        knfc_ndef_find_tlv(tag, sizeof(tag), &off, &len));
+        ndef_support_find(tag, sizeof(tag), &off, &len));
 }
 
 TEST_CASE("a TLV whose length runs past the buffer is clamped, not trusted",
@@ -201,7 +202,7 @@ TEST_CASE("a TLV whose length runs past the buffer is clamped, not trusted",
     size_t len = 0U;
 
     TEST_ASSERT_EQUAL(KODE_OK,
-        knfc_ndef_find_tlv(tag, sizeof(tag), &off, &len));
+        ndef_support_find(tag, sizeof(tag), &off, &len));
     TEST_ASSERT_EQUAL_UINT(2U, off);
     TEST_ASSERT_EQUAL_UINT(4U, len);
 }
@@ -216,7 +217,7 @@ TEST_CASE("a truncated record is refused rather than half-read",
 
     /* Whatever it returns, it must not claim more than the buffer holds. */
     (void)memset(out, 0x7FU, sizeof(out));
-    kode_status_t rc = knfc_ndef_parse(tag, sizeof(tag), out, sizeof(out),
+    kode_status_t rc = ndef_support_show(tag, sizeof(tag), out, sizeof(out),
                                        NULL);
     if ( KODE_OK == rc )
     {
@@ -243,7 +244,7 @@ TEST_CASE("a UTF-16 text record is stepped over, not shown as rubbish",
     knfc_ndef_kind_t kind = KNFC_NDEF_TEXT;
 
     TEST_ASSERT_EQUAL(KODE_OK,
-        knfc_ndef_parse(tag, sizeof(tag), out, sizeof(out), &kind));
+        ndef_support_show(tag, sizeof(tag), out, sizeof(out), &kind));
     TEST_ASSERT_EQUAL(KNFC_NDEF_URI, kind);
     TEST_ASSERT_EQUAL_STRING("https://a.i", out);
 }
@@ -259,7 +260,7 @@ TEST_CASE("an answer that does not fit the caller's buffer is refused",
     char out[4];
 
     TEST_ASSERT_EQUAL(KODE_NO_RESOURCES,
-        knfc_ndef_parse(tag, sizeof(tag), out, sizeof(out), NULL));
+        ndef_support_show(tag, sizeof(tag), out, sizeof(out), NULL));
 }
 
 /* ---- the link-or-text decision ----------------------------------------- */
@@ -288,8 +289,6 @@ TEST_CASE("every entry point refuses a NULL rather than dereferencing it",
     uint8_t buf[16];
     char    out[16];
     size_t  used = 0U;
-    size_t  off  = 0U;
-    size_t  len  = 0U;
 
     TEST_ASSERT_EQUAL(KODE_DENIED,
         knfc_ndef_make_uri(NULL, buf, sizeof(buf), &used));
@@ -300,9 +299,274 @@ TEST_CASE("every entry point refuses a NULL rather than dereferencing it",
     TEST_ASSERT_EQUAL(KODE_DENIED,
         knfc_ndef_wrap_tlv(NULL, 4U, buf, sizeof(buf), &used));
     TEST_ASSERT_EQUAL(KODE_DENIED,
-        knfc_ndef_find_tlv(NULL, 4U, &off, &len));
+        knfc_ndef_first(NULL, 4U, out, sizeof(out), NULL));
     TEST_ASSERT_EQUAL(KODE_DENIED,
-        knfc_ndef_parse(NULL, 4U, out, sizeof(out), NULL));
-    TEST_ASSERT_EQUAL(KODE_DENIED,
-        knfc_ndef_parse(buf, 4U, out, 0U, NULL));
+        knfc_ndef_first(buf, 4U, out, 0U, NULL));
+}
+
+/* ---- Messages past one byte of length ---------------------------------- */
+
+/** @brief The letters a long text is made of, so a shifted copy shows. */
+static char letter(size_t i)
+{
+    return (char)('a' + (char)(i % 26U));
+}
+
+/** @brief Fill @p out with @p n letters and a NUL. */
+static void letters(char *out, size_t n)
+{
+    for ( size_t i = 0U; i < n; ++i )
+    {
+        out[i] = letter(i);
+    }
+    out[n] = '\0';
+}
+
+TEST_CASE("a text of 252 bytes is the longest a short record holds", "[knfc_ndef]")
+{
+    char    text[256];
+    uint8_t rec[300];
+    size_t  used = 0U;
+
+    letters(text, 252U);
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_make_text(text, "en", rec, sizeof(rec), &used));
+    TEST_ASSERT_EQUAL_HEX8(0xD1U, rec[0]);
+    TEST_ASSERT_EQUAL_UINT8(255U, rec[2]);
+    TEST_ASSERT_EQUAL_UINT(4U + 255U, used);
+}
+
+TEST_CASE("a text past a short record is written as a long one", "[knfc_ndef]")
+{
+    static const uint8_t HEAD[] = { 0xC1U, 0x01U, 0x00U, 0x00U, 0x01U, 0x02U, 'T', 0x02U, 'e', 'n' };
+    char    text[256];
+    uint8_t rec[300];
+    size_t  used = 0U;
+
+    letters(text, 255U);
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_make_text(text, "en", rec, sizeof(rec), &used));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(HEAD, rec, sizeof(HEAD));
+    TEST_ASSERT_EQUAL_MEMORY(text, &rec[sizeof(HEAD)], 255U);
+    TEST_ASSERT_EQUAL_UINT(sizeof(HEAD) + 255U, used);
+    /* One byte short of what it needs is refused. */
+    TEST_ASSERT_EQUAL(KODE_NO_RESOURCES, knfc_ndef_make_text(text, "en", rec, used - 1U, &used));
+}
+
+TEST_CASE("a link past a short record is written as a long one", "[knfc_ndef]")
+{
+    static const uint8_t HEAD[] = { 0xC1U, 0x01U, 0x00U, 0x00U, 0x01U, 0x00U, 'U', 0x00U };
+    char    uri[256];
+    uint8_t rec[300];
+    size_t  used = 0U;
+
+    letters(uri, 255U);
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_make_uri(uri, rec, sizeof(rec), &used));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(HEAD, rec, sizeof(HEAD));
+    TEST_ASSERT_EQUAL_MEMORY(uri, &rec[sizeof(HEAD)], 255U);
+    TEST_ASSERT_EQUAL_UINT(sizeof(HEAD) + 255U, used);
+    TEST_ASSERT_EQUAL(KODE_NO_RESOURCES, knfc_ndef_make_uri(uri, rec, used - 1U, &used));
+}
+
+TEST_CASE("a message of 254 bytes keeps the one-byte TLV and 255 takes the long one", "[knfc_ndef]")
+{
+    uint8_t msg[300];
+    uint8_t tlv[310];
+    size_t  used = 0U;
+
+    (void)memset(msg, 0x55, sizeof(msg));
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_wrap_tlv(msg, 254U, tlv, sizeof(tlv), &used));
+    TEST_ASSERT_EQUAL_UINT(254U + 3U, used);
+    TEST_ASSERT_EQUAL_UINT8(254U, tlv[1]);
+
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_wrap_tlv(msg, 255U, tlv, sizeof(tlv), &used));
+    TEST_ASSERT_EQUAL_UINT(255U + KNFC_TLV_WRAP_LONG_BYTES, used);
+    TEST_ASSERT_EQUAL_HEX8(0x03U, tlv[0]);
+    TEST_ASSERT_EQUAL_HEX8(0xFFU, tlv[1]);
+    TEST_ASSERT_EQUAL_HEX8(0x00U, tlv[2]);
+    TEST_ASSERT_EQUAL_HEX8(0xFFU, tlv[3]);
+    TEST_ASSERT_EQUAL_HEX8(0x55U, tlv[4]);
+    TEST_ASSERT_EQUAL_HEX8(0xFEU, tlv[used - 1U]);
+    TEST_ASSERT_EQUAL(KODE_NO_RESOURCES, knfc_ndef_wrap_tlv(msg, 255U, tlv, used - 1U, &used));
+}
+
+TEST_CASE("a long text survives the record, the TLV and the parse", "[knfc_ndef]")
+{
+    char             text[256];
+    char             back[256];
+    uint8_t          rec[300];
+    uint8_t          tlv[310];
+    size_t           used = 0U;
+    knfc_ndef_kind_t kind = KNFC_NDEF_URI;
+
+    letters(text, 255U);
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_make_text(text, "en", rec, sizeof(rec), &used));
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_wrap_tlv(rec, used, tlv, sizeof(tlv), &used));
+    TEST_ASSERT_EQUAL(KODE_OK, ndef_support_show(tlv, used, back, sizeof(back), &kind));
+    TEST_ASSERT_EQUAL_STRING(text, back);
+    TEST_ASSERT_EQUAL(KNFC_NDEF_TEXT, kind);
+}
+
+TEST_CASE("the span of a message is what it claims, also past what was read", "[knfc_ndef]")
+{
+    static const uint8_t SHORT_TLV[] = { 0x01U, 0x03U, 0xA0U, 0x0CU, 0x34U, 0x03U, 0x09U, 0xD1U };
+    static const uint8_t LONG_TLV[]  = { 0x00U, 0x03U, 0xFFU, 0x01U, 0x2CU, 0xD1U };
+    static const uint8_t CUT[]       = { 0x03U, 0xFFU, 0x01U };
+    static const uint8_t NONE[]      = { 0x03U, 0x00U, 0xFEU };
+    size_t off = 0U;
+    size_t len = 0U;
+
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_span(SHORT_TLV, sizeof(SHORT_TLV), &off, &len));
+    TEST_ASSERT_EQUAL_UINT(7U, off);
+    TEST_ASSERT_EQUAL_UINT(9U, len);
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_span(LONG_TLV, sizeof(LONG_TLV), &off, &len));
+    TEST_ASSERT_EQUAL_UINT(5U, off);
+    TEST_ASSERT_EQUAL_UINT(300U, len);
+    /* A header that is not whole yet, and a message of nothing, have no span. */
+    TEST_ASSERT_EQUAL(KODE_ERROR, knfc_ndef_span(CUT, sizeof(CUT), &off, &len));
+    TEST_ASSERT_EQUAL(KODE_ERROR, knfc_ndef_span(NONE, sizeof(NONE), &off, &len));
+    TEST_ASSERT_EQUAL(KODE_DENIED, knfc_ndef_span(NULL, 1U, &off, &len));
+    TEST_ASSERT_EQUAL(KODE_DENIED, knfc_ndef_span(NONE, sizeof(NONE), NULL, &len));
+    TEST_ASSERT_EQUAL(KODE_DENIED, knfc_ndef_span(NONE, sizeof(NONE), &off, NULL));
+}
+
+/* ---- The records of a message, one by one ------------------------------- */
+
+/** @brief A link, a text in Spanish, and a MIME record with an ID. */
+static const uint8_t THREE[] = {
+    0x91U, 0x01U, 0x05U, 'U', 0x04U, 'a', '.', 'i', 'o',
+    0x11U, 0x01U, 0x07U, 'T', 0x02U, 'e', 's', 'h', 'o', 'l', 'a',
+    0x5AU, 0x03U, 0x02U, 0x01U, 'a', '/', 'b', 'I', 0x01U, 0x02U,
+};
+
+TEST_CASE("the walk gives every record of a message, then says there are no more", "[knfc_ndef]")
+{
+    size_t          pos = 0U;
+    knfc_ndef_rec_t r;
+
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_next(THREE, sizeof(THREE), &pos, &r));
+    TEST_ASSERT_EQUAL_UINT8(KNFC_TNF_WELL_KNOWN, r.tnf);
+    TEST_ASSERT_EQUAL_UINT(1U, r.type_len);
+    TEST_ASSERT_EQUAL_MEMORY("U", r.type, 1U);
+    TEST_ASSERT_EQUAL(KNFC_REC_URI, r.kind);
+    TEST_ASSERT_EQUAL_STRING("https://", r.prefix);
+    TEST_ASSERT_EQUAL_UINT(4U, r.data_len);
+    TEST_ASSERT_EQUAL_MEMORY("a.io", r.data, 4U);
+
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_next(THREE, sizeof(THREE), &pos, &r));
+    TEST_ASSERT_EQUAL(KNFC_REC_TEXT, r.kind);
+    TEST_ASSERT_EQUAL_STRING("", r.prefix);
+    TEST_ASSERT_EQUAL_UINT(4U, r.data_len);
+    TEST_ASSERT_EQUAL_MEMORY("hola", r.data, 4U);
+
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_next(THREE, sizeof(THREE), &pos, &r));
+    TEST_ASSERT_EQUAL(KNFC_REC_OTHER, r.kind);
+    TEST_ASSERT_EQUAL_UINT8(2U, r.tnf);
+    TEST_ASSERT_EQUAL_UINT(3U, r.type_len);
+    TEST_ASSERT_EQUAL_MEMORY("a/b", r.type, 3U);
+    TEST_ASSERT_EQUAL_UINT(2U, r.data_len);
+    TEST_ASSERT_EQUAL_PTR(&THREE[sizeof(THREE) - 2U], r.data);
+
+    TEST_ASSERT_EQUAL(KODE_ERROR, knfc_ndef_next(THREE, sizeof(THREE), &pos, &r));
+    TEST_ASSERT_EQUAL_UINT(sizeof(THREE), pos);
+}
+
+TEST_CASE("the walk stops at a record that is not whole", "[knfc_ndef]")
+{
+    knfc_ndef_rec_t r;
+
+    for ( size_t n = 1U; n < 9U; ++n )
+    {
+        size_t pos = 0U;
+        TEST_ASSERT_EQUAL(KODE_ERROR, knfc_ndef_next(THREE, n, &pos, &r));
+        TEST_ASSERT_EQUAL_UINT(0U, pos);
+    }
+}
+
+TEST_CASE("a long record's four bytes of length are read, and a lie about them refused", "[knfc_ndef]")
+{
+    uint8_t         msg[8U + 300U];
+    size_t          pos = 0U;
+    knfc_ndef_rec_t r;
+
+    (void)memset(msg, 'x', sizeof(msg));
+    msg[0] = 0xC2U;
+    msg[1] = 0x02U;
+    msg[2] = 0x00U;
+    msg[3] = 0x00U;
+    msg[4] = 0x01U;
+    msg[5] = 0x2CU;
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_next(msg, sizeof(msg), &pos, &r));
+    TEST_ASSERT_EQUAL_UINT(300U, r.data_len);
+    TEST_ASSERT_EQUAL_PTR(&msg[8], r.data);
+    TEST_ASSERT_EQUAL_UINT(sizeof(msg), pos);
+
+    /* 4 GB minus a little: added to a position it wraps. */
+    pos    = 0U;
+    msg[2] = 0xFFU;
+    msg[3] = 0xFFU;
+    msg[4] = 0xFFU;
+    msg[5] = 0xFCU;
+    TEST_ASSERT_EQUAL(KODE_ERROR, knfc_ndef_next(msg, sizeof(msg), &pos, &r));
+    TEST_ASSERT_EQUAL_UINT(0U, pos);
+}
+
+TEST_CASE("a record of another kind with a one-letter type is neither link nor text", "[knfc_ndef]")
+{
+    static const uint8_t MIME_U[] = { 0xD2U, 0x01U, 0x02U, 'U', 0x04U, 'a' };
+    static const uint8_t EXT_T[]  = { 0xD4U, 0x01U, 0x02U, 'T', 0x00U, 'a' };
+    size_t          pos = 0U;
+    knfc_ndef_rec_t r;
+
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_next(MIME_U, sizeof(MIME_U), &pos, &r));
+    TEST_ASSERT_EQUAL(KNFC_REC_OTHER, r.kind);
+    TEST_ASSERT_EQUAL_UINT(2U, r.data_len);
+    pos = 0U;
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_next(EXT_T, sizeof(EXT_T), &pos, &r));
+    TEST_ASSERT_EQUAL(KNFC_REC_OTHER, r.kind);
+}
+
+TEST_CASE("a text in UTF-16, or whose language does not fit, is a record of another kind", "[knfc_ndef]")
+{
+    static const uint8_t UTF16[] = { 0xD1U, 0x01U, 0x04U, 'T', 0x82U, 'e', 'n', 'x' };
+    static const uint8_t LIE[]   = { 0xD1U, 0x01U, 0x02U, 'T', 0x05U, 'e' };
+    static const uint8_t EMPTY[] = { 0xD1U, 0x01U, 0x00U, 'T' };
+    size_t          pos = 0U;
+    knfc_ndef_rec_t r;
+
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_next(UTF16, sizeof(UTF16), &pos, &r));
+    TEST_ASSERT_EQUAL(KNFC_REC_OTHER, r.kind);
+    TEST_ASSERT_EQUAL_UINT(4U, r.data_len);
+    pos = 0U;
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_next(LIE, sizeof(LIE), &pos, &r));
+    TEST_ASSERT_EQUAL(KNFC_REC_OTHER, r.kind);
+    pos = 0U;
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_next(EMPTY, sizeof(EMPTY), &pos, &r));
+    TEST_ASSERT_EQUAL(KNFC_REC_OTHER, r.kind);
+    TEST_ASSERT_EQUAL_UINT(0U, r.data_len);
+}
+
+TEST_CASE("the first link or text of a bare message is read, the others stepped over", "[knfc_ndef]")
+{
+    static const uint8_t MIXED[] = {
+        0x92U, 0x03U, 0x01U, 'a', '/', 'b', 0x01U,
+        0x51U, 0x01U, 0x05U, 'U', 0x04U, 'a', '.', 'i', 'o',
+    };
+    char             out[32];
+    knfc_ndef_kind_t kind = KNFC_NDEF_TEXT;
+
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_first(MIXED, sizeof(MIXED), out, sizeof(out), &kind));
+    TEST_ASSERT_EQUAL_STRING("https://a.io", out);
+    TEST_ASSERT_EQUAL(KNFC_NDEF_URI, kind);
+    TEST_ASSERT_EQUAL(KODE_NO_RESOURCES, knfc_ndef_first(MIXED, sizeof(MIXED), out, 12U, &kind));
+    TEST_ASSERT_EQUAL(KODE_ERROR, knfc_ndef_first(MIXED, 7U, out, sizeof(out), &kind));
+    TEST_ASSERT_EQUAL(KODE_DENIED, knfc_ndef_first(NULL, 7U, out, sizeof(out), &kind));
+}
+
+TEST_CASE("the walk refuses a NULL", "[knfc_ndef]")
+{
+    size_t          pos = 0U;
+    knfc_ndef_rec_t r;
+
+    TEST_ASSERT_EQUAL(KODE_DENIED, knfc_ndef_next(NULL, 1U, &pos, &r));
+    TEST_ASSERT_EQUAL(KODE_DENIED, knfc_ndef_next(THREE, sizeof(THREE), NULL, &r));
+    TEST_ASSERT_EQUAL(KODE_DENIED, knfc_ndef_next(THREE, sizeof(THREE), &pos, NULL));
 }

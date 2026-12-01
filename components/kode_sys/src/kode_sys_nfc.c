@@ -10,6 +10,8 @@
 
 #include "kaos.h"
 #include "khal_sync.h"
+#include "khal_system.h"
+#include "knfc_ndef.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -29,6 +31,10 @@ _Static_assert(KODE_SYS_NFC_NDEF_TOO_LONG == KNFC_NDEF_TOO_LONG, "NDEF statuses 
 _Static_assert(KODE_SYS_NFC_NDEF_LOST == KODE_TIMEOUT, "a lost tag is the transport's timeout");
 _Static_assert(KQP_NFC_EMU_NDEF_MAX == KNFC_EMU_NDEF_MAX, "the payload's message is the driver's size");
 _Static_assert(KQP_NFC_EMU_RAW_MAX == KNFC_EMU_RAW_MAX, "the payload's raw message is the driver's size");
+_Static_assert(KODE_SYS_NFC_RECORD_OTHER == (uint32_t)KNFC_REC_OTHER, "record kinds follow the format's");
+_Static_assert(KODE_SYS_NFC_RECORD_URI == (uint32_t)KNFC_REC_URI, "record kinds follow the format's");
+_Static_assert(KODE_SYS_NFC_RECORD_TEXT == (uint32_t)KNFC_REC_TEXT, "record kinds follow the format's");
+_Static_assert(KODE_SYS_NFC_MESSAGE_MAX >= KODE_SYS_NFC_TEXT_MAX, "one block holds a message or a text");
 _Static_assert(offsetof(kode_sys_nfc_tag_t, uid_len) == offsetof(knfc_tag_t, uid_len),
                "the tag's identity length where the driver's is");
 _Static_assert(offsetof(kode_sys_nfc_tag_t, atqa) == offsetof(knfc_tag_t, atqa),
@@ -56,10 +62,10 @@ static bool         s_nfc_busy;               /**< An NFC call holds the claim. 
 static uint32_t     s_nfc_gen;                /**< Never 0.                           */
 static knfc_tag_t   s_nfc_tag;                /**< What AO_Nfc writes a tag into.     */
 static uint32_t     s_nfc_read_rc;            /**< kode_block_nfc_read_tag()'s status.  */
-static char         s_nfc_text[KODE_SYS_NFC_TEXT_MAX];   /**< An NDEF message in or out, and its NUL. */
-static size_t       s_nfc_len;                /**< Bytes of s_nfc_text.               */
+static char        *s_nfc_block;              /**< A text and its NUL, or a message, in or
+                                               *   out; in PSRAM, taken once.         */
+static size_t       s_nfc_len;                /**< Bytes of s_nfc_block.              */
 uint32_t     kode_sys_nfc_rc;                 /**< The exchange's kode_status_t.      */
-static knfc_emu_card_t s_nfc_emu_card;        /**< The card lent to AO_Nfc to present. */
 static uint32_t     s_nfc_emu_reads;          /**< READs served, on a stop.           */
 uint32_t     kode_sys_nfc_ack;                /**< Whose NFC answer that is.          */
 
@@ -145,6 +151,20 @@ kode_status_t kode_block_nfc_read_tag(knfc_tag_t *out, uint32_t ms)
 }
 
 /**
+ * @brief Whether s_nfc_block is there, taking it the first time. Held by the claim.
+ * @return false when there is no memory.
+ */
+static bool nfc_block_ready(void)
+{
+    if ( NULL == s_nfc_block )
+    {
+        /* cppcheck-suppress misra-c2012-11.5 ; khal_alloc_psram() answers void *: PSRAM is taken by name (rule 8) */
+        s_nfc_block = (char *)khal_alloc_psram(sizeof(uint32_t), KODE_SYS_NFC_MESSAGE_MAX);
+    }
+    return NULL != s_nfc_block;
+}
+
+/**
  * @brief The body of both NDEF calls: one request, one wait, one answer.
  * @param text   What to write, or NULL to read.
  * @param out    Where to put what was read; NULL when writing.
@@ -170,20 +190,26 @@ static kode_status_t nfc_ndef(const char *text, char *out, size_t cap,
         return KODE_DENIED;
     }
 
+    if ( !nfc_block_ready() )
+    {
+        kode_sys_nfc_release();
+        return KODE_NO_RESOURCES;
+    }
+
     bool write = NULL != text;
     if ( write )
     {
-        (void)memcpy(s_nfc_text, text, strlen(text) + 1U);
+        (void)memcpy(s_nfc_block, text, strlen(text) + 1U);
     }
     else
     {
-        s_nfc_text[0] = '\0';
+        s_nfc_block[0] = '\0';
     }
     s_nfc_len = 0U;
     s_nfc_uri = false;
     kode_sys_nfc_rc  = (uint32_t)KODE_TIMEOUT;
 
-    nfc_ndef_task_request(s_nfc_text, sizeof(s_nfc_text), &s_nfc_len, &s_nfc_uri,
+    nfc_ndef_task_request(s_nfc_block, KODE_SYS_NFC_TEXT_MAX, &s_nfc_len, &s_nfc_uri,
                           write, uri, &kode_sys_nfc_rc, kode_sys_nfc_sem, ms, gen, &kode_sys_nfc_ack);
 
     kode_status_t rc = KODE_TIMEOUT;
@@ -198,7 +224,7 @@ static kode_status_t nfc_ndef(const char *text, char *out, size_t cap,
             }
             else
             {
-                (void)memcpy(out, s_nfc_text, s_nfc_len + 1U);
+                (void)memcpy(out, s_nfc_block, s_nfc_len + 1U);
                 if ( NULL != n )
                 {
                     *n = s_nfc_len;
@@ -222,6 +248,75 @@ kode_status_t kode_block_nfc_ndef_read(char *out, size_t cap, size_t *n,
         return KODE_ERROR;
     }
     return nfc_ndef(NULL, out, cap, n, uri, false, ms);
+}
+
+kode_status_t kode_block_nfc_ndef_message(void *out, size_t cap, size_t *n, uint32_t ms)
+{
+    uint32_t      gen = 0U;
+    size_t        room = cap;
+    kode_status_t rc = KODE_TIMEOUT;
+
+    if ( (NULL == out) || (0U == cap) || (NULL == n) || (0U == ms) )
+    {
+        return KODE_ERROR;
+    }
+    if ( !kode_sys_nfc_claim(&gen) )
+    {
+        return KODE_DENIED;
+    }
+    if ( !nfc_block_ready() )
+    {
+        kode_sys_nfc_release();
+        return KODE_NO_RESOURCES;
+    }
+    if ( room > (size_t)KODE_SYS_NFC_MESSAGE_MAX )
+    {
+        room = KODE_SYS_NFC_MESSAGE_MAX;
+    }
+    s_nfc_len       = 0U;
+    kode_sys_nfc_rc = (uint32_t)KODE_TIMEOUT;
+    nfc_message_task_request((uint8_t *)s_nfc_block, room, &s_nfc_len, &kode_sys_nfc_rc,
+                             kode_sys_nfc_sem, ms, gen, &kode_sys_nfc_ack);
+
+    if ( kode_sys_nfc_await(gen, ms) )
+    {
+        rc = (kode_status_t)kode_sys_nfc_rc;
+        if ( KODE_OK == rc )
+        {
+            (void)memcpy(out, s_nfc_block, s_nfc_len);
+            *n = s_nfc_len;
+        }
+    }
+    kode_sys_nfc_release();
+    return rc;
+}
+
+kode_status_t kode_sys_nfc_record(const void *msg, size_t len, uint32_t *pos,
+                                  kode_sys_nfc_record_t *rec)
+{
+    knfc_ndef_rec_t r;
+    size_t          at;
+    kode_status_t   rc;
+
+    if ( (NULL == msg) || (NULL == pos) || (NULL == rec) )
+    {
+        return KODE_DENIED;
+    }
+    at = (size_t)*pos;
+    /* cppcheck-suppress misra-c2012-11.5 ; a message is bytes, taken as const void * from its owner */
+    rc = knfc_ndef_next((const uint8_t *)msg, len, &at, &r);
+    if ( KODE_OK == rc )
+    {
+        *pos          = (uint32_t)at;
+        rec->tnf      = r.tnf;
+        rec->kind     = (uint8_t)r.kind;
+        rec->type     = r.type;
+        rec->type_len = (uint32_t)r.type_len;
+        rec->prefix   = r.prefix;
+        rec->data     = r.data;
+        rec->len      = (uint32_t)r.data_len;
+    }
+    return rc;
 }
 
 /**
@@ -268,11 +363,8 @@ kode_status_t kode_block_nfc_emulate_start(const knfc_emu_card_t *card)
         return KODE_DENIED;
     }
 
-    /* The driver copies the card during the step that answers; a static outlives the round trip. */
-    s_nfc_emu_card = *card;
-    kode_sys_nfc_rc       = (uint32_t)KODE_TIMEOUT;
-    nfc_emulate_request(&s_nfc_emu_card, &kode_sys_nfc_rc, kode_sys_nfc_sem, gen, &kode_sys_nfc_ack,
-                        NULL);
+    kode_sys_nfc_rc = (uint32_t)KODE_TIMEOUT;
+    nfc_emulate_request(card, &kode_sys_nfc_rc, kode_sys_nfc_sem, gen, &kode_sys_nfc_ack, NULL);
 
     kode_status_t rc = KODE_TIMEOUT;
     if ( kode_sys_answer_await(kode_sys_nfc_sem, &kode_sys_nfc_ack, gen, KODE_NFC_EMU_WAIT_MS) )
@@ -333,6 +425,17 @@ kode_status_t kode_sys_nfc_ndef_read(QActive *me, uint32_t ms)
         return KODE_DENIED;
     }
     return nfc_ndef_ask(me, NULL, false, ms);
+}
+
+/* cppcheck-suppress misra-c2012-8.7 ; a facade call: the apps outside this tree call it */
+kode_status_t kode_sys_nfc_ndef_read_message(QActive *me, void *buf, size_t cap, uint32_t ms)
+{
+    if ( (NULL == buf) || (0U == cap) || (0U == ms) )
+    {
+        return KODE_DENIED;
+    }
+    /* cppcheck-suppress misra-c2012-11.5 ; a message is bytes, taken as void * from its owner */
+    return nfc_message_ask(me, (uint8_t *)buf, cap, ms);
 }
 
 /**

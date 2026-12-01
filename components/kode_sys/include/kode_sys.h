@@ -1177,10 +1177,10 @@ kode_status_t kode_sys_mag_cal_clear(QActive *me);
  *      read, an NDEF read or write, and the emulation's start and stop ----
  * The reader is the one device and its field is up only while a request
  * waits: a request it cannot take is answered KODE_DENIED, no reader fitted
- * KODE_IO_ERROR. Nothing is lent: a message travels by value, in the request
- * and in the answer, at most KODE_SYS_NFC_TEXT_MAX - 1 characters; a longer
- * one is refused, never cut. An emulated card's @c ndef is the exception: it
- * holds KODE_SYS_NFC_EMU_NDEF_MAX characters, one more.
+ * KODE_IO_ERROR. A text or a link travels by value, in the request and in the
+ * answer, at most KODE_SYS_NFC_TEXT_MAX - 1 characters; a longer one is
+ * refused, never cut. kode_sys_nfc_ndef_read_message() alone lends memory: the
+ * message goes into the asker's buffer, the request's until its answer.
  */
 
 /** @brief The longest message the NFC requests carry either way, NUL included. */
@@ -1189,6 +1189,14 @@ kode_status_t kode_sys_mag_cal_clear(QActive *me);
 /* cppcheck-suppress misra-c2012-2.5 ; a limit for the apps that read it, never used inside the SDK */
 /** @brief The longest @c ndef an emulated card carries, NUL excluded. */
 #define KODE_SYS_NFC_EMU_NDEF_MAX  KQP_NFC_EMU_NDEF_MAX
+
+/** @brief The longest message a tag gives or an emulated card carries in @c raw, in bytes. */
+#define KODE_SYS_NFC_MESSAGE_MAX  KQP_NFC_EMU_RAW_MAX
+
+/* What a record of a message is: a record's @c kind. */
+#define KODE_SYS_NFC_RECORD_OTHER  0U  /**< Neither of the two below: its payload as it is. */
+#define KODE_SYS_NFC_RECORD_URI    1U  /**< A link: its @c prefix, then its @c data.        */
+#define KODE_SYS_NFC_RECORD_TEXT   2U  /**< A text in UTF-8, without its language.          */
 
 /** @brief The longest NFCID1 a tag or a card carries, in bytes. */
 #define KODE_SYS_NFC_UID_MAX  KQP_NFC_UID_MAX
@@ -1216,9 +1224,23 @@ typedef NfcTag kode_sys_nfc_tag_t;
 /**
  * @brief The card to present: @c uid, @c uid_len (4 or 7), @c atqa and @c sak
  *        to clone (zero to synthesise), and @c ndef with @c uri, or @c raw_len
- *        bytes of a ready-made @c raw message.
+ *        bytes of a ready-made @c raw message. The tag is an NTAG213, or an
+ *        NTAG215 when the message needs more than its 144 bytes.
  */
 typedef NfcCard kode_sys_nfc_card_t;
+
+/** @brief One record of a message; its pointers are into the message. */
+typedef struct {
+    uint8_t        tnf;       /**< NDEF's TNF, what @c type is: 1 a well-known one,
+                               *   2 a media type, 4 an external one.              */
+    uint8_t        kind;      /**< A KODE_SYS_NFC_RECORD_x.                        */
+    const uint8_t *type;      /**< Its type; no NUL ends it.                       */
+    uint32_t       type_len;  /**< Bytes of @c type.                               */
+    const char    *prefix;    /**< A link: what goes before @c data; else "".      */
+    const uint8_t *data;      /**< A link after @c prefix, a text after its
+                               *   language, any other payload whole.              */
+    uint32_t       len;       /**< Bytes of @c data.                               */
+} kode_sys_nfc_record_t;
 
 /* cppcheck-suppress misra-c2012-2.3 ; an answer's name for the apps that read it, never used inside the SDK */
 /** @brief Answers kode_sys_nfc_read_tag() (NFC_READ_RSP_SIG): @c rc and @c tag, zero unless KODE_OK. */
@@ -1229,7 +1251,8 @@ typedef NfcReadRspEvt kode_sys_nfc_read_answer_t;
  * @brief Answers the NDEF requests (NFC_NDEF_RSP_SIG): @c rc (KODE_OK, or a
  *        KODE_SYS_NFC_NDEF_x when @c have_tag), @c have_tag and the tag's
  *        @c uid, @c uid_len, @c atqa, @c sak and @c type; a read's @c uri and
- *        @c text, @c len bytes; @c text is empty on a write.
+ *        @c text, @c len bytes; @c text is empty on a write, and on a message
+ *        read, whose @c len is the message's bytes.
  */
 typedef NfcNdefRspEvt kode_sys_nfc_ndef_answer_t;
 
@@ -1253,6 +1276,29 @@ kode_status_t kode_sys_nfc_read_tag(QActive *me, uint32_t ms);
  * @return As the requests' rules above.
  */
 kode_status_t kode_sys_nfc_ndef_read(QActive *me, uint32_t ms);
+
+/**
+ * @brief Wait for a tag and read its whole NDEF message, as it is, into @p buf.
+ * @param me  The asking AO; NFC_NDEF_RSP_SIG answers it, @c len the message's
+ *            bytes. KODE_SYS_NFC_NDEF_TOO_LONG: it does not fit, @p buf untouched.
+ * @param buf Where the message goes; the request's until its answer.
+ * @param cap Bytes of @p buf, not 0; no message is past KODE_SYS_NFC_MESSAGE_MAX.
+ * @param ms  How long to keep the field up, not 0.
+ * @return As the requests' rules above.
+ */
+kode_status_t kode_sys_nfc_ndef_read_message(QActive *me, void *buf, size_t cap, uint32_t ms);
+
+/**
+ * @brief Take the next record out of a message, one call after another.
+ * @param msg The message.
+ * @param len Its bytes.
+ * @param pos In and out: where the record starts, 0 for the first; moved past it on KODE_OK.
+ * @param rec Out: the record, written only on KODE_OK; good while @p msg is.
+ * @return KODE_OK, KODE_ERROR when there are no more or the next is not whole,
+ *         KODE_DENIED for a NULL argument.
+ */
+kode_status_t kode_sys_nfc_record(const void *msg, size_t len, uint32_t *pos,
+                                  kode_sys_nfc_record_t *rec);
 
 /**
  * @brief Wait for a tag and write @p uri to it as an NDEF URI record.

@@ -27,6 +27,7 @@
 #include "khal_sync.h"
 #include "khal_system.h"
 #include "knfc_emulate.h"
+#include "knfc_ndef.h"
 #include "knfc_tag.h"
 #include "kode.h"
 #include "kode_entry.h"
@@ -58,8 +59,11 @@
 /** @brief Hits the world remembers the time of. */
 #define TEST_HITS_MAX 8U
 
-/** @brief Bytes of the fake tag: four head pages and the 144-byte data area its capability container declares. */
-#define TEST_T2T_BYTES 160U
+/** @brief Bytes of the fake tag: four head pages, the 496 bytes of data of the largest, and one READ more. */
+#define TEST_T2T_BYTES 528U
+
+/** @brief What the capability container of a tag with 496 bytes of data says; a blank one has 144. */
+#define TEST_CC_LARGE 0x3EU
 
 /** @brief Where the data area starts in the fake tag. */
 #define TEST_T2T_AREA 16U
@@ -71,7 +75,7 @@
 #define TEST_T2T_PAGE 4U
 
 /** @brief Bytes of the largest message a case builds. */
-#define TEST_TEXT_BYTES 128U
+#define TEST_TEXT_BYTES 300U
 
 /** @brief The ATQA and SAK of the Type-2 tag. */
 #define TEST_ATQA 0x0044U
@@ -468,7 +472,10 @@ static void profile_add(const char *name, const char *type, const char *data)
 
 TEST_CASE("the NFC defines agree with the layers below", "[kode_nfc_standard]")
 {
-    TEST_ASSERT_EQUAL_UINT32(KODE_SYS_NFC_TEXT_MAX + 1U, KODE_NFC_TEXT_MAX);
+    TEST_ASSERT_EQUAL_UINT32(256U, KODE_NFC_TEXT_MAX);
+    TEST_ASSERT_EQUAL_UINT32(491U, KODE_NFC_MESSAGE_MAX);
+    TEST_ASSERT_EQUAL_UINT32(KODE_SYS_NFC_MESSAGE_MAX, KODE_NFC_MESSAGE_MAX);
+    TEST_ASSERT_EQUAL_UINT32(KODE_SYS_NFC_TEXT_MAX, KODE_NFC_TEXT_MAX);
     TEST_ASSERT_EQUAL_UINT32(KNFC_EMU_NDEF_MAX + 1U, KODE_NFC_TEXT_MAX);
     TEST_ASSERT_EQUAL_UINT32(KODE_SYS_NFC_TEXT_MAX - 1U, KODE_NFC_TAG_DATA_MAX);
     TEST_ASSERT_EQUAL_UINT32(KODE_NFC_TEXT_MAX, (uint32_t)sizeof(((struct kode_tag_state *)0)->nfc_text));
@@ -727,10 +734,20 @@ TEST_CASE("a Mifare Classic card is named as one that cannot be read", "[kode_nf
     world_end();
 }
 
-/** @brief A Text record's TLV length over its message: record head, status and language. */
-#define TEST_TEXT_TLV_EXTRA      7U
-/** @brief A Text record's payload over its message: status and language. */
-#define TEST_TEXT_PAYLOAD_EXTRA  3U
+/**
+ * @brief Put a message on a tag of 496 bytes of data.
+ * @param msg The message, without its TLV.
+ * @param len Its bytes.
+ */
+static void message_on_tag(const uint8_t *msg, size_t len)
+{
+    static uint8_t s_area[TEST_T2T_BYTES - TEST_T2T_AREA];
+    size_t         n = 0U;
+
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_wrap_tlv(msg, len, s_area, sizeof(s_area), &n));
+    mem_area(s_area, (uint32_t)n);
+    s_mem[14] = TEST_CC_LARGE;
+}
 
 /**
  * @brief Put a Text record of "en" and @p len letters 'a' on the tag.
@@ -738,25 +755,14 @@ TEST_CASE("a Mifare Classic card is named as one that cannot be read", "[kode_nf
  */
 static void long_text_on_tag(uint32_t len)
 {
-    uint8_t  area[KODE_NFC_TEXT_MAX + 16U];
-    uint32_t n = 0U;
+    char    text[TEST_TEXT_BYTES];
+    uint8_t rec[TEST_TEXT_BYTES];
+    size_t  n = 0U;
 
-    /* TLV, then a short record: its payload is the status byte, "en", the letters. */
-    area[n++] = 0x03U;
-    area[n++] = (uint8_t)(len + TEST_TEXT_TLV_EXTRA);
-    area[n++] = 0xD1U;
-    area[n++] = 0x01U;
-    area[n++] = (uint8_t)(len + TEST_TEXT_PAYLOAD_EXTRA);
-    area[n++] = 'T';
-    area[n++] = 0x02U;
-    area[n++] = 'e';
-    area[n++] = 'n';
-    for ( uint32_t i = 0U; i < len; i++ )
-    {
-        area[n++] = 'a';
-    }
-    area[n++] = 0xFEU;
-    mem_area(area, n);
+    (void)memset(text, 'a', len);
+    text[len] = '\0';
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_make_text(text, "en", rec, sizeof(rec), &n));
+    message_on_tag(rec, n);
 }
 
 TEST_CASE("a message of the longest size is read whole", "[kode_nfc_standard]")
@@ -814,10 +820,10 @@ TEST_CASE("data one longer than a tag takes is refused and the tag is untouched"
     data[KODE_NFC_TAG_DATA_MAX + 1U] = '\0';
 
     TEST_ASSERT_FALSE(kode_nfc_write("text", data, 1000U));
-    TEST_ASSERT_EQUAL_STRING("96 bytes is too long (95 at most)", kode_error());
+    TEST_ASSERT_EQUAL_STRING("256 bytes is too long (255 at most)", kode_error());
     TEST_ASSERT_EQUAL_UINT32(0U, s_windows);
     TEST_ASSERT_FALSE(kode_nfc_write("uri", data, 1000U));
-    TEST_ASSERT_EQUAL_STRING("96 bytes is too long (95 at most)", kode_error());
+    TEST_ASSERT_EQUAL_STRING("256 bytes is too long (255 at most)", kode_error());
     world_end();
 }
 
@@ -826,6 +832,7 @@ TEST_CASE("data of the longest a tag takes is written whole and read back whole"
     char data[TEST_TEXT_BYTES];
 
     world_fresh();
+    s_mem[14] = TEST_CC_LARGE;
     (void)memset(data, 'y', KODE_NFC_TAG_DATA_MAX);
     data[KODE_NFC_TAG_DATA_MAX] = '\0';
 
@@ -1064,8 +1071,8 @@ TEST_CASE("a profile with a bad name, type or data is refused", "[kode_nfc_stand
     char data[TEST_TEXT_BYTES];
 
     world_fresh();
-    (void)memset(data, 'z', 97U);
-    data[97] = '\0';
+    (void)memset(data, 'z', 256U);
+    data[256] = '\0';
 
     TEST_ASSERT_FALSE(kode_nfc_add_profile(NULL, "uid", "04:A2:3B:91"));
     TEST_ASSERT_EQUAL_STRING("no profile name given", kode_error());
@@ -1080,9 +1087,9 @@ TEST_CASE("a profile with a bad name, type or data is refused", "[kode_nfc_stand
     TEST_ASSERT_FALSE(kode_nfc_add_profile("x", "text", NULL));
     TEST_ASSERT_EQUAL_STRING("no data given", kode_error());
     TEST_ASSERT_FALSE(kode_nfc_add_profile("x", "uri", data));
-    TEST_ASSERT_EQUAL_STRING("97 bytes is too long (96 at most)", kode_error());
+    TEST_ASSERT_EQUAL_STRING("256 bytes is too long (255 at most)", kode_error());
     TEST_ASSERT_FALSE(kode_nfc_add_profile("x", "text", data));
-    TEST_ASSERT_EQUAL_STRING("97 bytes is too long (96 at most)", kode_error());
+    TEST_ASSERT_EQUAL_STRING("256 bytes is too long (255 at most)", kode_error());
     TEST_ASSERT_FALSE(kode_nfc_add_profile("x", "uid", "04:A2:3B"));
     TEST_ASSERT_EQUAL_STRING("a UID to present is 4 or 7 bytes of hex, such as 04:A2:3B:91", kode_error());
     TEST_ASSERT_FALSE(kode_nfc_add_profile("x", "uid", "04:A2:3B:91:5C"));
@@ -1127,13 +1134,12 @@ TEST_CASE("profile names are compared without case: one name, one slot", "[kode_
     world_end();
 }
 
-TEST_CASE("the table holds eight profiles and refuses a ninth, while a replacement still works", "[kode_nfc_standard]")
+/** @brief Fill whatever room the earlier cases left in the table, which is the binary's. @return true when it filled. */
+static bool table_fill(void)
 {
     char name[KODE_NFC_PROFILE_NAME_MAX];
     bool refused = false;
 
-    world_fresh();
-    /* Fill whatever room the earlier cases left: the table is the binary's. */
     for ( uint32_t i = 0U; ((KODE_NFC_PROFILES_MAX + 1U) > i) && !refused; i++ )
     {
         (void)snprintf(name, sizeof(name), "fill%" PRIu32, i);
@@ -1143,11 +1149,238 @@ TEST_CASE("the table holds eight profiles and refuses a ninth, while a replaceme
             TEST_ASSERT_EQUAL_STRING("all 8 emulation profiles are in use", kode_error());
         }
     }
-    TEST_ASSERT_TRUE_MESSAGE(refused, "the table never filled");
+    return refused;
+}
+
+TEST_CASE("the table holds eight profiles and refuses a ninth, while a replacement still works", "[kode_nfc_standard]")
+{
+    world_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(table_fill(), "the table never filled");
     TEST_ASSERT_FALSE(kode_nfc_add_profile("one more", "uid", "04:A2:3B:91"));
     TEST_ASSERT_TRUE_MESSAGE(kode_nfc_add_profile("fill0", "uid", "11:22:33:44"), kode_error());
     TEST_ASSERT_TRUE_MESSAGE(kode_nfc_emulate_start("fill0"), kode_error());
     TEST_ASSERT_EQUAL_HEX8(0x11U, s_card.uid[0]);
+    world_end();
+}
+
+TEST_CASE("a text of the longest size is presented whole", "[kode_nfc_standard]")
+{
+    char data[TEST_TEXT_BYTES];
+
+    world_fresh();
+    (void)memset(data, 'w', 255U);
+    data[255] = '\0';
+    profile_add("fill0", "text", data);
+
+    TEST_ASSERT_TRUE_MESSAGE(kode_nfc_emulate_start("fill0"), kode_error());
+    TEST_ASSERT_EQUAL_STRING(data, s_card.ndef);
+    world_end();
+}
+
+/* ---- Whole messages ------------------------------------------------------------- */
+
+/**
+ * @brief Make a message of @p len bytes: one long record of a media type.
+ * @param msg Out: the message.
+ * @param len Its bytes, 10 to KODE_NFC_MESSAGE_MAX.
+ */
+static void media_message(uint8_t *msg, size_t len)
+{
+    for ( size_t i = 0U; len > i; i++ )
+    {
+        msg[i] = (uint8_t)(i * 5U);
+    }
+    msg[0] = 0xC2U;
+    msg[1] = 3U;
+    msg[2] = 0U;
+    msg[3] = 0U;
+    msg[4] = (uint8_t)((len - 9U) >> 8);
+    msg[5] = (uint8_t)((len - 9U) & 0xFFU);
+    msg[6] = 'a';
+    msg[7] = '/';
+    msg[8] = 'b';
+}
+
+TEST_CASE("a message read gives the tag's whole message, byte for byte", "[kode_nfc_standard]")
+{
+    static uint8_t s_got[KODE_NFC_MESSAGE_MAX];
+    uint8_t        msg[KODE_NFC_MESSAGE_MAX];
+    uint32_t       len = 0U;
+
+    world_fresh();
+    media_message(msg, sizeof(msg));
+    message_on_tag(msg, sizeof(msg));
+
+    TEST_ASSERT_TRUE_MESSAGE(kode_nfc_read_message(s_got, sizeof(s_got), &len, 1000U), kode_error());
+    TEST_ASSERT_EQUAL_STRING("", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(sizeof(msg), len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(msg, s_got, sizeof(msg));
+    world_end();
+}
+
+TEST_CASE("a message that does not fit is a failed read, never a cut one", "[kode_nfc_standard]")
+{
+    uint8_t  got[100];
+    uint8_t  msg[101];
+    uint32_t len = 7U;
+
+    world_fresh();
+    (void)memset(got, 0xA5, sizeof(got));
+    media_message(msg, sizeof(msg));
+    message_on_tag(msg, sizeof(msg));
+
+    TEST_ASSERT_FALSE(kode_nfc_read_message(got, sizeof(got), &len, 1000U));
+    TEST_ASSERT_EQUAL_STRING("the tag's message is longer than 100 bytes", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, len);
+    TEST_ASSERT_EACH_EQUAL_UINT8(0xA5U, got, sizeof(got));
+    world_end();
+}
+
+TEST_CASE("a message read with a wrong argument is refused before the reader is asked", "[kode_nfc_standard]")
+{
+    uint8_t  got[16];
+    uint32_t len = 7U;
+
+    world_fresh();
+    TEST_ASSERT_FALSE(kode_nfc_read_message(NULL, sizeof(got), &len, 1000U));
+    TEST_ASSERT_EQUAL_STRING("no room for the message given", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, len);
+    TEST_ASSERT_FALSE(kode_nfc_read_message(got, 0U, &len, 1000U));
+    TEST_ASSERT_EQUAL_STRING("no room for the message given", kode_error());
+    TEST_ASSERT_FALSE(kode_nfc_read_message(got, sizeof(got), NULL, 1000U));
+    TEST_ASSERT_EQUAL_STRING("no room for the message given", kode_error());
+    TEST_ASSERT_FALSE(kode_nfc_read_message(got, sizeof(got), &len, 0U));
+    TEST_ASSERT_EQUAL_STRING("no NFC tag in 0 ms", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, s_windows);
+    world_end();
+}
+
+TEST_CASE("a message read of an empty tag, a card that cannot be read or an empty antenna says which",
+          "[kode_nfc_standard]")
+{
+    uint8_t  got[16];
+    uint32_t len = 0U;
+
+    world_fresh();
+    TEST_ASSERT_FALSE(kode_nfc_read_message(got, sizeof(got), &len, 1000U));
+    TEST_ASSERT_EQUAL_STRING("the tag holds no message", kode_error());
+    s_atqa = 0x0004U;
+    s_sak  = 0x08U;
+    TEST_ASSERT_FALSE(kode_nfc_read_message(got, sizeof(got), &len, 1000U));
+    TEST_ASSERT_EQUAL_STRING("this card's data cannot be read (Mifare Classic)", kode_error());
+    s_tag_default = false;
+    TEST_ASSERT_FALSE(kode_nfc_read_message(got, sizeof(got), &len, 700U));
+    TEST_ASSERT_EQUAL_STRING("no NFC tag in 700 ms", kode_error());
+    world_end();
+}
+
+TEST_CASE("the records of a message are read by number", "[kode_nfc_standard]")
+{
+    const uint8_t msg[] = { 0x91U, 1U, 5U, 'U', 4U, 'a', '.', 'i', 'o',
+                            0x11U, 1U, 5U, 'T', 2U, 'e', 'n', 'h', 'i',
+                            0x52U, 3U, 2U, 'a', '/', 'b', 7U, 8U };
+    kode_nfc_record_t r;
+
+    r = kode_nfc_record(msg, sizeof(msg), 0U);
+    TEST_ASSERT_TRUE(r.ok);
+    TEST_ASSERT_EQUAL_STRING(KODE_NFC_URI, r.kind);
+    TEST_ASSERT_EQUAL_STRING("https://", r.prefix);
+    TEST_ASSERT_EQUAL_UINT32(4U, r.len);
+    TEST_ASSERT_EQUAL_MEMORY("a.io", r.data, 4U);
+
+    r = kode_nfc_record(msg, sizeof(msg), 1U);
+    TEST_ASSERT_TRUE(r.ok);
+    TEST_ASSERT_EQUAL_STRING(KODE_NFC_TEXT, r.kind);
+    TEST_ASSERT_EQUAL_STRING("", r.prefix);
+    TEST_ASSERT_EQUAL_UINT32(2U, r.len);
+    TEST_ASSERT_EQUAL_MEMORY("hi", r.data, 2U);
+
+    r = kode_nfc_record(msg, sizeof(msg), 2U);
+    TEST_ASSERT_TRUE(r.ok);
+    TEST_ASSERT_EQUAL_STRING("", r.kind);
+    TEST_ASSERT_EQUAL_UINT32(3U, r.type_len);
+    TEST_ASSERT_EQUAL_MEMORY("a/b", r.type, 3U);
+    TEST_ASSERT_EQUAL_UINT32(2U, r.len);
+    TEST_ASSERT_EQUAL_PTR(&msg[sizeof(msg) - 2U], r.data);
+
+    r = kode_nfc_record(msg, sizeof(msg), 3U);
+    TEST_ASSERT_FALSE(r.ok);
+    TEST_ASSERT_EQUAL_STRING("", r.kind);
+    TEST_ASSERT_EQUAL_STRING("", r.prefix);
+    TEST_ASSERT_EQUAL_UINT32(0U, r.len);
+    TEST_ASSERT_FALSE(kode_nfc_record(msg, sizeof(msg) - 1U, 2U).ok);
+    TEST_ASSERT_FALSE(kode_nfc_record(NULL, 4U, 0U).ok);
+}
+
+TEST_CASE("a message profile presents the bytes given, the longest too", "[kode_nfc_standard]")
+{
+    uint8_t msg[KODE_NFC_MESSAGE_MAX];
+
+    world_fresh();
+    media_message(msg, sizeof(msg));
+    TEST_ASSERT_TRUE_MESSAGE(kode_nfc_add_message_profile("fill0", msg, sizeof(msg)), kode_error());
+    TEST_ASSERT_EQUAL_STRING("", kode_error());
+    (void)memset(msg, 0, sizeof(msg));
+
+    TEST_ASSERT_TRUE_MESSAGE(kode_nfc_emulate_start("FILL0"), kode_error());
+    media_message(msg, sizeof(msg));
+    TEST_ASSERT_EQUAL_UINT8(0U, s_card.uid_len);
+    TEST_ASSERT_EQUAL_UINT16(sizeof(msg), s_card.raw_len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(msg, s_card.raw, sizeof(msg));
+    world_end();
+}
+
+TEST_CASE("a message profile with a wrong argument is refused", "[kode_nfc_standard]")
+{
+    uint8_t msg[KODE_NFC_MESSAGE_MAX + 1U];
+
+    world_fresh();
+    (void)memset(msg, 1, sizeof(msg));
+    TEST_ASSERT_FALSE(kode_nfc_add_message_profile("", msg, 4U));
+    TEST_ASSERT_EQUAL_STRING("no profile name given", kode_error());
+    TEST_ASSERT_FALSE(kode_nfc_add_message_profile("fill0", NULL, 4U));
+    TEST_ASSERT_EQUAL_STRING("no data given", kode_error());
+    TEST_ASSERT_FALSE(kode_nfc_add_message_profile("fill0", msg, 0U));
+    TEST_ASSERT_EQUAL_STRING("no data given", kode_error());
+    TEST_ASSERT_FALSE(kode_nfc_add_message_profile("fill0", msg, sizeof(msg)));
+    TEST_ASSERT_EQUAL_STRING("492 bytes is too long (491 at most)", kode_error());
+    world_end();
+}
+
+TEST_CASE("a profile's memory is given back when it is replaced, refused, or not to be had", "[kode_nfc_standard]")
+{
+    const uint8_t msg[] = { 0xD1U, 1U, 5U, 'T', 2U, 'e', 'n', 'h', 'i' };
+    unsigned      held;
+
+    world_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(table_fill(), "the table never filled");
+    profile_add("fill0", "text", "one");
+    held = fake_psram_alloc_count() - fake_psram_free_count();
+    profile_add("fill0", "uri", "https://kode.diy");
+    TEST_ASSERT_EQUAL_UINT(held, fake_psram_alloc_count() - fake_psram_free_count());
+    TEST_ASSERT_TRUE_MESSAGE(kode_nfc_add_message_profile("fill0", msg, sizeof(msg)), kode_error());
+    TEST_ASSERT_EQUAL_UINT(held, fake_psram_alloc_count() - fake_psram_free_count());
+
+    /* The table is full, and the name is new. */
+    TEST_ASSERT_FALSE(kode_nfc_add_profile("one more", "text", "two"));
+    TEST_ASSERT_EQUAL_STRING("all 8 emulation profiles are in use", kode_error());
+    TEST_ASSERT_EQUAL_UINT(held, fake_psram_alloc_count() - fake_psram_free_count());
+
+    fake_psram_refuse(1U);
+    TEST_ASSERT_FALSE(kode_nfc_add_profile("fill0", "text", "three"));
+    TEST_ASSERT_EQUAL_STRING("out of memory", kode_error());
+    TEST_ASSERT_EQUAL_UINT(held, fake_psram_alloc_count() - fake_psram_free_count());
+    TEST_ASSERT_TRUE_MESSAGE(kode_nfc_emulate_start("fill0"), kode_error());
+    TEST_ASSERT_EQUAL_UINT16(sizeof(msg), s_card.raw_len);
+
+    s_tick_on_delay = true;
+    s_yield_case    = true;
+    fake_psram_refuse(1U);
+    TEST_ASSERT_FALSE(kode_nfc_emulate_start("fill0"));
+    TEST_ASSERT_EQUAL_STRING("out of memory", kode_error());
+
+    profile_add("fill0", "uid", "11:22:33:44");
+    TEST_ASSERT_EQUAL_UINT(held - 1U, fake_psram_alloc_count() - fake_psram_free_count());
     world_end();
 }
 

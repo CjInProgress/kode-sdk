@@ -22,6 +22,7 @@
 #include "kode_sys_internal.h"
 #include "kode_cert.h"
 #include "knfc_field.h"
+#include "knfc_ndef.h"
 #include "kqp.h"
 #include "lowpower_cases.h"
 #include "qf_support.h"
@@ -795,7 +796,7 @@ TEST_CASE("a driver that refuses to emulate passes the status back and frees",
 /** @brief Blocks 0..3 of a formatted Type-2 tag: the CC opens the data area. */
 static const uint8_t s_t2t_head[16] = {
     0x04U, 0x4BU, 0x4FU, 0x44U, 0x00U, 0x00U, 0x00U, 0x00U,
-    0x00U, 0x00U, 0x00U, 0x00U, 0xE1U, 0x10U, 0x12U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0xE1U, 0x10U, 0x3EU, 0x00U,
 };
 
 /** @brief The data area of a tag carrying the URI "https://a.io". */
@@ -815,7 +816,7 @@ static const uint8_t *s_t2t_area;   /**< What the tag in front answers with. */
 /** @brief Bytes of a Type-2 block, the unit the reader writes. */
 #define T2T_BLOCK_BYTES  4U
 /** @brief Bytes of the tag image the write stub keeps: the head and a data area. */
-#define T2T_IMAGE_BYTES  256U
+#define T2T_IMAGE_BYTES  540U
 /** @brief The block the data area starts at, after the UID, lock and CC blocks. */
 #define T2T_AREA_BLOCK   4U
 
@@ -1237,16 +1238,25 @@ TEST_CASE("a window that closes with no tag answers an NDEF read KODE_TIMEOUT wi
     ask_down();
 }
 
-/** @brief Bytes of the long data area the read cases serve: past the CC's 144, and one READ more. */
-#define T2T_LONG_IMAGE_BYTES  176U
-/** @brief The bytes of a Text record of "en" around its message: TLV, record head, status, language. */
-#define T2T_TEXT_HEAD_BYTES   9U
-/** @brief A Text record's TLV length over its message: record head, status and language. */
-#define T2T_TEXT_TLV_EXTRA    7U
-/** @brief A Text record's payload over its message: status and language. */
-#define T2T_TEXT_PAYLOAD_EXTRA 3U
+/** @brief Bytes of the long data area the read cases serve: an NTAG215's, and one READ more. */
+#define T2T_LONG_IMAGE_BYTES  512U
+/** @brief Where a Text record's message starts in the area when both lengths are long. */
+#define T2T_TEXT_LONG_AT  14U
 
 static uint8_t s_t2t_long[T2T_LONG_IMAGE_BYTES];   /**< A long message's data area. */
+
+/**
+ * @brief Put a message in s_t2t_long, with its TLV.
+ * @param msg The message.
+ * @param len Its length.
+ */
+static void t2t_long_message(const uint8_t *msg, size_t len)
+{
+    size_t used = 0U;
+
+    (void)memset(s_t2t_long, 0, sizeof(s_t2t_long));
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_wrap_tlv(msg, len, s_t2t_long, sizeof(s_t2t_long), &used));
+}
 
 /**
  * @brief Put a Text record of "en" and @p len letters in s_t2t_long.
@@ -1255,15 +1265,14 @@ static uint8_t s_t2t_long[T2T_LONG_IMAGE_BYTES];   /**< A long message's data ar
  */
 static void t2t_long_text(size_t len, char c)
 {
-    const uint8_t head[T2T_TEXT_HEAD_BYTES] = {
-        0x03U, (uint8_t)(len + T2T_TEXT_TLV_EXTRA), 0xD1U, 0x01U,
-        (uint8_t)(len + T2T_TEXT_PAYLOAD_EXTRA), 'T', 0x02U, 'e', 'n',
-    };
+    char    text[T2T_LONG_IMAGE_BYTES];
+    uint8_t rec[T2T_LONG_IMAGE_BYTES];
+    size_t  n = 0U;
 
-    (void)memset(s_t2t_long, 0, sizeof(s_t2t_long));
-    (void)memcpy(s_t2t_long, head, sizeof(head));
-    (void)memset(&s_t2t_long[sizeof(head)], (int)c, len);
-    s_t2t_long[sizeof(head) + len] = 0xFEU;
+    (void)memset(text, (int)c, len);
+    text[len] = '\0';
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_make_text(text, "en", rec, sizeof(rec), &n));
+    t2t_long_message(rec, n);
 }
 
 TEST_CASE("an NDEF read of the longest message answers it whole, and a failed one answers no fragment",
@@ -1282,6 +1291,7 @@ TEST_CASE("an NDEF read of the longest message answers it whole, and a failed on
     a = (const kode_sys_nfc_ndef_answer_t *)ask_take(NFC_NDEF_RSP_SIG);
     (void)memset(want, 'r', longest);
     want[longest] = '\0';
+    TEST_ASSERT_EQUAL_UINT(255U, longest);
     TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_OK, a->rc);
     TEST_ASSERT_EQUAL_UINT((uint32_t)longest, (uint32_t)a->len);
     TEST_ASSERT_EQUAL_STRING(want, a->text);
@@ -1352,9 +1362,8 @@ TEST_CASE("an NDEF message of the longest length is written whole, and one longe
 {
     char                              text[KODE_SYS_NFC_TEXT_MAX + 1U];
     size_t const                      longest = (size_t)KODE_SYS_NFC_TEXT_MAX - 1U;
-    const uint8_t                     head[T2T_TEXT_HEAD_BYTES] = {
-        0x03U, (uint8_t)(longest + T2T_TEXT_TLV_EXTRA), 0xD1U, 0x01U,
-        (uint8_t)(longest + T2T_TEXT_PAYLOAD_EXTRA), 'T', 0x02U, 'e', 'n',
+    const uint8_t                     head[T2T_TEXT_LONG_AT] = {
+        0x03U, 0xFFU, 0x01U, 0x09U, 0xC1U, 0x01U, 0x00U, 0x00U, 0x01U, 0x02U, 'T', 0x02U, 'e', 'n',
     };
     const kode_sys_nfc_ndef_answer_t *a;
 
@@ -1387,6 +1396,143 @@ TEST_CASE("an NDEF message of the longest length is written whole, and one longe
     ask_down();
 }
 
+/** @brief A message of @p len bytes, one long record of a type of its own. */
+static void counting_message(uint8_t *msg, size_t len)
+{
+    for ( size_t i = 0U; len > i; ++i )
+    {
+        msg[i] = (uint8_t)(i * 3U);
+    }
+    msg[0] = 0xC4U;
+    msg[1] = 1U;
+    msg[2] = 0U;
+    msg[3] = 0U;
+    msg[4] = (uint8_t)((len - 7U) >> 8);
+    msg[5] = (uint8_t)((len - 7U) & 0xFFU);
+}
+
+TEST_CASE("kode_sys_nfc_ndef_read_message fills the asker's buffer with the whole message",
+          "[nfc_ao][ask]")
+{
+    static uint8_t                    s_got[KODE_SYS_NFC_MESSAGE_MAX];
+    uint8_t                           msg[KODE_SYS_NFC_MESSAGE_MAX];
+    const kode_sys_nfc_ndef_answer_t *a;
+
+    ask_up();
+    TEST_ASSERT_EQUAL_UINT(491U, KODE_SYS_NFC_MESSAGE_MAX);
+    counting_message(msg, sizeof(msg));
+    t2t_long_message(msg, sizeof(msg));
+    s_t2t_image = s_t2t_long;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_nfc_ndef_read_message(ao_spy(), s_got, sizeof(s_got), WIN_MS));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_DENIED, kode_sys_nfc_ndef_read(ao_spy(), WIN_MS),
+                                  "the NDEF reads share one door");
+    tag_window_opens();
+    tag_turns_up();
+    a = (const kode_sys_nfc_ndef_answer_t *)ask_take(NFC_NDEF_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_OK, a->rc);
+    TEST_ASSERT_TRUE(a->have_tag);
+    TEST_ASSERT_EQUAL_UINT(sizeof(msg), a->len);
+    TEST_ASSERT_EQUAL_UINT8(0U, (uint8_t)a->text[0]);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(msg, s_got, sizeof(msg));
+    ao_spy_release();
+
+    /* One byte less of room: refused, and the buffer is left as it was. */
+    (void)memset(s_got, 0xA5, sizeof(s_got));
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+        kode_sys_nfc_ndef_read_message(ao_spy(), s_got, sizeof(s_got) - 1U, WIN_MS));
+    tag_window_opens();
+    tag_turns_up();
+    a = (const kode_sys_nfc_ndef_answer_t *)ask_take(NFC_NDEF_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_SYS_NFC_NDEF_TOO_LONG, a->rc);
+    TEST_ASSERT_EQUAL_UINT(0U, a->len);
+    TEST_ASSERT_EACH_EQUAL_UINT8(0xA5U, s_got, sizeof(s_got));
+    s_t2t_image = NULL;
+    ask_down();
+}
+
+TEST_CASE("a message read that finds no tag answers KODE_TIMEOUT, and one badly asked is refused",
+          "[nfc_ao][ask]")
+{
+    static uint8_t                    s_got[32];
+    const kode_sys_nfc_ndef_answer_t *a;
+
+    ask_up();
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_nfc_ndef_read_message(ao_spy(), NULL, sizeof(s_got), WIN_MS));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_nfc_ndef_read_message(ao_spy(), s_got, 0U, WIN_MS));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_nfc_ndef_read_message(ao_spy(), s_got, sizeof(s_got), 0U));
+    TEST_ASSERT_EQUAL_UINT32(0U, (uint32_t)uxQueueMessagesWaiting(AO_Nfc->eQueue));
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_nfc_ndef_read_message(ao_spy(), s_got, sizeof(s_got), WIN_MS));
+    tag_window_opens();
+    tag_window_closes_empty();
+    a = (const kode_sys_nfc_ndef_answer_t *)ask_take(NFC_NDEF_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_TIMEOUT, a->rc);
+    TEST_ASSERT_FALSE(a->have_tag);
+    ask_down();
+}
+
+TEST_CASE("kode_block_nfc_ndef_message gives the message whole", "[nfc_ao]")
+{
+    static uint8_t s_got[KODE_SYS_NFC_MESSAGE_MAX];
+    uint8_t        msg[300];
+    size_t         n = 0U;
+
+    nfc_up();
+    counting_message(msg, sizeof(msg));
+    t2t_long_message(msg, sizeof(msg));
+    s_t2t_image = s_t2t_long;
+    fake_sem_wait_hook(&nfc_t2t_arrives_while_asleep);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_nfc_ndef_message(s_got, sizeof(s_got), &n, WIN_MS));
+    TEST_ASSERT_EQUAL_UINT(sizeof(msg), n);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(msg, s_got, sizeof(msg));
+
+    n = 77U;
+    nfc_up();
+    fake_sem_wait_hook(&nfc_t2t_arrives_while_asleep);
+    TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, kode_block_nfc_ndef_message(s_got, 299U, &n, WIN_MS));
+    TEST_ASSERT_EQUAL_UINT(77U, n);
+    s_t2t_image = NULL;
+
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_block_nfc_ndef_message(NULL, 10U, &n, WIN_MS));
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_block_nfc_ndef_message(s_got, 0U, &n, WIN_MS));
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_block_nfc_ndef_message(s_got, 10U, NULL, WIN_MS));
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_block_nfc_ndef_message(s_got, 10U, &n, 0U));
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("kode_sys_nfc_record gives each record of a message", "[nfc_ao]")
+{
+    const uint8_t         msg[] = { 0x91U, 1U, 5U, 'U', 4U, 'a', '.', 'i', 'o',
+                                    0x11U, 1U, 5U, 'T', 2U, 'e', 'n', 'h', 'i',
+                                    0x52U, 3U, 2U, 'a', '/', 'b', 7U, 8U };
+    kode_sys_nfc_record_t r;
+    uint32_t              pos = 0U;
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_nfc_record(msg, sizeof(msg), &pos, &r));
+    TEST_ASSERT_EQUAL_UINT8(KODE_SYS_NFC_RECORD_URI, r.kind);
+    TEST_ASSERT_EQUAL_STRING("https://", r.prefix);
+    TEST_ASSERT_EQUAL_UINT32(4U, r.len);
+    TEST_ASSERT_EQUAL_MEMORY("a.io", r.data, 4U);
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_nfc_record(msg, sizeof(msg), &pos, &r));
+    TEST_ASSERT_EQUAL_UINT8(KODE_SYS_NFC_RECORD_TEXT, r.kind);
+    TEST_ASSERT_EQUAL_MEMORY("hi", r.data, 2U);
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_nfc_record(msg, sizeof(msg), &pos, &r));
+    TEST_ASSERT_EQUAL_UINT8(KODE_SYS_NFC_RECORD_OTHER, r.kind);
+    TEST_ASSERT_EQUAL_UINT8(2U, r.tnf);
+    TEST_ASSERT_EQUAL_UINT32(3U, r.type_len);
+    TEST_ASSERT_EQUAL_MEMORY("a/b", r.type, 3U);
+    TEST_ASSERT_EQUAL_UINT32(2U, r.len);
+    TEST_ASSERT_EQUAL_UINT8(7U, r.data[0]);
+
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_sys_nfc_record(msg, sizeof(msg), &pos, &r));
+    TEST_ASSERT_EQUAL_UINT32(sizeof(msg), pos);
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_nfc_record(NULL, 4U, &pos, &r));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_nfc_record(msg, 4U, NULL, &r));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_nfc_record(msg, 4U, &pos, NULL));
+}
+
 /** @brief The card the driver was last asked to present. */
 static knfc_emu_card_t s_emu_seen;
 
@@ -1396,6 +1542,13 @@ static kode_status_t emu_start_records(const knfc_emu_card_t *card, int calls)
     (void)calls;
     s_emu_seen = *card;
     return KODE_OK;
+}
+
+/** @brief The same, from a driver that then refuses. */
+static kode_status_t emu_start_records_refuses(const knfc_emu_card_t *card, int calls)
+{
+    (void)emu_start_records(card, calls);
+    return KODE_ERROR;
 }
 
 TEST_CASE("kode_sys_nfc_emulate_start presents a copy of the card and _stop answers the READs served",
@@ -1441,6 +1594,65 @@ TEST_CASE("kode_sys_nfc_emulate_start presents a copy of the card and _stop answ
     TEST_ASSERT_EQUAL_UINT(3U, a->reads);
     TEST_ASSERT_FALSE(kode_sys_nfc_is_emulating());
     TEST_ASSERT_EQUAL_UINT(0U, qf_support_tick(AO_Nfc, 30U));
+    ask_down();
+}
+
+TEST_CASE("the longest ready-made message reaches the driver, and its copy is given back",
+          "[nfc_ao][ask]")
+{
+    kode_sys_nfc_card_t              card;
+    const unsigned                   held = fake_psram_alloc_count() - fake_psram_free_count();
+    const kode_sys_nfc_emu_answer_t *a;
+
+    ask_up();
+    (void)memset(&card, 0, sizeof(card));
+    (void)memset(card.raw, 0x55, sizeof(card.raw));
+    card.raw[490] = 0x66U;
+    card.raw_len  = 491U;
+    TEST_ASSERT_EQUAL_UINT(491U, sizeof(card.raw));
+
+    /* A driver that refuses, so nothing is left playing. */
+    kdrv_st25r3916_emulate_start_StubWithCallback(&emu_start_records_refuses);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_nfc_emulate_start(ao_spy(), &card));
+    (void)memset(&card, 0, sizeof(card));
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    a = (const kode_sys_nfc_emu_answer_t *)ask_take(NFC_EMU_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_ERROR, a->rc);
+    TEST_ASSERT_EQUAL_UINT16(491U, s_emu_seen.raw_len);
+    TEST_ASSERT_EQUAL_HEX8(0x55U, s_emu_seen.raw[0]);
+    TEST_ASSERT_EQUAL_HEX8(0x66U, s_emu_seen.raw[490]);
+    TEST_ASSERT_EQUAL_UINT(held, fake_psram_alloc_count() - fake_psram_free_count());
+    ask_down();
+}
+
+TEST_CASE("an emulation start the queue or the memory refuses leaves no copy behind", "[nfc_ao][ask]")
+{
+    kode_sys_nfc_card_t card;
+    knfc_emu_card_t     own;
+    const unsigned      held = fake_psram_alloc_count() - fake_psram_free_count();
+    uint32_t            rc   = RC_UNWRITTEN;
+    const QEvt         *e;
+
+    ask_up();
+    (void)memset(&card, 0, sizeof(card));
+    (void)memset(&own, 0, sizeof(own));
+    fake_psram_refuse(1U);
+    TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, kode_sys_nfc_emulate_start(ao_spy(), &card));
+    TEST_ASSERT_EQUAL_UINT32(0U, (uint32_t)uxQueueMessagesWaiting(AO_Nfc->eQueue));
+
+    fake_psram_refuse(1U);
+    nfc_emulate_request(&own, &rc, khal_sem_create(), 9U, &s_ack, NULL);
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_NO_RESOURCES, rc);
+    TEST_ASSERT_EQUAL_UINT32(9U, s_ack);
+    TEST_ASSERT_EQUAL_UINT32(0U, (uint32_t)uxQueueMessagesWaiting(AO_Nfc->eQueue));
+
+    TEST_ASSERT_TRUE_MESSAGE(qf_support_queue_stuff(AO_Nfc, &s_nfc_filler), "the queue never filled");
+    TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, kode_sys_nfc_emulate_start(ao_spy(), &card));
+    TEST_ASSERT_EQUAL_UINT(held, fake_psram_alloc_count() - fake_psram_free_count());
+    while ( xQueueReceive(AO_Nfc->eQueue, &e, 0U) == pdTRUE )
+    {
+        QF_gc(e);
+    }
     ask_down();
 }
 

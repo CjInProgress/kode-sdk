@@ -144,8 +144,9 @@ _Static_assert(sizeof(NfcTagEvt) <= KQP_BLOCK_MEDIUM,
                "NfcTagEvt must fit the medium pool");
 _Static_assert(sizeof(NfcReadEvt) <= KQP_BLOCK_MEDIUM,
                "NfcReadEvt must fit the medium pool");
-_Static_assert(sizeof(NfcNdefEvt) <= KQP_BLOCK_MEDIUM,
-               "NfcNdefEvt must fit the medium pool");
+/* The request carries an ask's text by value, KQP_NFC_TEXT_MAX of it. */
+_Static_assert(sizeof(NfcNdefEvt) <= KQP_BLOCK_LARGE,
+               "NfcNdefEvt must fit the large pool");
 _Static_assert(sizeof(NfcInfoEvt) <= KQP_BLOCK_MEDIUM,
                "NfcInfoEvt must fit the medium pool");
 /* The console's answer carries KQP_NFC_TEXT_MAX of message on top of the
@@ -507,9 +508,9 @@ _Static_assert(sizeof(NfcReadRspEvt) <= KQP_BLOCK_MEDIUM,
                "NfcReadRspEvt must fit the medium pool");
 _Static_assert(sizeof(RfidEmuRspEvt) <= KQP_BLOCK_SMALL,
                "RfidEmuRspEvt must fit the small pool");
-/* An emulation request carries its card by value, which puts it in the large tier. */
-_Static_assert(sizeof(NfcEmuReqEvt) <= KQP_BLOCK_LARGE,
-               "NfcEmuReqEvt must not reach the jumbo pool");
+/* An emulation request names its card, a block of its own. */
+_Static_assert(sizeof(NfcEmuReqEvt) <= KQP_BLOCK_MEDIUM,
+               "NfcEmuReqEvt must fit the medium pool");
 _Static_assert(sizeof(RfidWriteReqEvt) <= KQP_BLOCK_MEDIUM,
                "RfidWriteReqEvt must fit the medium pool");
 _Static_assert(sizeof(IrInfoReqEvt) <= KQP_BLOCK_LARGE,

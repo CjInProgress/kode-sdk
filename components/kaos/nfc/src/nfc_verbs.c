@@ -9,6 +9,7 @@
 
 #include "kaos.h"
 #include "kdrv_st25r3916.h"
+#include "khal_system.h"
 #include "knfc_tag.h"
 #include "kode_log.h"
 #include "kqp.h"
@@ -170,9 +171,69 @@ static void h_nfc_field(const kverb_t *c, const karg_val_t *v)
     nfc_field_request(NULL, NULL, NULL, v[0].u, 0U, NULL, AO_Console);
 }
 
-/* The card lent to AO_Nfc to present. Static so it outlives the post: the
- * driver copies it during the AO step that answers `nfc_emulate`. */
-static knfc_emu_card_t s_nfc_emu;
+/**
+ * @brief Fill @p card from `nfc_emulate`'s keys; a refusal is answered here.
+ * @param v    The parsed keys: uid, atqa, sak, uri, text.
+ * @param card Out: the card.
+ * @return false when the command was answered `>err`.
+ */
+static bool emu_card_fill(const karg_val_t *v, knfc_emu_card_t *card)
+{
+    bool has_uri  = v[3].present;
+    bool has_text = v[4].present;
+
+    (void)memset(card, 0, sizeof(*card));
+    if ( v[0].present )
+    {
+        uint8_t n = console_hex_bytes(v[0].s, card->uid, KNFC_UID_MAX);
+        if ( (NFC_V_UID_SINGLE != n) && (NFC_V_UID_DOUBLE != n) )
+        {
+            console_reply(">err code=2 msg=\"uid= must be 4 or 7 hex bytes\"");
+            return false;
+        }
+        card->uid_len = n;
+    }
+    if ( v[1].present )
+    {
+        uint8_t a[NFC_V_ATQA_BYTES];
+        if ( console_hex_bytes(v[1].s, a, NFC_V_ATQA_BYTES) != NFC_V_ATQA_BYTES )
+        {
+            console_reply(">err code=2 msg=\"atqa= must be two hex bytes\"");
+            return false;
+        }
+        card->atqa = (uint16_t)(((uint16_t)a[0] << NFC_V_BYTE_BITS) | (uint16_t)a[1]);
+    }
+    if ( v[2].present )
+    {
+        uint8_t sk;
+        if ( console_hex_bytes(v[2].s, &sk, NFC_V_SAK_BYTES) != NFC_V_SAK_BYTES )
+        {
+            console_reply(">err code=2 msg=\"sak= must be one hex byte\"");
+            return false;
+        }
+        card->sak = sk;
+    }
+    if ( has_uri && has_text )
+    {
+        console_reply(">err code=2 msg=\"say uri= or text=, not both\"");
+        return false;
+    }
+    if ( has_uri )
+    {
+        card->uri = true;
+        (void)snprintf(card->ndef, sizeof(card->ndef), "%s", v[3].s);
+    }
+    if ( has_text )
+    {
+        (void)snprintf(card->ndef, sizeof(card->ndef), "%s", v[4].s);
+    }
+    if ( !v[0].present && !has_uri && !has_text )
+    {
+        console_reply(">err code=2 msg=\"give uid=, uri= or text=\"");
+        return false;
+    }
+    return true;
+}
 
 /**
  * @brief nfc_emulate [uid=] [atqa=] [sak=] [uri= | text=]: present a card.
@@ -183,69 +244,22 @@ static knfc_emu_card_t s_nfc_emu;
  */
 static void h_nfc_emulate(const kverb_t *c, const karg_val_t *v)
 {
-    (void)memset(&s_nfc_emu, 0, sizeof(s_nfc_emu));
+    /* cppcheck-suppress misra-c2012-11.5 ; khal_alloc_psram() answers void *: PSRAM is taken by name (rule 8) */
+    knfc_emu_card_t * const card = (knfc_emu_card_t *)khal_alloc_psram(sizeof(uint32_t),
+                                                                       sizeof(knfc_emu_card_t));
 
-    if ( v[0].present )
+    if ( NULL == card )
     {
-        uint8_t n = console_hex_bytes(v[0].s, s_nfc_emu.uid, KNFC_UID_MAX);
-        if ( (NFC_V_UID_SINGLE != n) && (NFC_V_UID_DOUBLE != n) )
-        {
-            console_reply(">err code=2 msg=\"uid= must be 4 or 7 hex bytes\"");
-            return;
-        }
-        s_nfc_emu.uid_len = n;
-    }
-    if ( v[1].present )
-    {
-        uint8_t a[NFC_V_ATQA_BYTES];
-        if ( console_hex_bytes(v[1].s, a, NFC_V_ATQA_BYTES) != NFC_V_ATQA_BYTES )
-        {
-            console_reply(">err code=2 msg=\"atqa= must be two hex bytes\"");
-            return;
-        }
-        s_nfc_emu.atqa = (uint16_t)(((uint16_t)a[0] << NFC_V_BYTE_BITS) | (uint16_t)a[1]);
-    }
-    if ( v[2].present )
-    {
-        uint8_t sk;
-        if ( console_hex_bytes(v[2].s, &sk, NFC_V_SAK_BYTES) != NFC_V_SAK_BYTES )
-        {
-            console_reply(">err code=2 msg=\"sak= must be one hex byte\"");
-            return;
-        }
-        s_nfc_emu.sak = sk;
-    }
-
-    bool has_uri  = v[3].present;
-    bool has_text = v[4].present;
-    if ( has_uri && has_text )
-    {
-        console_reply(">err code=2 msg=\"say uri= or text=, not both\"");
+        console_reply(">err code=4 msg=busy");
         return;
     }
-    if ( has_uri )
+    if ( emu_card_fill(v, card) )
     {
-        s_nfc_emu.uri = true;
-        (void)snprintf(s_nfc_emu.ndef, sizeof(s_nfc_emu.ndef), "%s", v[3].s);
+        console_begin(c->verb);
+        s_nfc_kind = NFC_V_EMU;
+        nfc_emulate_request(card, NULL, NULL, 0U, NULL, AO_Console);
     }
-    else if ( has_text )
-    {
-        (void)snprintf(s_nfc_emu.ndef, sizeof(s_nfc_emu.ndef), "%s", v[4].s);
-    }
-    else
-    {
-        s_nfc_emu.ndef[0] = '\0';
-    }
-
-    if ( !v[0].present && !has_uri && !has_text )
-    {
-        console_reply(">err code=2 msg=\"give uid=, uri= or text=\"");
-        return;
-    }
-
-    console_begin(c->verb);
-    s_nfc_kind = NFC_V_EMU;
-    nfc_emulate_request(&s_nfc_emu, NULL, NULL, 0U, NULL, AO_Console);
+    khal_free(card);
 }
 
 /**

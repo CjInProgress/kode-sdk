@@ -23,17 +23,16 @@ extern "C" {
  * an event, so the two must agree. It is kept here as well because a driver
  * cannot reach into kqp.
  */
-#define KNFC_EMU_NDEF_MAX  96U
+#define KNFC_EMU_NDEF_MAX  255U
 
 /**
  * @brief The longest ready-made NDEF message an emulated card carries.
  *
- * The Type-2 image's NDEF area is 144 bytes, and the message's TLV takes a
- * tag, a one-byte length and a terminator, which leaves 141. 140 keeps one
- * byte of margin and stays below the 255 where the TLV length grows to three
- * bytes. knfc_emu_img.h holds it to the area with a _Static_assert.
+ * What an NTAG215 holds: an area of 496 bytes, less the message's TLV header
+ * with its three-byte length and the terminator. knfc_emu_img.h holds it to
+ * the area with a _Static_assert.
  */
-#define KNFC_EMU_RAW_MAX   140U
+#define KNFC_EMU_RAW_MAX   491U
 
 /**
  * @brief The identity, and optional NDEF content, to present as an NFC-A card.
@@ -67,7 +66,7 @@ typedef struct {
     uint8_t  sak;                 /**< SEL_RES to clone.                     */
     bool     uri;                 /**< @c ndef is a URI rather than text.    */
     char     ndef[KNFC_EMU_NDEF_MAX + 1U]; /**< The message; "" for default. */
-    uint8_t  raw_len;                  /**< Bytes of @c raw; 0 = not used.    */
+    uint16_t raw_len;                  /**< Bytes of @c raw; 0 = not used.    */
     uint8_t  raw[KNFC_EMU_RAW_MAX];    /**< A ready-made NDEF message, without
                                          *   its TLV.                           */
 } knfc_emu_card_t;

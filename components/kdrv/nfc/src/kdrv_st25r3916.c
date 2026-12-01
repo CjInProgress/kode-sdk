@@ -1488,12 +1488,6 @@ kode_status_t kdrv_st25r3916_reselect(void)
 #define KDRV_ST25_EMU_PT_MOD     0x0EU
 /** @brief The listen rx buffer; NFC-A frames here are short. */
 #define KDRV_ST25_EMU_RX         256U
-/** @brief Type-2 READ command. */
-#define KDRV_ST25_T2T_CMD_READ   0x30U
-/** @brief Type-2 FAST_READ command. */
-#define KDRV_ST25_T2T_CMD_FREAD  0x3AU
-/** @brief Type-2 HALT command, first byte. */
-#define KDRV_ST25_T2T_CMD_HALT   0x50U
 
 static volatile bool     s_emu_run;    /**< The worker loop's switch.         */
 static TaskHandle_t      s_emu_task;
@@ -1542,12 +1536,11 @@ static void emu_relisten(void)
 /**
  * @brief Answer the reader after it selected us, until it leaves or halts.
  *
- * The first command is already in @c s_emu_rx (@c s_emu_rx_len in bits). Only
- * READ, FAST_READ and HALT are served; anything else drops back to listen,
- * which is enough for a phone reading a Type-2 tag. FWT_NONE waits for the next
- * command indefinitely so the reader's presence-check gap does not tear the
- * session down; the worker's stop flag is checked between frames so a stop
- * still lands when the reader pauses.
+ * The first command is already in @c s_emu_rx (@c s_emu_rx_len in bits).
+ * knfc_emu_answer() decides; a command it does not serve drops back to listen.
+ * FWT_NONE waits for the next command indefinitely so the reader's
+ * presence-check gap does not tear the session down; the worker's stop flag is
+ * checked between frames so a stop still lands when the reader pauses.
  */
 static void emu_service(void)
 {
@@ -1569,70 +1562,31 @@ static void emu_service(void)
             return;
         }
 
-        uint8_t  resp[KNFC_EMU_T2T_BYTES];
-        uint16_t rlen = 0U;
-        uint8_t  cmd  = s_emu_rx[0];
+        knfc_emu_reply_t     reply;
+        const knfc_emu_act_t act = knfc_emu_answer(&s_emu_img, s_emu_rx, n, &reply);
 
-        if ( KDRV_ST25_T2T_CMD_READ == cmd )
-        {
-            if ( 2U > n )
-            {
-                emu_relisten();
-                return;
-            }
-            taskENTER_CRITICAL(&s_emu_mux);
-            s_emu_stat.reads += 1U;
-            taskEXIT_CRITICAL(&s_emu_mux);
-            for ( uint8_t i = 0U; 4U > i; i++ )
-            {
-                uint16_t pg = (uint16_t)(((uint16_t)s_emu_rx[1] + i)
-                                         % KNFC_EMU_T2T_PAGES);
-                (void)memcpy(&resp[i * 4U], &s_emu_img.t2t[pg * 4U], 4U);
-            }
-            rlen = 16U;
-        }
-        else if ( KDRV_ST25_T2T_CMD_FREAD == cmd )
-        {
-            if ( 3U > n )
-            {
-                emu_relisten();
-                return;
-            }
-            uint8_t st = s_emu_rx[1];
-            uint8_t en = s_emu_rx[2];
-            if ( (uint8_t)KNFC_EMU_T2T_PAGES <= en )
-            {
-                en = (uint8_t)(KNFC_EMU_T2T_PAGES - 1U);
-            }
-            if ( en < st )
-            {
-                emu_relisten();
-                return;
-            }
-            taskENTER_CRITICAL(&s_emu_mux);
-            s_emu_stat.reads += 1U;
-            taskEXIT_CRITICAL(&s_emu_mux);
-            for ( uint8_t p = st; p <= en; p++ )
-            {
-                (void)memcpy(&resp[(p - st) * 4U], &s_emu_img.t2t[p * 4U], 4U);
-            }
-            rlen = (uint16_t)(((uint16_t)(en - st) + 1U) * 4U);
-        }
-        else if ( KDRV_ST25_T2T_CMD_HALT == cmd )
+        if ( KNFC_EMU_HALT == act )
         {
             (void)rfalListenSleepStart(RFAL_LM_STATE_SLEEP_A, s_emu_rx,
                      (uint16_t)rfalConvBytesToBits(sizeof(s_emu_rx)),
                      &s_emu_rx_len);
             return;
         }
-        else
+        if ( KNFC_EMU_ANSWER != act )
         {
             emu_relisten();
             return;
         }
+        if ( reply.read )
+        {
+            taskENTER_CRITICAL(&s_emu_mux);
+            s_emu_stat.reads += 1U;
+            taskEXIT_CRITICAL(&s_emu_mux);
+        }
 
         uint16_t   got = 0U;
-        ReturnCode rc  = rfalTransceiveBlockingTxRx(resp, rlen, s_emu_rx,
+        /* cppcheck-suppress misra-c2012-11.8 ; RFAL only reads what it transmits, and takes it without const */
+        ReturnCode rc  = rfalTransceiveBlockingTxRx((uint8_t *)reply.data, reply.len, s_emu_rx,
                              (uint16_t)sizeof(s_emu_rx), &got,
                              (uint32_t)RFAL_TXRX_FLAGS_DEFAULT, RFAL_FWT_NONE);
         if ( RFAL_ERR_NONE != rc )
@@ -1737,8 +1691,8 @@ kode_status_t kdrv_st25r3916_emulate_start(const knfc_emu_card_t *card)
         return KODE_DENIED;
     }
 
-    knfc_emu_image_t img;
-    kode_status_t    brc = knfc_emu_image_build(card, &img);
+    /* Built in place: nothing is served from it while no window is up. */
+    kode_status_t brc = knfc_emu_image_build(card, &s_emu_img);
     if ( KODE_OK != brc )
     {
         return brc;
@@ -1762,9 +1716,8 @@ kode_status_t kdrv_st25r3916_emulate_start(const knfc_emu_card_t *card)
     (void)rfalListenStop();
     (void)rfalFieldOff();
 
-    s_emu_img = img;
     (void)memset(&s_emu_conf, 0, sizeof(s_emu_conf));
-    if ( 4U == img.nfcid_len )
+    if ( 4U == s_emu_img.nfcid_len )
     {
         s_emu_conf.nfcidLen = RFAL_LM_NFCID_LEN_04;
     }
@@ -1773,10 +1726,10 @@ kode_status_t kdrv_st25r3916_emulate_start(const knfc_emu_card_t *card)
         /* The image presents 4 or 7 bytes. */
         s_emu_conf.nfcidLen = RFAL_LM_NFCID_LEN_07;
     }
-    (void)memcpy(s_emu_conf.nfcid, img.nfcid, img.nfcid_len);
-    s_emu_conf.SENS_RES[0] = img.sens_res[0];
-    s_emu_conf.SENS_RES[1] = img.sens_res[1];
-    s_emu_conf.SEL_RES     = img.sak;
+    (void)memcpy(s_emu_conf.nfcid, s_emu_img.nfcid, s_emu_img.nfcid_len);
+    s_emu_conf.SENS_RES[0] = s_emu_img.sens_res[0];
+    s_emu_conf.SENS_RES[1] = s_emu_img.sens_res[1];
+    s_emu_conf.SEL_RES     = s_emu_img.sak;
 
     taskENTER_CRITICAL(&s_emu_mux);
     (void)memset(&s_emu_stat, 0, sizeof(s_emu_stat));
@@ -1811,8 +1764,8 @@ kode_status_t kdrv_st25r3916_emulate_start(const knfc_emu_card_t *card)
     }
 
     KLOG_N(TAG, "emulating: nfcid %u B, ATQA 0x%02X%02X, SAK 0x%02X",
-           (unsigned)img.nfcid_len, (unsigned)img.sens_res[1],
-           (unsigned)img.sens_res[0], (unsigned)img.sak);
+           (unsigned)s_emu_img.nfcid_len, (unsigned)s_emu_img.sens_res[1],
+           (unsigned)s_emu_img.sens_res[0], (unsigned)s_emu_img.sak);
     return KODE_OK;
 }
 
