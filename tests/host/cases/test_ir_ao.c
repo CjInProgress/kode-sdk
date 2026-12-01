@@ -367,6 +367,66 @@ TEST_CASE("a frame that is not NEC is still published, undecoded", "[ir_ao]")
     Mockkdrv_ir_Destroy();
 }
 
+/* A spike on the receiver's line reaches the driver as a capture of one mark of
+ * some 60 us. No remote's mark is that short, so it is not a frame: nobody is
+ * told, the receiver listens again, and whoever waits for a frame keeps
+ * waiting. */
+TEST_CASE("a capture with no mark long enough for a remote is dropped, and the wait goes on",
+          "[ir_ao]")
+{
+    kdrv_ir_symbol_t spike = { 0U, 0U };
+    kdrv_ir_symbol_t sym[KNEC_SYMBOLS];
+    IrSymbol         out[KNEC_SYMBOLS];
+    size_t           got = 0U;
+
+    ir_up_once();
+    spike.mark_us = (uint16_t)(KDRV_IR_MARK_MIN_US - 1U);
+    a_frame(sym);
+    (void)memset(out, 0, sizeof(out));
+    fake_sem_reset();
+
+    expect_capture_arm();
+    ir_capture_request(out, KNEC_SYMBOLS, &got, khal_sem_create(), HOLD_MS,
+                       0U, NULL);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Ir, 4U));
+    run_job();
+
+    deliver(&spike, 1U);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, ao_spy_count(), "a spike was published as a frame");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, fake_sem_signals(), "a spike answered the capture request");
+
+    deliver(sym, KNEC_SYMBOLS);
+    TEST_ASSERT_EQUAL_UINT(KNEC_SYMBOLS, got);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, fake_sem_signals(),
+                                   "the requester is woken by the frame, once");
+    ao_spy_drain();
+
+    Mockkdrv_ir_Verify();
+    Mockkdrv_ir_Destroy();
+}
+
+TEST_CASE("a capture with one mark of the shortest length a remote sends is a frame",
+          "[ir_ao]")
+{
+    kdrv_ir_symbol_t sym[2] = { { 0U, 0U }, { 0U, 0U } };
+
+    ir_up_once();
+    sym[0].mark_us  = (uint16_t)(KDRV_IR_MARK_MIN_US - 1U);
+    sym[0].space_us = 900U;
+    sym[1].mark_us  = (uint16_t)KDRV_IR_MARK_MIN_US;
+
+    deliver(sym, 2U);
+
+    const IrRxEvt *rx = (const IrRxEvt *)ao_spy_take();
+    TEST_ASSERT_NOT_NULL(rx);
+    TEST_ASSERT_EQUAL_INT(IR_RX_SIG, rx->super.sig);
+    TEST_ASSERT_EQUAL_UINT16(2U, rx->symbols);
+    ao_spy_drain();
+
+    Mockkdrv_ir_Verify();
+    Mockkdrv_ir_Destroy();
+}
+
 /* A readiness event can outlive its own capture: kdrv_ir_rx_present() - which
  * the production row calls - disables the receive channel while it drives the
  * pin and arms it again afterwards, losing whatever was in flight. The

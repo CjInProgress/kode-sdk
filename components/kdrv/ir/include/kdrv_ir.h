@@ -42,6 +42,11 @@ extern "C" {
 /** @brief Most symbols one capture may hold; longer captures are truncated. */
 #define KDRV_IR_RX_MAX_SYMBOLS    256U
 
+/** @brief A mark shorter than this, in microseconds, is no remote's: under four
+ *         periods of the 38 kHz carrier. A capture with no mark this long is a
+ *         spike on the receiver's line, not a frame. */
+#define KDRV_IR_MARK_MIN_US       100U
+
 /** @brief How long esp-hosted waits for the C5's answer to one RPC: its
  *         DEFAULT_RPC_RSP_TIMEOUT, 5 s (rpc_slave_if.h:61). Every call that
  *         is a request over the link - a frame, an arm, the request of a line
