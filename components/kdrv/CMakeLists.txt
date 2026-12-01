@@ -164,6 +164,8 @@ if(CONFIG_KODEOS_RADIO)
     list(APPEND srcs "radio/src/kdrv_radio_rpc.c")
     # The handover note's layout and the rule that reads it, pure C.
     list(APPEND srcs "radio/src/kdrv_radio_note.c")
+    # Which C5 an image is for, read from its bytes, pure C.
+    list(APPEND srcs "radio/src/kdrv_c5img.c")
     # The sleep sentinel: the rules (pure C) and the calls that carry them out.
     if(CONFIG_KODE_LOWPOWER)
         list(APPEND srcs "radio/src/kdrv_radio_sleep_policy.c")

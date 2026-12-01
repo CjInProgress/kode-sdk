@@ -39,6 +39,7 @@ set(SOURCES_UNDER_TEST
     "${SDK_DIR}/components/kdrv/radio/src/kdrv_ble_own.c"
     "${SDK_DIR}/components/kdrv/radio/src/kdrv_ble_hid.c"
     "${SDK_DIR}/components/kdrv/radio/src/kdrv_radio_note.c"
+    "${SDK_DIR}/components/kdrv/radio/src/kdrv_c5img.c"
     "${SDK_DIR}/components/kdrv/radio/src/kdrv_radio_sleep_policy.c"
     "${SDK_DIR}/components/kdrv/storage/src/kdrv_storage.c"
     "${SDK_DIR}/components/kdrv/storage/src/kdrv_sd.c"

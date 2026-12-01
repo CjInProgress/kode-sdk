@@ -306,4 +306,20 @@ _Static_assert((sizeof(kode_sniff_batch_t)
                 + (KODE_SNIFF_BATCH_MAX * sizeof(kode_sniff_rec_t))) <= KODE_MAX_PAYLOAD,
                "a full kode_sniff_batch_t fits KODE_MAX_PAYLOAD");
 
+/* ---- The image's mark ----------------------------------------------------- */
+#define KODE_MARK_OFF       0x120U      /**< Where an image holds its kode_mark_t: after IDF's descriptor. */
+#define KODE_MARK_MAGIC     0x4D35434BUL /**< "KC5M".                        */
+#define KODE_MARK_VERSION   1U          /**< Of kode_mark_t.                 */
+#define KODE_MARK_F_CLOSED  0x01U       /**< Built closed: an open C5 does not boot it. */
+
+/** @brief What an image of kode_c5 says of itself, for whoever is about to write it into a C5. */
+typedef struct __attribute__((packed)) {
+    uint32_t magic;     /**< KODE_MARK_MAGIC.                                  */
+    uint8_t  version;   /**< KODE_MARK_VERSION.                                */
+    uint8_t  flags;     /**< KODE_MARK_F_*.                                    */
+    uint16_t reserved;  /**< 0.                                                */
+    uint32_t table_off; /**< Where in the flash it reads the partition table.  */
+} kode_mark_t;
+_Static_assert(sizeof(kode_mark_t) == 12U, "kode_mark_t layout");
+
 #endif /* KODE_WIRE_H_ */

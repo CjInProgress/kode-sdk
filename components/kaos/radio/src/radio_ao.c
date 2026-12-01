@@ -504,6 +504,7 @@ typedef struct {
      * asynchronous, so the decoder never has to pause mid-inflate. Freed as
      * soon as the push finishes. */
     kfw_buf_ctx_t kbuf;
+    uint8_t      *kbuf_lent;  /**< One given up while a job reads it; freed with the job. */
     uint32_t      push_off;   /**< How far through kbuf the push has got. */
     /* The C5 has an OTA session open. Most failures happen while decoding,
      * before the C5 is asked for anything, and aborting a session it never
@@ -5473,11 +5474,17 @@ static bool radio_begin_connect(Radio * const me)
  */
 static bool radio_c5_begin(Radio * const me)
 {
+    kdrv_radio_req_t req;
+
     me->busy = false;
     KLOG_N(TAG, "sending %luKB to the C5 (do not power the board "
                 "off until this finishes)",
            (unsigned long)(me->kbuf.fill / 1024U));
-    if ( !radio_submit(me, KDRV_RADIO_JOB_C5_BEGIN) )
+    (void)memset(&req, 0, sizeof(req));
+    req.type = KDRV_RADIO_JOB_C5_BEGIN;
+    req.data = me->kbuf.buf;
+    req.len  = me->kbuf.fill;
+    if ( !radio_submit_req(me, &req) )
     {
         c5_release(me);
         ota_fail(me, "the worker refused to open the session");
@@ -5985,6 +5992,8 @@ static bool radio_outcome(Radio * const me, QEvt const * const e)
             me->winflight = false;
             me->wreplied  = false;
             me->wdrop     = false;
+            khal_free(me->kbuf_lent);
+            me->kbuf_lent = NULL;
 #if CONFIG_KODEOS_BLE
             /* What the app notified while the job ran waits for this. */
             kdrv_ble_app_kick();
@@ -9652,10 +9661,10 @@ static QState inst_data(Radio * const me, RecvDataEvt const *d)
         inst_fail(me);
         return Q_HANDLED();
     }
-    if ( !kdrv_radio_image_header_ok(me->kbuf.buf, me->kbuf.fill) )
+    if ( !kdrv_radio_image_ok(me->kbuf.buf, me->kbuf.fill) )
     {
-        KLOG_E(TAG, "install dst=c5 failed: that is not an ESP32-C5 firmware "
-                    "image; the C5 was not touched");
+        KLOG_E(TAG, "install dst=c5 failed: the C5 cannot be given that image; "
+                    "the C5 was not touched");
         inst_fail(me);
         return Q_HANDLED();
     }
@@ -14890,13 +14899,33 @@ static kode_status_t c5_reserve(void *ctx, uint32_t img_len, const char *name)
     return KODE_OK;
 }
 
-/** @brief Give the staging buffer back. Safe more than once. */
+/** @brief Is the worker inside a job that reads the staging buffer? */
+static bool c5_image_lent(Radio const * const me)
+{
+    return me->winflight && (NULL != me->jobs)
+           && ((KDRV_RADIO_JOB_C5_BEGIN == me->jobs->wreq.type)
+               || (KDRV_RADIO_JOB_C5_WRITE == me->jobs->wreq.type));
+}
+
+/**
+ * @brief Give the staging buffer back. Safe more than once.
+ *
+ * A job that reads it may outlive the update, when the link is lost under it
+ * or its guard fires: the buffer is then given back with the job.
+ */
 static void c5_release(Radio * const me)
 {
     kfw_abort_owned(&me->kbuf);   /* AppMgr may hold the decoder */
     if ( NULL != me->kbuf.buf )
     {
-        khal_free(me->kbuf.buf);
+        if ( c5_image_lent(me) )
+        {
+            me->kbuf_lent = me->kbuf.buf;
+        }
+        else
+        {
+            khal_free(me->kbuf.buf);
+        }
         me->kbuf.buf = NULL;
     }
     me->kbuf.cap  = 0U;
@@ -15080,10 +15109,11 @@ static QState Radio_updating(Radio * const me, QEvt const * const e)
                     status = Q_TRAN(&Radio_up);
                     break;
                 }
-                if ( !kdrv_radio_image_header_ok(me->kbuf.buf, me->kbuf.fill) )
+                if ( !kdrv_radio_image_ok(me->kbuf.buf, me->kbuf.fill) )
                 {
                     c5_release(me);
-                    ota_fail(me, "that is not an ESP firmware image");
+                    ota_fail(me, "the C5 cannot be given that image; the C5 "
+                                 "was not touched");
                     status = Q_TRAN(&Radio_up);
                     break;
                 }
@@ -15135,7 +15165,15 @@ static QState Radio_updating(Radio * const me, QEvt const * const e)
                 case RADIO_OUT_C5_BEGIN_DONE: {
                     if ( (uint8_t)KODE_OK != job->status )
                     {
-                        ota_fail(me, "the C5 refused to open an OTA session");
+                        const char *why = "the C5 refused to open an OTA session";
+
+                        if ( (uint8_t)KODE_DENIED == job->status )
+                        {
+                            why = "the image is for a closed C5, and this one is open: "
+                                  "it would never boot again";
+                        }
+                        c5_release(me);
+                        ota_fail(me, why);
                         status = Q_TRAN(&Radio_up);
                     }
                     else
