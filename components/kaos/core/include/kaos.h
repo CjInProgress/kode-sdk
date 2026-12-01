@@ -3491,6 +3491,9 @@ uint32_t mqtt_answers(uint8_t *err);
 /** @brief Whether the Kode channel holds the MQTT client. Any task. */
 bool mqtt_channel_holds(void);
 
+/** @brief Whether AO_Net has an address to work with: it has taken in the join AO_Radio published. Any task. */
+bool net_online(void);
+
 /** @brief Ask AO_Net to publish MQTT_STATE_SIG now. Always answered. */
 void mqtt_state_request(void);
 

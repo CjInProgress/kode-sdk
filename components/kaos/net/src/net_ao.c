@@ -1572,6 +1572,25 @@ bool mqtt_channel_holds(void)
     return atomic_load_explicit(&s_chan_holds, memory_order_acquire);
 }
 
+/** Whether AO_Net has an address to work with; net_online_set() keeps it. */
+static _Atomic bool s_net_online;
+
+bool net_online(void)
+{
+    return atomic_load_explicit(&s_net_online, memory_order_acquire);
+}
+
+/**
+ * @brief Keep whether there is an address to work with, for the AO and for net_online().
+ * @param me The AO.
+ * @param on Whether there is.
+ */
+static void net_online_set(Net * const me, bool on)
+{
+    me->online = on;
+    atomic_store_explicit(&s_net_online, on, memory_order_release);
+}
+
 /**
  * @brief Count one MQTT_STATE_SIG carrying @p err, then publish it.
  * @param err The kdrv_mqtt_err_t the answer carries.
@@ -8268,7 +8287,7 @@ static QState Net_offline(Net * const me, QEvt const * const e)
     switch ( e->sig )
     {
         case Q_ENTRY_SIG: {
-            me->online = false;
+            net_online_set(me, false);
             status = Q_HANDLED();
             break;
         }
@@ -8615,7 +8634,7 @@ static QState Net_online_work(Net * const me, QEvt const * const e)
         case Q_ENTRY_SIG: {
             kdrv_net_info_t info;
             char            ip[16];
-            me->online = true;
+            net_online_set(me, true);
             if ( kdrv_net_info(&info) == KODE_OK )
             {
                 net_ip_str(info.ip4, ip, sizeof(ip));
@@ -8664,7 +8683,7 @@ static QState Net_online_work(Net * const me, QEvt const * const e)
 #endif
             /* Before the client's stop below, which is a job like any other
              * and must not hold the fast mode: Net_offline says it again. */
-            me->online = false;
+            net_online_set(me, false);
             net_fast_gone(me);
             if ( ((uint8_t)MQTT_IDLE != me->phase)
                 && ((uint8_t)MQTT_STOPPING != me->phase) )

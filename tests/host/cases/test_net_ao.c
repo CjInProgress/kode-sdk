@@ -2579,6 +2579,17 @@ TEST_CASE("an MQTT door answers false when the pool is dry", "[net_ao][doors]")
 
 /* ---- AO_Net's answers, counted ---------------------------------------------- */
 
+TEST_CASE("net_online() says whether AO_Net has an address to work with", "[net_ao]")
+{
+    net_fresh();
+    TEST_ASSERT_FALSE(net_online());
+    go_online();
+    TEST_ASSERT_TRUE(net_online());
+    go_offline();
+    TEST_ASSERT_FALSE(net_online());
+    net_done();
+}
+
 TEST_CASE("the offline refusal of mqtt_up is an answer, with err NO_NET",
           "[net_ao][answers]")
 {
