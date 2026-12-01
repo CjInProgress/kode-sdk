@@ -8423,6 +8423,46 @@ TEST_CASE("a failed adoption falls back to the autojoin round",
     boot_wanting_nothing();
 }
 
+TEST_CASE("an autojoin asked while the link came up is paid by the adoption",
+          "[radio_ao][park]")
+{
+    boot_wanting_wifi();
+    fake_radio_set_adopted(true);
+    TEST_ASSERT_TRUE(wifi_auto_request());
+    pump();
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_ADOPT, running_job());
+    finish(KDRV_RADIO_JOB_WIFI_ADOPT, KODE_OK);
+    finish(KDRV_RADIO_JOB_WIFI_AWAIT, KODE_OK);
+    TEST_ASSERT_TRUE(logged("Wi-Fi adopted from the parked C5"));
+
+    /* The board is on a network: no round steps off it to look for one. */
+    for ( unsigned guard = 0U; (8U > guard) && job_held(); ++guard )
+    {
+        TEST_ASSERT_NOT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_SCAN, running_job());
+        TEST_ASSERT_NOT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_PREPARE, running_job());
+        finish_whatever_runs();
+    }
+    TEST_ASSERT_FALSE(logged("looking for a network we know"));
+    boot_wanting_nothing();
+}
+
+TEST_CASE("an autojoin asked while the link came up runs when the adoption fails",
+          "[radio_ao][park]")
+{
+    boot_wanting_wifi();
+    fake_radio_set_adopted(true);
+    TEST_ASSERT_TRUE(wifi_auto_request());
+    pump();
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_ADOPT, running_job());
+
+    finish(KDRV_RADIO_JOB_WIFI_ADOPT, KODE_TIMEOUT);
+    TEST_ASSERT_TRUE_MESSAGE(drive_until(KDRV_RADIO_JOB_WIFI_SCAN),
+                             "the autojoin that waited for the link was lost");
+    boot_wanting_nothing();
+}
+
 TEST_CASE("an adopted station gets the power save this side believes in",
           "[radio_ao][park]")
 {
