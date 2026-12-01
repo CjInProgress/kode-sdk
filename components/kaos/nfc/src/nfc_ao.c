@@ -38,8 +38,11 @@ Q_DEFINE_THIS_MODULE("nfc_ao")
 _Static_assert(sizeof(NfcCard) == sizeof(knfc_emu_card_t),
                "an ask's card is copied into the driver's by size");
 
-/** @brief The pump's period: one discovery step, or one listen burst. */
+/** @brief The pump's period: one listen burst, one batch of a sweep or a dump, one look at an emulation. */
 #define NFC_TICK_MS  10U
+
+/** @brief The pump's period while a discovery looks for a tag: one step of the reader's state machine. */
+#define NFC_DISC_TICK_MS  2U
 
 /** @brief The period of a look at the chip while it watches its antenna, ms. */
 #define NFC_WATCH_TICK_MS  50U
@@ -262,6 +265,12 @@ static void tick_arm_in(Nfc * const me, uint32_t ms)
 static void tick_arm(Nfc * const me)
 {
     tick_arm_in(me, NFC_TICK_MS);
+}
+
+/** @brief Arm the pump for the next step of a discovery, NFC_DISC_TICK_MS from now. */
+static void disc_tick_arm(Nfc * const me)
+{
+    tick_arm_in(me, NFC_DISC_TICK_MS);
 }
 
 /** @brief Stop the pump. */
@@ -836,7 +845,7 @@ static kode_status_t window_open(Nfc * const me, uint32_t ms)
         return rc;
     }
     me->field = true;
-    tick_arm(me);
+    disc_tick_arm(me);
     deadline_arm(me, ms);
     return KODE_OK;
 }
@@ -1746,7 +1755,7 @@ static void dump_start(Nfc * const me, QActive *who)
     }
     me->field = true;
     deadline_arm(me, KODE_NFC_TEST_FIELD_MS);
-    tick_arm(me);
+    disc_tick_arm(me);
 }
 
 /**
@@ -1786,7 +1795,7 @@ static void keys_start(Nfc * const me, QActive *who, uint8_t block)
      * A modest deadline so a sweep started with no card in range does not
      * sit with the field up forever. */
     deadline_arm(me, KODE_NFC_TEST_FIELD_MS);
-    tick_arm(me);
+    disc_tick_arm(me);
 }
 
 /* ---- The FCC certification carrier (cert build only) --------------------- */
@@ -2394,7 +2403,7 @@ static QState Nfc_ready(Nfc * const me, QEvt const * const e)
                 }
                 else
                 {
-                    tick_arm(me);
+                    disc_tick_arm(me);
                 }
             }
             else

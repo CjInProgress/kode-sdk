@@ -585,6 +585,64 @@ TEST_CASE("kode_block_nfc_read_tag is KODE_TIMEOUT when the window closes empty"
     Mockkdrv_st25r3916_Verify();
 }
 
+/* ---- The pace of a discovery -------------------------------------------------- */
+
+/** @brief Turns of the reader's state machine a tag on the antenna takes to be found, as counted on a board. */
+#define TAG_TURNS      28U
+
+/** @brief A wait a tag that is there must be named in, ms. */
+#define TAG_WINDOW_MS  100U
+
+static uint32_t s_turns;   /**< Turns the reader's state machine has been given. */
+
+/** @brief One turn of the reader's state machine. */
+static void turn_stub(int calls)
+{
+    (void)calls;
+    s_turns++;
+}
+
+/** @brief The tag is found once the reader has had its turns. */
+static bool found_stub(int calls)
+{
+    (void)calls;
+    return TAG_TURNS <= s_turns;
+}
+
+TEST_CASE("a tag on the antenna is named inside a 100 ms window", "[nfc_ao]")
+{
+    static knfc_tag_t s_tag;
+    static uint8_t    uid[KDRV_ST25R3916_UID_MAX] = { 0x04U, 0x4BU, 0x4FU, 0x44U };
+    static uint8_t    uid_len = 4U;
+    static uint16_t   atqa    = 0x0044U;
+    static uint8_t    sak     = 0x00U;
+    uint32_t          rc      = RC_UNWRITTEN;
+
+    nfc_up();
+    s_turns = 0U;
+    kdrv_st25r3916_discover_start_ExpectAndReturn(KODE_OK);
+    kdrv_st25r3916_worker_StubWithCallback(&turn_stub);
+    kdrv_st25r3916_activated_StubWithCallback(&found_stub);
+    kdrv_st25r3916_active_tag_ExpectAnyArgsAndReturn(KODE_OK);
+    kdrv_st25r3916_active_tag_ReturnArrayThruPtr_uid(uid, KDRV_ST25R3916_UID_MAX);
+    kdrv_st25r3916_active_tag_ReturnThruPtr_uid_len(&uid_len);
+    kdrv_st25r3916_active_tag_ReturnThruPtr_atqa(&atqa);
+    kdrv_st25r3916_active_tag_ReturnThruPtr_sak(&sak);
+    kdrv_st25r3916_field_off_Expect();
+    nfc_read_request(&s_tag, &rc, khal_sem_create(), TAG_WINDOW_MS, 9U, &s_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+
+    for ( uint32_t ms = 0U; TAG_WINDOW_MS > ms; ++ms )
+    {
+        (void)qf_support_tick_1ms(AO_Nfc);
+    }
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE((uint32_t)KODE_OK, rc,
+                                     "the window closed before the reader had its turns");
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(uid, s_tag.uid, uid_len);
+    TEST_ASSERT_EQUAL_UINT(0U, qf_support_tick(AO_Nfc, 30U));
+    Mockkdrv_st25r3916_Verify();
+}
+
 TEST_CASE("kode_block_nfc_read_tag is KODE_DENIED with no reader fitted", "[nfc_ao]")
 {
     nfc_up();
