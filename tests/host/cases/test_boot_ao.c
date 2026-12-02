@@ -2988,6 +2988,203 @@ TEST_CASE("a zone the store refuses is not applied", "[boot_ao]")
     Mockkdrv_slot_Destroy();
 }
 
+/* ---- A person's hour across a new zone ----------------------------------
+ * With `time_auto` off the clock is the hour a person set, and the zone only
+ * says where they are: a new zone keeps that hour, so the UTC moves. With it
+ * on the clock is a time server's, and the hour moves. The moment is
+ * ZONE_TEST_S plus a quarter of a second, set while the zone is UTC. */
+
+/** @brief A quarter of a second, in microseconds: the fraction a move keeps. */
+#define ZONE_TEST_FRAC_US  250000ULL
+/** @brief Madrid's summer offset from UTC, in seconds. */
+#define ZONE_TEST_MADRID_OFF_S  7200LL
+
+/** @brief The local hour and minute the wall clock reads now. */
+static void zone_wall_reads(int *hour, int *min)
+{
+    struct tm t;
+
+    TEST_ASSERT_TRUE(khal_time_local((int64_t)(khal_time_wall_us() / 1000000ULL), &t));
+    *hour = t.tm_hour;
+    *min  = t.tm_min;
+}
+
+TEST_CASE("with the time set by hand a new zone keeps the hour it reads",
+          "[boot_ao]")
+{
+    const KodeConfigAnsEvt *a;
+    uint64_t kept = 0U;
+    int hour = -1;
+    int min  = -1;
+
+    Mockkdrv_slot_Init();
+    boot_fresh();
+    kdrv_clocks_wall_auto_set(false);
+    fake_time_wall_set(((uint64_t)ZONE_TEST_S * 1000000ULL) + ZONE_TEST_FRAC_US);
+
+    a = config_ask(AO_Boot, &(config_ask_t){ .key = KSET_KEY_ZONE, .set = true,
+                                             .s = ZONE_TEST_MADRID });
+    TEST_ASSERT_NOT_NULL(a);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KODE_OK, a->status);
+
+    zone_wall_reads(&hour, &min);
+    TEST_ASSERT_EQUAL_INT(ZONE_TEST_HOUR_UTC, hour);
+    TEST_ASSERT_EQUAL_INT(0, min);
+    TEST_ASSERT_TRUE(khal_time_wall_us()
+                     == ((uint64_t)(ZONE_TEST_S - ZONE_TEST_MADRID_OFF_S) * 1000000ULL)
+                        + ZONE_TEST_FRAC_US);
+    /* Kept at once, so a power cut now puts back the moved time. */
+    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_nvs_get_u64("kclock", "wall", &kept));
+    TEST_ASSERT_TRUE(kept == (uint64_t)(ZONE_TEST_S - ZONE_TEST_MADRID_OFF_S));
+
+    zone_back_to_utc();
+    Mockkdrv_slot_Verify();
+    Mockkdrv_slot_Destroy();
+}
+
+/** @brief How many times the clock told its hook it was written. */
+static unsigned s_zone_moves;
+
+/** @brief The clock's hook: count. */
+static void zone_count_move(void)
+{
+    s_zone_moves += 1U;
+}
+
+TEST_CASE("a zone with the same offset leaves a person's time alone",
+          "[boot_ao]")
+{
+    const KodeConfigAnsEvt *a;
+
+    Mockkdrv_slot_Init();
+    boot_fresh();
+    kdrv_clocks_wall_auto_set(false);
+    fake_time_wall_set((uint64_t)ZONE_TEST_S * 1000000ULL);
+    s_zone_moves = 0U;
+    kdrv_clocks_wall_on_set(&zone_count_move);
+
+    a = config_ask(AO_Boot, &(config_ask_t){ .key = KSET_KEY_ZONE, .set = true,
+                                             .s = ZONE_TEST_MADRID });
+    TEST_ASSERT_NOT_NULL(a);
+    TEST_ASSERT_EQUAL_UINT(1U, s_zone_moves);
+
+    /* The same zone again: the same hour is the same second. */
+    a = config_ask(AO_Boot, &(config_ask_t){ .key = KSET_KEY_ZONE, .set = true,
+                                             .s = ZONE_TEST_MADRID });
+    TEST_ASSERT_NOT_NULL(a);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KODE_OK, a->status);
+    TEST_ASSERT_EQUAL_UINT(1U, s_zone_moves);
+    TEST_ASSERT_TRUE(khal_time_wall_us()
+                     == (uint64_t)(ZONE_TEST_S - ZONE_TEST_MADRID_OFF_S) * 1000000ULL);
+
+    kdrv_clocks_wall_on_set(NULL);
+    zone_back_to_utc();
+    Mockkdrv_slot_Verify();
+    Mockkdrv_slot_Destroy();
+}
+
+TEST_CASE("with the time from a server a new zone moves the hour it reads",
+          "[boot_ao]")
+{
+    const KodeConfigAnsEvt *a;
+    int hour = -1;
+    int min  = -1;
+
+    Mockkdrv_slot_Init();
+    boot_fresh();
+    kdrv_clocks_wall_auto_set(true);
+    fake_time_wall_set(((uint64_t)ZONE_TEST_S * 1000000ULL) + ZONE_TEST_FRAC_US);
+
+    a = config_ask(AO_Boot, &(config_ask_t){ .key = KSET_KEY_ZONE, .set = true,
+                                             .s = ZONE_TEST_MADRID });
+    TEST_ASSERT_NOT_NULL(a);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KODE_OK, a->status);
+
+    zone_wall_reads(&hour, &min);
+    TEST_ASSERT_EQUAL_INT(ZONE_TEST_HOUR_MADRID, hour);
+    TEST_ASSERT_TRUE(khal_time_wall_us()
+                     == ((uint64_t)ZONE_TEST_S * 1000000ULL) + ZONE_TEST_FRAC_US);
+
+    kdrv_clocks_wall_auto_set(false);
+    zone_back_to_utc();
+    Mockkdrv_slot_Verify();
+    Mockkdrv_slot_Destroy();
+}
+
+TEST_CASE("a new zone leaves a clock nobody set unknown", "[boot_ao]")
+{
+    const KodeConfigAnsEvt *a;
+
+    Mockkdrv_slot_Init();
+    boot_fresh();
+    kdrv_clocks_wall_auto_set(false);
+    fake_time_wall_set(0U);
+
+    a = config_ask(AO_Boot, &(config_ask_t){ .key = KSET_KEY_ZONE, .set = true,
+                                             .s = ZONE_TEST_MADRID });
+    TEST_ASSERT_NOT_NULL(a);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KODE_OK, a->status);
+    TEST_ASSERT_FALSE(kdrv_clocks_wall_known());
+    TEST_ASSERT_TRUE(0U == khal_time_wall_us());
+
+    zone_back_to_utc();
+    Mockkdrv_slot_Verify();
+    Mockkdrv_slot_Destroy();
+}
+
+TEST_CASE("a zone the store refuses leaves a person's time where it was",
+          "[boot_ao]")
+{
+    const KodeConfigAnsEvt *a;
+
+    Mockkdrv_slot_Init();
+    boot_fresh();
+    kdrv_clocks_wall_auto_set(false);
+    fake_time_wall_set((uint64_t)ZONE_TEST_S * 1000000ULL);
+    fake_nvs_fail_next_set();
+
+    a = config_ask(AO_Boot, &(config_ask_t){ .key = KSET_KEY_ZONE, .set = true,
+                                             .s = ZONE_TEST_MADRID });
+    TEST_ASSERT_NOT_NULL(a);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KODE_DENIED, a->status);
+    TEST_ASSERT_TRUE(khal_time_wall_us() == ((uint64_t)ZONE_TEST_S * 1000000ULL));
+
+    zone_back_to_utc();
+    Mockkdrv_slot_Verify();
+    Mockkdrv_slot_Destroy();
+}
+
+/* ---- Local time back to UTC (khal) --------------------------------------- */
+
+TEST_CASE("a local time turns back into the second it was read from",
+          "[khal_time]")
+{
+    struct tm t;
+    int64_t   utc = 0;
+
+    TEST_ASSERT_TRUE(khal_time_zone_set(ZONE_TEST_MADRID));
+    TEST_ASSERT_TRUE(khal_time_local(ZONE_TEST_S, &t));
+    t.tm_isdst = 0;   /* a wrong guess: the call decides it itself */
+    TEST_ASSERT_TRUE(khal_time_utc(&t, &utc));
+    TEST_ASSERT_TRUE(ZONE_TEST_S == utc);
+
+    TEST_ASSERT_TRUE(khal_time_zone_set(KSET_ZONE_DEF));
+    TEST_ASSERT_TRUE(khal_time_local(ZONE_TEST_S, &t));
+    TEST_ASSERT_TRUE(khal_time_utc(&t, &utc));
+    TEST_ASSERT_TRUE(ZONE_TEST_S == utc);
+}
+
+TEST_CASE("a NULL local time or answer is refused", "[khal_time]")
+{
+    struct tm t;
+    int64_t   utc = 7;
+
+    (void)memset(&t, 0, sizeof(t));
+    TEST_ASSERT_FALSE(khal_time_utc(NULL, &utc));
+    TEST_ASSERT_TRUE(7 == utc);
+    TEST_ASSERT_FALSE(khal_time_utc(&t, NULL));
+}
+
 /* Another owner's key is another owner's to answer. */
 TEST_CASE("AO_Boot answers no setting but the zone", "[boot_ao]")
 {

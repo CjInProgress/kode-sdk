@@ -14,6 +14,7 @@ idf_component_register(
          "identity_stub.c"
          "crt_bundle_stub.c"
          "time_stub.c"
+         "sntp_stub.c"
          ${CASE_SOURCES}
          "${SDK_DIR}/components/kdrv/radio/src/kdrv_net.c"
     INCLUDE_DIRS "."

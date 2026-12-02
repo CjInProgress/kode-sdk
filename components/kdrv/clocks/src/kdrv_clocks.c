@@ -342,6 +342,32 @@ void kdrv_clocks_wall_note_set(void)
     (void)kdrv_clocks_wall_keep(true);
 }
 
+void kdrv_clocks_wall_note_moved(void)
+{
+    wall_written(s_wall_src);
+    (void)kdrv_clocks_wall_keep(true);
+}
+
+/* ---- Whose time it is -----------------------------------------------------
+ * A time server's clock is the true time; a person's is the hour they meant.
+ * AO_Net owns the time client and says which; AO_Boot reads it when the zone
+ * changes. False until AO_Net says so: with no time client, nobody but a
+ * person sets the clock.
+ */
+
+/** @brief A time server sets the clock (kdrv_clocks_wall_auto_set()). */
+static bool s_wall_auto;
+
+void kdrv_clocks_wall_auto_set(bool on)
+{
+    s_wall_auto = on;
+}
+
+bool kdrv_clocks_wall_auto(void)
+{
+    return s_wall_auto;
+}
+
 /* ---- Keeping it across a power cut ----------------------------------------
  * The RTC keeps the clock across every reset that leaves the chip powered,
  * and loses it with the supply: ship mode, BOT+LEFT (CHIP_PU), a flat cell.

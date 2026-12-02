@@ -467,6 +467,17 @@ kode_status_t kdrv_net_sntp_start(void (*on_sync)(uint64_t unix_s));
  */
 kode_status_t kdrv_net_sntp_sync_now(void);
 
+/**
+ * @brief Stop the time client, so no server's answer writes the clock.
+ *
+ * Idempotent: a client that is not running is KODE_OK. The next
+ * kdrv_net_sntp_start() starts it again. A guard in the callback would not
+ * do: lwIP writes the clock itself before it calls back.
+ *
+ * @return KODE_OK: the library's stop cannot fail.
+ */
+kode_status_t kdrv_net_sntp_stop(void);
+
 /* ---- Results of the last job -------------------------------------------
  * Valid between a job's end and the next kdrv_net_run(), which is exactly
  * the window AO_Net reads them in: from the worker's done event until it

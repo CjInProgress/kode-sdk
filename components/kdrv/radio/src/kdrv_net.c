@@ -3160,6 +3160,24 @@ kode_status_t kdrv_net_sntp_start(void (*on_sync)(uint64_t unix_s))
     return KODE_OK;
 }
 
+kode_status_t kdrv_net_sntp_stop(void)
+{
+    if ( !s_sntp_up )
+    {
+        return KODE_OK;
+    }
+
+    /* The deinit runs on lwIP's own thread, as the client's answers do, so no
+     * answer lands after it returns. */
+    esp_netif_sntp_deinit();
+    s_sntp_up = false;
+    s_sntp_cb = NULL;
+
+    KLOG_I(TAG, "the time client is stopped");
+
+    return KODE_OK;
+}
+
 kode_status_t kdrv_net_sntp_sync_now(void)
 {
     if ( !s_sntp_up )

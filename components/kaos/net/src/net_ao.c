@@ -26,6 +26,7 @@
 #include "kaos_claim.h"     /* kaos_require(): the register's tables         */
 #include "krows.h"
 #include "kverbs.h"
+#include "kset.h"           /* `time_auto` and the channel's keys            */
 
 #if CONFIG_KODEOS_CHANNEL
 #include "kaos_wire.h"      /* the base64 encoder shared with the console    */
@@ -34,7 +35,6 @@
 #include "kode_wire.h"      /* KODE_ST_*: what the C5 answers with           */
 #include "net_channel.h"
 #include "net_mirror.h"
-#include "kset.h"
 #endif
 
 #define TAG "kaos.net"
@@ -507,6 +507,8 @@ typedef struct {
     bool     online;   /**< There is an address to work with.               */
     bool     sntp_asked; /**< The time client is up: the next address asks it
                         *   again rather than starting it.                  */
+    bool     time_auto; /**< `time_auto`: a time server sets the clock. Off,
+                        *   the client is stopped and no address starts it. */
     bool     busy;     /**< A job is with the worker: set at submit, cleared
                         *   only by its done event.                         */
     bool     testing;  /**< The job in flight belongs to `test`.            */
@@ -666,6 +668,8 @@ static QState Net_initial(Net * const me, void const * const par);
 static QState Net_root(Net * const me, QEvt const * const e);
 static QState Net_offline(Net * const me, QEvt const * const e);
 static QState Net_online(Net * const me, QEvt const * const e);
+static void time_auto_load(Net * const me);
+static void time_auto_config(Net * const me, KodeConfigReqEvt const * const r);
 
 /* ---- Request helpers ----------------------------------------------------- */
 
@@ -6799,14 +6803,19 @@ void kaos_net_start(void)
     Net_ctor();
     kaos_net_register();
     AO_START(AO_Net, net, KODE_PRIO_NET);
-#if CONFIG_KODEOS_CONSOLE && CONFIG_KODEOS_CHANNEL
+#if CONFIG_KODEOS_CONSOLE
     /* The settings this AO answers, registered once it has the queue their
      * requests are posted to: an app that does not link it has no such keys. */
+#if CONFIG_KODEOS_CHANNEL
     static const char *const CHAN_KEEP[] = KSET_CHAN_KEEP_WORDS;   /* the ages `chan_keep` offers */
+#endif
     static const kode_config_t NET_CONFIG[] = {
+        { .name = KSET_KEY_TIME_AUTO, .type = KODE_TYPE_BOOL },
+#if CONFIG_KODEOS_CHANNEL
         { .name = KSET_KEY_CHAN, .type = KODE_TYPE_BOOL },
         { .name = KSET_KEY_CHAN_KEEP, .type = KODE_TYPE_ENUM, .enums = CHAN_KEEP,
           .n_enums = (uint8_t)(sizeof(CHAN_KEEP) / sizeof(CHAN_KEEP[0])) },
+#endif
     };
 
     kaos_require(KODE_CONFIG_ADD(AO_Net, KQP_NET_CMD_MARGIN, NET_CONFIG), "net settings");
@@ -7801,6 +7810,7 @@ static QState Net_initial(Net * const me, void const * const par)
     QActive_subscribe(&me->super, RADIO_STATE_SIG);
     (void)radio_state_request();
 #endif
+    time_auto_load(me);
 #if CONFIG_KODEOS_CHANNEL
     /* The setting this AO owns, `chan`: on unless the store says off. */
     {
@@ -7920,13 +7930,22 @@ static QState Net_root(Net * const me, QEvt const * const e)
     QState status;
     switch ( e->sig )
     {
-#if CONFIG_KODEOS_CHANNEL
         case CONFIG_REQ_SIG: {
-            chan_config(me, Q_EVT_CAST(KodeConfigReqEvt));
+            KodeConfigReqEvt const * const r = Q_EVT_CAST(KodeConfigReqEvt);
+
+            if ( strcmp(r->key, KSET_KEY_TIME_AUTO) == 0 )
+            {
+                time_auto_config(me, r);
+            }
+#if CONFIG_KODEOS_CHANNEL
+            else
+            {
+                chan_config(me, r);
+            }
+#endif
             status = Q_HANDLED();
             break;
         }
-#endif
         case NET_INFO_REQ_SIG: {
             net_publish_info(me);
             status = Q_HANDLED();
@@ -8416,6 +8435,108 @@ static void net_sntp_synced(uint64_t unix_s)
 }
 
 /**
+ * @brief Ask a time server for the time, when `time_auto` lets it: start the
+ *        client the first time, ask it again after that.
+ *
+ * Every new address asks, since lwIP's own schedule waits up to an hour.
+ *
+ * @param me The AO.
+ */
+static void net_sntp_ask(Net * const me)
+{
+    if ( !me->time_auto )
+    {
+        return;   /* the clock is a person's */
+    }
+    if ( !me->sntp_asked )
+    {
+        if ( kdrv_net_sntp_start(net_sntp_synced) == KODE_OK )
+        {
+            me->sntp_asked = true;
+        }
+        else
+        {
+            KLOG_W(TAG, "the time client would not start");
+        }
+    }
+    else if ( kdrv_net_sntp_sync_now() == KODE_OK )
+    {
+        KLOG_I(TAG, "back online: asking for the time again");
+    }
+    else
+    {
+        KLOG_W(TAG, "the time client would not ask again");
+    }
+}
+
+/**
+ * @brief Answer `config key="time_auto"`, setting it first when asked.
+ *
+ * Off stops the time client at once, since lwIP writes the clock before it
+ * calls back, and tells the clock it is a person's (AO_Boot keeps its hour
+ * across a new zone). On tells the clock it is a server's and, online, asks
+ * for the time at once; offline, the next address asks.
+ *
+ * @param me The AO.
+ * @param r  The request.
+ */
+static void time_auto_config(Net * const me, KodeConfigReqEvt const * const r)
+{
+    uint8_t     v    = 0U;
+    const char *word = "off";
+
+    if ( r->set && (r->b != me->time_auto) )
+    {
+        if ( r->b )
+        {
+            v = 1U;
+        }
+        me->time_auto = r->b;
+        (void)khal_nvs_set_u8(KSET_NAMESPACE, KSET_KEY_TIME_AUTO, v);
+        kdrv_clocks_wall_auto_set(r->b);
+        if ( r->b )
+        {
+            KLOG_N(TAG, "time: set by the network (stored)");
+            if ( me->online )
+            {
+                net_sntp_ask(me);
+            }
+        }
+        else
+        {
+            (void)kdrv_net_sntp_stop();
+            me->sntp_asked = false;
+            KLOG_N(TAG, "time: set by hand; the network leaves the clock alone (stored)");
+        }
+    }
+    if ( me->time_auto )
+    {
+        word = "on";
+    }
+    bool const stored = (khal_nvs_get_u8(KSET_NAMESPACE, KSET_KEY_TIME_AUTO, &v) == KODE_OK);
+    (void)kode_config_answer(&me->super, r, KODE_OK, stored, word);
+}
+
+/**
+ * @brief Read `time_auto` from the store, on unless it says off, and tell the
+ *        clock. Once, in the initial transition.
+ *
+ * @param me The AO.
+ */
+static void time_auto_load(Net * const me)
+{
+    uint8_t v = 1U;
+
+    me->time_auto = true;
+    if ( (khal_nvs_get_u8(KSET_NAMESPACE, KSET_KEY_TIME_AUTO, &v) == KODE_OK) && (0U == v) )
+    {
+        me->time_auto = false;
+        KLOG_N(TAG, "time: set by hand (stored)");
+    }
+    kdrv_clocks_wall_auto_set(me->time_auto);
+}
+
+/**
  * @brief Refuse a request that would start work, the way the offline state
  *        answers it: with the event the asker waits for.
  *
@@ -8640,28 +8761,7 @@ static QState Net_online_work(Net * const me, QEvt const * const e)
                 net_ip_str(info.ip4, ip, sizeof(ip));
                 KLOG_N(TAG, "online as %s", ip);
             }
-            /* The time client starts with the first address; every later
-             * address asks again, since lwIP's own schedule waits up to an
-             * hour. */
-            if ( !me->sntp_asked )
-            {
-                if ( kdrv_net_sntp_start(net_sntp_synced) == KODE_OK )
-                {
-                    me->sntp_asked = true;
-                }
-                else
-                {
-                    KLOG_W(TAG, "the time client would not start");
-                }
-            }
-            else if ( kdrv_net_sntp_sync_now() == KODE_OK )
-            {
-                KLOG_I(TAG, "back online: asking for the time again");
-            }
-            else
-            {
-                KLOG_W(TAG, "the time client would not ask again");
-            }
+            net_sntp_ask(me);
 #if CONFIG_KODEOS_CHANNEL
             /* With the address comes the channel, unless `chan` is off. */
             chan_enter(me, 0U);
