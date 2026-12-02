@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /**
  * @file kode_screen.c
- * @brief The screen on the standard layer's Active Object: kscreen, LVGL and the kit's sheet.
+ * @brief The screen on the standard layer's Active Object: kscreen, LVGL and the page it lays.
  */
 #include "kode_screen_priv.h"
 
@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "kode.h"
+#include "kode_look.h"
 #include "kode_log.h"
 #include "khal_system.h"
 #include "kqp.h"
@@ -31,30 +32,33 @@ _Static_assert((KODE_CANVAS_ALIGN % (uint32_t)LV_DRAW_BUF_ALIGN) == 0U,
                "a canvas's pixels are aligned as LVGL asks of a draw buffer");
 _Static_assert((KODE_CANVAS_WIDTH_MAX == KBSP_LCD_H_RES) && (KODE_CANVAS_HEIGHT_MAX == KBSP_LCD_V_RES),
                "the biggest canvas is the glass");
-_Static_assert(KODE_CANVAS_BODY_W == (uint32_t)KUI_PILL_W, "a canvas fits the sheet's body");
+_Static_assert((KODE_CANVAS_BODY_W + (2U * (uint32_t)KUI_SCREEN_SIDE)) == KBSP_LCD_H_RES,
+               "the body stands KUI_SCREEN_SIDE from each side of the glass");
 _Static_assert(KODE_CANVAS_BODY_H_BARE == (KBSP_LCD_V_RES - (uint32_t)KUI_SCREEN_TOP - (uint32_t)KUI_SCREEN_BOTTOM),
                "a canvas fits the body of a screen with no header");
 _Static_assert(KODE_SCREEN_GAP_H == (uint32_t)KUI_SPACE_LG, "the body's widgets are KUI_SPACE_LG apart");
-_Static_assert(KODE_SCREEN_BUTTON_H == (uint32_t)KUI_PILL_H, "a button is a pill");
+_Static_assert(KODE_LOOK_ROW_GAP == (uint32_t)KUI_SPACE_MD, "rows are KUI_SPACE_MD apart");
+_Static_assert(KODE_LOOK_BODY_H == (KBSP_LCD_V_RES - KODE_LOOK_BODY_Y - (uint32_t)KUI_SCREEN_BOTTOM),
+               "under a title the body runs down to KUI_SCREEN_BOTTOM");
+_Static_assert(KODE_LOOK_BODY_H >= KODE_CANVAS_BODY_H_TITLE, "a canvas fits the body of a screen with a title");
 
 /** @brief Alignment of the screen's state in PSRAM. */
 #define SCREEN_ALLOC_ALIGN 16U
 
-/** @brief How far the title moves down when there is no line under it: half
- *         that line and its gap, so the title alone is centred on the disc. */
-#define SCREEN_TITLE_ALONE_DY ((int32_t)15)
+/** @brief The look's one colour: a title, a number in a text, a unit. */
+#define LOOK_ACCENT lv_color_hex(KUI_PALETTE_BOLD_YELLOW)
 
-/** @brief Bytes of the disc's letter: one UTF-8 character and its NUL. */
-#define SCREEN_MONO_BYTES 5U
+/** @brief The parts the room left over a column is split in: above its widgets and below. */
+#define LOOK_HALVES ((int32_t)2)
+
+/** @brief Bytes of a text with its numbers marked: every other character a number of its own. */
+#define LOOK_MARKED_MAX (KODE_SCREEN_TEXT_MAX + ((KODE_SCREEN_TEXT_MAX / 2U) * KODE_LOOK_MARK_BYTES))
 
 /** @brief The top two bits of a UTF-8 continuation byte. */
 #define UTF8_CONT_MASK 0xC0U
 
 /** @brief Their value in a continuation byte. */
 #define UTF8_CONT_BITS 0x80U
-
-/** @brief From an ASCII lower-case letter to its capital. */
-#define ASCII_CASE_GAP ((uint8_t)0x20U)
 
 /** @brief What a widget is. */
 #define WIDGET_TEXT   0U  /**< A line of text. */
@@ -101,6 +105,9 @@ _Static_assert(KODE_SCREEN_BUTTON_H == (uint32_t)KUI_PILL_H, "a button is a pill
 /** @brief The new-line that ends a line of text. */
 #define TEXT_NEWLINE '\n'
 
+/** @brief The space that parts two words. */
+#define TEXT_SPACE ' '
+
 #define COMPASS_TITLE "Compass"  /**< The title of the calibration's sheet. */
 #define COMPASS_UNIT  "%"        /**< The unit under its progress.          */
 
@@ -113,13 +120,15 @@ typedef struct {
     kui_gesture_t gesture;  /**< Whether the press was a tap.               */
 } press_t;
 
-/** @brief The calibration's sheet, over the app's screen. */
+/** @brief The calibration's page, over the app's screen. */
 typedef struct {
-    char      line[KODE_SCREEN_TEXT_MAX];  /**< What it says; "" for no sheet. */
+    char      line[KODE_SCREEN_TEXT_MAX];  /**< What it says; "" for no page.  */
     uint32_t  pct;                         /**< The progress, per cent.        */
-    lv_obj_t *root;                        /**< The sheet; NULL while down.    */
+    lv_obj_t *root;                        /**< The page; NULL while down.     */
+    lv_obj_t *body;                        /**< Its column.                    */
     lv_obj_t *ask;                         /**< The label of what it says.     */
     lv_obj_t *num;                         /**< The label of the progress.     */
+    lv_obj_t *unit;                        /**< The label of its unit.         */
 } compass_t;
 
 /** @brief The screen, as the requests describe it and as LVGL holds it. */
@@ -135,108 +144,204 @@ typedef struct {
     uint32_t  color[KODE_WIDGETS_MAX];                        /**< Each widget's colour, 0xRRGGBB, or WIDGET_COLOR_KIT. */
     press_t   press[KODE_WIDGETS_MAX];                       /**< Each button's press.         */
     kode_canvasbuf_t *buf[KODE_WIDGETS_MAX];                  /**< A canvas's or an image's pixels, from its request until its screen is left. */
-    lv_obj_t *root;                                          /**< The sheet; NULL until built. */
-    lv_obj_t *card;                                          /**< The sheet's card.            */
+    kode_look_mode_t  mode;                                  /**< How big the widgets on the glass are drawn. */
+    kode_look_shape_t shape;                                 /**< What the text alone on the glass was read as. */
+    lv_obj_t *root;                                          /**< The page; NULL until built.  */
     lv_obj_t *body;                                          /**< The column of widgets.        */
-    lv_obj_t *widget[KODE_WIDGETS_MAX];                        /**< The label a change sets: a line, or a value's number; a button's pill; a canvas's lv_canvas. */
-    compass_t compass;                                       /**< The calibration's sheet.     */
+    lv_obj_t *name;                                          /**< The name over a text read as a number; NULL for none. */
+    lv_obj_t *widget[KODE_WIDGETS_MAX];                        /**< The label a change sets: a line, or a number; a button's pill; a canvas's lv_canvas. */
+    lv_obj_t *unit_obj[KODE_WIDGETS_MAX];                      /**< The unit beside a number; NULL for a widget with none. */
+    char      marked[LOOK_MARKED_MAX];                       /**< A text with its numbers marked, on its way to a label. */
+    char      part[KODE_SCREEN_TEXT_MAX];                    /**< A name or a number cut out of a text, likewise. */
+    compass_t compass;                                       /**< The calibration's page.      */
 } screen_t;
 
 
 /** @brief The screen; taken by prepare(), then the Active Object's thread alone touches it. */
 static screen_t *s_screen;
 
-/**
- * @brief Hide a child of the card by name.
- * @param card The sheet's card, or a pill.
- * @param name The child's name.
- */
-static void child_hide(const lv_obj_t *card, const char *name)
-{
-    lv_obj_t *const obj = lv_obj_find_by_name(card, name);
+/** @brief The look's styles and the face it builds, made once on the Active Object's thread. */
+typedef struct {
+    bool       ready;        /**< They are made.                                            */
+    lv_font_t  number_64;    /**< kui_font_code, with the title face for what it lacks.     */
+    lv_style_t title;        /**< A screen's title.                                         */
+    lv_style_t sentence;     /**< A text alone on its screen.                               */
+    lv_style_t few;          /**< A text among two or three widgets.                        */
+    lv_style_t row;          /**< A text among four or more: a row.                         */
+    lv_style_t name;         /**< The name over a number.                                   */
+    lv_style_t number;       /**< A number, in whichever face it is given.                  */
+    lv_style_t unit;         /**< A unit beside its number.                                 */
+    lv_style_t value_row;    /**< A value among four or more: its row.                      */
+    lv_style_t button;       /**< A button at rest.                                         */
+    lv_style_t button_text;  /**< Its label.                                                */
+} look_t;
 
-    if ( NULL != obj )
+static uint32_t utf8_next(const char *t, size_t end, size_t *i);
+
+/**
+ * @brief A style of text: its face, when it has one of its own, its colour and where it stands.
+ * @param style The style, made here.
+ * @param font  The face; NULL for one set on each label.
+ * @param color The colour.
+ * @param align Where the lines stand.
+ */
+static void text_style(lv_style_t *style, const lv_font_t *font, lv_color_t color, lv_text_align_t align)
+{
+    lv_style_init(style);
+    if ( NULL != font )
     {
-        lv_obj_set_hidden(obj, true);
+        lv_style_set_text_font(style, font);
     }
+    lv_style_set_text_color(style, color);
+    lv_style_set_text_align(style, align);
 }
 
 /**
- * @brief The disc's letter: the title's first character, an ASCII one in capitals.
- * @param title The title; not empty.
- * @param out   SCREEN_MONO_BYTES bytes.
+ * @brief Give a style what makes a row: the kit's row colour and round corners.
+ * @param style The style, already made.
  */
-static void monogram(const char *title, char *out)
+static void row_style(lv_style_t *style)
 {
-    size_t n = 1U;
-
-    while ( ((SCREEN_MONO_BYTES - 1U) > n)
-           && (((uint8_t)title[n] & UTF8_CONT_MASK) == UTF8_CONT_BITS) )
-    {
-        n++;
-    }
-    (void)memcpy(out, title, n);
-    out[n] = '\0';
-
-    const uint8_t c = (uint8_t)out[0];
-
-    if ( ((uint8_t)'a' <= c) && ((uint8_t)'z' >= c) )
-    {
-        const uint8_t capital = c - ASCII_CASE_GAP;
-
-        out[0] = (char)capital;
-    }
+    lv_style_set_bg_color(style, KUI_COLOR_SURFACE);
+    lv_style_set_bg_opa(style, LV_OPA_COVER);
+    lv_style_set_radius(style, (int32_t)KODE_LOOK_ROW_RADIUS);
 }
 
 /**
- * @brief Fill the header: the letter in the disc and the title beside it.
- * @param card  The sheet's card.
- * @param title The title; not empty.
+ * @brief The look's styles, made on the first call; the Active Object's thread alone asks.
+ * @return The look.
  */
-static void header_set(const lv_obj_t *card, const char *title)
+static const look_t *look(void)
 {
-    lv_obj_t *const letter = lv_obj_find_by_name(card, "hdr_text");
-    lv_obj_t *const line   = lv_obj_find_by_name(card, "hdr_title");
-    char            mono[SCREEN_MONO_BYTES];
+    static look_t  made;
+    look_t *const  l = &made;
 
-    monogram(title, mono);
-    if ( NULL != letter )
+    if ( !l->ready )
     {
-        lv_label_set_text(letter, mono);
+        /* The big face draws digits and a space only; LVGL asks a face's
+         * fallback for any other character, so a copy of it that names the
+         * title face draws a minus or a point there, smaller. */
+        l->number_64          = kui_font_code;
+        l->number_64.fallback = &kui_font_title;
+
+        text_style(&l->title, &kui_font_name, LOOK_ACCENT, LV_TEXT_ALIGN_CENTER);
+        text_style(&l->sentence, NULL, KUI_COLOR_TEXT_ON_BG, LV_TEXT_ALIGN_CENTER);
+        text_style(&l->few, &kui_font_title, KUI_COLOR_TEXT_ON_BG, LV_TEXT_ALIGN_CENTER);
+        text_style(&l->row, &kui_font_name, KUI_COLOR_TEXT_ON_BG, LV_TEXT_ALIGN_LEFT);
+        row_style(&l->row);
+        lv_style_set_pad_ver(&l->row, (int32_t)KODE_LOOK_ROW_PAD_V);
+        lv_style_set_pad_hor(&l->row, (int32_t)KODE_LOOK_ROW_PAD_H);
+        text_style(&l->name, &kui_font_name, KUI_COLOR_TEXT_MUTED, LV_TEXT_ALIGN_CENTER);
+        text_style(&l->number, NULL, KUI_COLOR_TEXT_ON_BG, LV_TEXT_ALIGN_CENTER);
+        text_style(&l->unit, NULL, LOOK_ACCENT, LV_TEXT_ALIGN_LEFT);
+        lv_style_init(&l->value_row);
+        row_style(&l->value_row);
+
+        lv_style_init(&l->button);
+        lv_style_set_bg_color(&l->button, KUI_COLOR_ACTION);
+        lv_style_set_bg_opa(&l->button, LV_OPA_COVER);
+        lv_style_set_radius(&l->button, LV_RADIUS_CIRCLE);
+        lv_style_set_pad_hor(&l->button, (int32_t)KODE_LOOK_BUTTON_PAD_H);
+        text_style(&l->button_text, &kui_font_name, KUI_COLOR_ON_ACCENT, LV_TEXT_ALIGN_CENTER);
+        l->ready = true;
     }
-    if ( NULL != line )
-    {
-        lv_label_set_text(line, title);
-        lv_obj_set_y(line, lv_obj_get_style_y(line, LV_PART_MAIN) + SCREEN_TITLE_ALONE_DY);
-    }
-    child_hide(card, "hdr_sub");
+    return l;
 }
 
 /**
- * @brief The value's style: the kit's big digits, and the signs from the title face.
- *
- * The big face (kui_font_code) draws digits and a space only; LVGL asks a
- * face's fallback for any other character, so a copy of it that names the
- * title face draws a minus or a point there, smaller. Made on the first call,
- * on the Active Object's thread, and kept.
- *
- * @return The style, to go after kui_style_sheet_code.
+ * @brief The face a number is drawn in.
+ * @param l    The look.
+ * @param face Which of the three.
+ * @return The face.
  */
-static const lv_style_t *value_style(void)
+static const lv_font_t *face_font(const look_t *l, kode_look_face_t face)
 {
-    static lv_font_t  font;
-    static lv_style_t style;
-    static bool       ready;
+    const lv_font_t *font = &l->number_64;
 
-    if ( !ready )
+    if ( KODE_LOOK_FACE_160 == face )
     {
-        font          = kui_font_code;
-        font.fallback = &kui_font_title;
-        lv_style_init(&style);
-        lv_style_set_text_font(&style, &font);
-        ready = true;
+        font = &kui_font_hero_160;
     }
-    return &style;
+    else if ( KODE_LOOK_FACE_80 == face )
+    {
+        font = &kui_font_code_80;
+    }
+    else
+    {
+        /* the 64 px face */
+    }
+    return font;
+}
+
+/**
+ * @brief The face of the unit that stands beside a number.
+ * @param face The number's face.
+ * @return The unit's.
+ */
+static const lv_font_t *unit_font(kode_look_face_t face)
+{
+    const lv_font_t *font = &kui_font_name;
+
+    if ( KODE_LOOK_FACE_160 == face )
+    {
+        font = &kui_font_display_40;
+    }
+    return font;
+}
+
+/**
+ * @brief The width of one line of text in a face.
+ * @param font The face.
+ * @param text The line's first byte.
+ * @param len  Its bytes.
+ * @return Pixels, the glyphs' advances with their kerning.
+ */
+static int32_t text_width(const lv_font_t *font, const char *text, size_t len)
+{
+    int32_t width = 0;
+    size_t  i     = 0U;
+
+    while ( i < len )
+    {
+        const uint32_t letter = utf8_next(text, len, &i);
+        size_t         peek   = i;
+        uint32_t       next   = 0U;
+
+        if ( peek < len )
+        {
+            next = utf8_next(text, len, &peek);
+        }
+        width += (int32_t)lv_font_get_glyph_width(font, letter, next);
+    }
+    return width;
+}
+
+/**
+ * @brief How a number and its unit are drawn in the body's width.
+ * @param l      The look.
+ * @param mode   The screen's mode: where the search for a face starts.
+ * @param number The number.
+ * @param unit   Its unit; "" for none.
+ * @return The number's face, and whether the unit fits beside it.
+ */
+static kode_look_fit_t number_fit(const look_t *l, kode_look_mode_t mode, const char *number,
+                                  const char *unit)
+{
+    static const kode_look_face_t FACES[KODE_LOOK_FACE_COUNT] = { KODE_LOOK_FACE_160, KODE_LOOK_FACE_80,
+                                                                  KODE_LOOK_FACE_64 };
+    const size_t len      = strlen(number);
+    const size_t unit_len = strlen(unit);
+    int32_t      need[KODE_LOOK_FACE_COUNT];
+
+    for ( uint32_t f = 0U; f < (uint32_t)KODE_LOOK_FACE_COUNT; f++ )
+    {
+        need[FACES[f]] = text_width(face_font(l, FACES[f]), number, len);
+        if ( 0U < unit_len )
+        {
+            need[FACES[f]] += (int32_t)KODE_LOOK_UNIT_GAP + text_width(unit_font(FACES[f]), unit, unit_len);
+        }
+    }
+    return kode_look_fit(mode, number, len, need, (int32_t)KODE_CANVAS_BODY_W);
 }
 
 /**
@@ -279,73 +384,249 @@ static void button_cb(lv_event_t *e)
 }
 
 /**
- * @brief Put a line of text in a sheet's body.
- * @param body The body.
- * @param text The line.
- * @return Its label.
+ * @brief Make a label say a text, its numbers in the look's colour.
+ * @param s       The screen: its room for the marked text is used.
+ * @param label   The label.
+ * @param text    The text.
+ * @param painted true when the app gave the text a colour: it is then one colour, numbers too.
  */
-static lv_obj_t *line_create(lv_obj_t *body, const char *text)
+static void label_say(screen_t *s, lv_obj_t *label, const char *text, bool painted)
 {
-    lv_obj_t *const l = lv_label_create(body);
+    size_t marked = 0U;
 
-    lv_obj_add_style(l, &kui_style_sheet_line_c, LV_PART_MAIN);
-    lv_obj_set_width(l, lv_pct(100));
-    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
-    lv_label_set_text(l, text);
-    return l;
+    if ( !painted )
+    {
+        marked = kode_look_mark(text, KUI_PALETTE_BOLD_YELLOW, s->marked, sizeof(s->marked));
+    }
+    lv_label_set_recolor(label, 0U < marked);
+    if ( 0U < marked )
+    {
+        lv_label_set_text(label, s->marked);
+    }
+    else
+    {
+        lv_label_set_text(label, text);
+    }
 }
 
 /**
- * @brief Put a value in a sheet's body: its number, the unit under it.
- * @param body   The body.
- * @param number The number.
- * @param under  The unit, "" for none.
+ * @brief Put a label for a text in a column, dressed for the screen's mode.
+ * @param body The column.
+ * @param mode The screen's mode.
+ * @return The label, empty.
+ */
+static lv_obj_t *line_create(lv_obj_t *body, kode_look_mode_t mode)
+{
+    const look_t *const l    = look();
+    lv_obj_t *const     line = lv_label_create(body);
+
+    if ( KODE_LOOK_MANY == mode )
+    {
+        lv_obj_add_style(line, &l->row, LV_PART_MAIN);
+    }
+    else if ( KODE_LOOK_FEW == mode )
+    {
+        lv_obj_add_style(line, &l->few, LV_PART_MAIN);
+    }
+    else if ( KODE_LOOK_ONE == mode )
+    {
+        lv_obj_add_style(line, &l->sentence, LV_PART_MAIN);
+    }
+    else
+    {
+        lv_obj_add_style(line, &kui_style_sheet_line_c, LV_PART_MAIN);
+    }
+    lv_obj_set_width(line, lv_pct(100));
+    lv_label_set_long_mode(line, LV_LABEL_LONG_MODE_WRAP);
+    return line;
+}
+
+/**
+ * @brief The width of a text's widest word in a face.
+ * @param font The face.
+ * @param text The text, NUL terminated; its words are parted by spaces and new-lines.
+ * @return Pixels; 0 for a text with no word.
+ */
+static int32_t word_widest(const lv_font_t *font, const char *text)
+{
+    int32_t widest = 0;
+    size_t  at     = 0U;
+
+    while ( '\0' != text[at] )
+    {
+        size_t end = at;
+
+        while ( ('\0' != text[end]) && (TEXT_SPACE != text[end]) && (TEXT_NEWLINE != text[end]) )
+        {
+            end++;
+        }
+
+        const int32_t width = text_width(font, &text[at], end - at);
+
+        if ( width > widest )
+        {
+            widest = width;
+        }
+        at = end;
+        if ( '\0' != text[at] )
+        {
+            at++;
+        }
+    }
+    return widest;
+}
+
+/**
+ * @brief Give a sentence alone on its screen the bigger of its two faces, when it fits.
+ *
+ * It does not when a word of it is wider than the body, which would cut the
+ * word in two, or when its lines are taller than the body.
+ *
+ * @param body  The body.
+ * @param label The sentence's label, its text set.
+ * @param text  The sentence as the app wrote it.
+ */
+static void sentence_fit(const lv_obj_t *body, lv_obj_t *label, const char *text)
+{
+    bool big = (word_widest(&kui_font_display_40, text) <= (int32_t)KODE_CANVAS_BODY_W);
+
+    if ( big )
+    {
+        lv_obj_set_style_text_font(label, &kui_font_display_40, LV_PART_MAIN);
+        lv_obj_update_layout(body);
+        big = (lv_obj_get_height(label) <= lv_obj_get_height(body));
+    }
+    if ( !big )
+    {
+        lv_obj_set_style_text_font(label, &kui_font_title, LV_PART_MAIN);
+    }
+}
+
+/**
+ * @brief Put a number and the unit beside it in a column, both empty.
+ * @param parent The column.
+ * @param boxed  true to stand them in a row's box.
+ * @param unit   Out: the unit's label.
  * @return The number's label.
  */
-static lv_obj_t *value_create(lv_obj_t *body, const char *number, const char *under)
+static lv_obj_t *value_create(lv_obj_t *parent, bool boxed, lv_obj_t **unit)
 {
-    lv_obj_t *const box = kui_flex_create(body, LV_FLEX_FLOW_COLUMN, 0, 0,
-                                          LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
-                                          LV_FLEX_ALIGN_CENTER);
-    lv_obj_t *const num  = lv_label_create(box);
-    lv_obj_t *const unit = lv_label_create(box);
+    const look_t *const l   = look();
+    lv_obj_t *const     box = kui_flex_create(parent, LV_FLEX_FLOW_ROW, (int32_t)KODE_LOOK_UNIT_GAP, 0U,
+                                              LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_END,
+                                              LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *const     num = lv_label_create(box);
+    lv_obj_t *const     u   = lv_label_create(box);
 
     lv_obj_set_width(box, lv_pct(100));
-    lv_obj_add_style(num, &kui_style_sheet_code, LV_PART_MAIN);
-    lv_obj_add_style(num, value_style(), LV_PART_MAIN);
-    lv_obj_set_width(num, lv_pct(100));
-    lv_obj_set_style_text_align(num, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-    lv_label_set_long_mode(num, LV_LABEL_LONG_MODE_CLIP);
-    lv_label_set_text(num, number);
-    lv_obj_add_style(unit, &kui_style_sheet_line_c, LV_PART_MAIN);
-    lv_obj_set_width(unit, lv_pct(100));
-    lv_label_set_text(unit, under);
-    lv_obj_set_hidden(unit, '\0' == under[0]);
+    lv_obj_set_scrollable(box, false);
+    lv_obj_set_style_pad_row(box, 0, LV_PART_MAIN);
+    if ( boxed )
+    {
+        /* The room over and under is set on the box itself: the kit's box
+         * sets its own pads there, and a style's would lose to them. */
+        lv_obj_add_style(box, &l->value_row, LV_PART_MAIN);
+        lv_obj_set_style_pad_ver(box, (int32_t)KODE_LOOK_VALUE_PAD_V, LV_PART_MAIN);
+    }
+    lv_obj_add_style(num, &l->number, LV_PART_MAIN);
+    lv_obj_add_style(u, &l->unit, LV_PART_MAIN);
+    *unit = u;
     return num;
 }
 
 /**
- * @brief Put a button on the glass: a pill with only its label, centred.
+ * @brief Make a value say its number and unit, in the biggest face that fits.
+ *
+ * Beside the number the unit sits on its baseline: the two labels share their
+ * bottom edge, so the unit moves by the difference of the faces' descents,
+ * and the box grows under them by as much when that is downwards, or the unit
+ * would be drawn past its edge and cut. That room is inside what a value with
+ * a unit is counted for, KODE_SCREEN_NUMBER_H and KODE_SCREEN_LINE_H. A unit
+ * that does not fit beside the number, even in the smallest face, goes under
+ * it.
+ *
+ * @param num    The number's label.
+ * @param unit   The unit's label, in the same box.
+ * @param mode   The screen's mode.
+ * @param number The number.
+ * @param words  The unit; "" hides it.
+ */
+static void value_say(lv_obj_t *num, lv_obj_t *unit, kode_look_mode_t mode, const char *number,
+                      const char *words)
+{
+    const look_t *const    l    = look();
+    const kode_look_fit_t  fit  = number_fit(l, mode, number, words);
+    const lv_font_t *const nf   = face_font(l, fit.face);
+    const lv_font_t *const uf   = unit_font(fit.face);
+    lv_obj_t *const        box  = lv_obj_get_parent(num);
+    const bool             bare = ('\0' == words[0]);
+    int32_t                down = 0;
+
+    lv_obj_set_style_text_font(num, nf, LV_PART_MAIN);
+    lv_label_set_text(num, number);
+    lv_obj_set_style_text_font(unit, uf, LV_PART_MAIN);
+    lv_label_set_text(unit, words);
+    lv_obj_set_hidden(unit, bare);
+    if ( fit.beside )
+    {
+        if ( !bare )
+        {
+            down = (int32_t)uf->base_line - (int32_t)nf->base_line;
+        }
+        lv_obj_set_flex_flow(box, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_flex_main_place(box, LV_FLEX_ALIGN_CENTER, LV_PART_MAIN);
+        lv_obj_set_style_flex_cross_place(box, LV_FLEX_ALIGN_END, LV_PART_MAIN);
+    }
+    else
+    {
+        lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_flex_main_place(box, LV_FLEX_ALIGN_START, LV_PART_MAIN);
+        lv_obj_set_style_flex_cross_place(box, LV_FLEX_ALIGN_CENTER, LV_PART_MAIN);
+    }
+    lv_obj_set_style_translate_y(unit, down, LV_PART_MAIN);
+    if ( KODE_LOOK_MANY != mode )
+    {
+        /* A row keeps KODE_LOOK_VALUE_PAD_V under its number, more than a unit moves. */
+        int32_t under = 0;
+
+        if ( 0 < down )
+        {
+            under = down;
+        }
+        lv_obj_set_style_pad_bottom(box, under, LV_PART_MAIN);
+    }
+}
+
+/**
+ * @brief Put a button on the glass: a pill in the look's colour, its label centred.
  * @param s The screen; s->body exists.
  * @param i The widget's place.
  */
 static void button_create(screen_t *s, uint32_t i)
 {
-    lv_obj_t *const button = kui_pill_create(s->body, s->text[i], "");
+    const look_t *const l      = look();
+    lv_obj_t *const     button = lv_obj_create(s->body);
+    lv_obj_t *const     name   = lv_label_create(button);
+    int32_t             height = (int32_t)KODE_LOOK_BUTTON_H;
 
-    child_hide(button, "slot");
-    child_hide(button, "sub");
-
-    lv_obj_t *const name = lv_obj_find_by_name(button, "name");
-
-    if ( NULL != name )
+    if ( KODE_LOOK_PLAIN == s->mode )
     {
-        lv_obj_set_x(name, 0);
-        lv_obj_set_width(name, lv_pct(100));
-        lv_obj_set_align(name, LV_ALIGN_CENTER);
-        lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+        height = (int32_t)KODE_SCREEN_BUTTON_H;
     }
+    lv_obj_remove_style_all(button);
+    lv_obj_add_style(button, &l->button, LV_PART_MAIN);
+    lv_obj_add_style(button, &kui_style_pill_pressed, LV_STATE_PRESSED);
+    lv_obj_set_size(button, lv_pct(100), height);
+    lv_obj_set_scrollable(button, false);
     lv_obj_set_scroll_on_focus(button, false);
+
+    lv_obj_set_name(name, "name");
+    lv_obj_add_style(name, &l->button_text, LV_PART_MAIN);
+    lv_obj_set_size(name, lv_pct(100), lv_font_get_line_height(&kui_font_name));
+    lv_obj_set_align(name, LV_ALIGN_CENTER);
+    lv_label_set_long_mode(name, LV_LABEL_LONG_MODE_DOTS);
+    lv_label_set_text(name, s->text[i]);
+
     s->press[i].place = i;
     (void)lv_obj_add_event_cb(button, &button_cb, LV_EVENT_ALL, &s->press[i]);
     s->widget[i] = button;
@@ -355,7 +636,8 @@ static void button_create(screen_t *s, uint32_t i)
  * @brief Give widget @p i the colour kept for it, if it has one.
  *
  * Set on the default state, so the kit's held style still greys a button
- * under a finger.
+ * under a finger. A text is one colour then, its numbers too; a number that
+ * stands for its text takes the colour with its unit.
  *
  * @param s The screen; widget @p i is on the glass.
  * @param i The widget's place.
@@ -384,13 +666,17 @@ static void widget_paint(screen_t *s, uint32_t i)
         else
         {
             lv_obj_set_style_text_color(s->widget[i], c, LV_PART_MAIN);
+            if ( ((uint8_t)WIDGET_TEXT == s->kind[i]) && (NULL != s->unit_obj[i]) )
+            {
+                lv_obj_set_style_text_color(s->unit_obj[i], c, LV_PART_MAIN);
+            }
         }
     }
 }
 
 /**
  * @brief Put a canvas or an image on the glass: over its pixels, among the
- *        widgets or, at the glass's own size, over the whole card.
+ *        widgets or, at the glass's own size, over the whole page.
  * @param s The screen; s->body exists.
  * @param i The widget's place.
  */
@@ -416,20 +702,146 @@ static void canvas_create(screen_t *s, uint32_t i)
         const bool whole = (KODE_CANVAS_WIDTH_MAX == w) && (KODE_CANVAS_HEIGHT_MAX == h);
         lv_obj_t  *parent = s->body;
 
-        if ( whole && (NULL != s->card) )
+        if ( whole )
         {
-            parent = s->card;
+            parent = s->root;
         }
         lv_obj_t *const cv = lv_canvas_create(parent);
 
         lv_canvas_set_buffer(cv, pixels, (int32_t)w, (int32_t)h, cf);
         lv_obj_set_scrollable(cv, false);
-        if ( whole && (NULL != s->card) )
+        if ( whole )
         {
-            lv_obj_set_floating(cv, true);
             lv_obj_set_pos(cv, 0, 0);
         }
         s->widget[i] = cv;
+    }
+}
+
+/**
+ * @brief Read text @p i as the screen's mode draws it.
+ *
+ * A sentence, unless the text is alone on its screen and reads as a number
+ * that fits the body's width in the smallest number face: a date with its
+ * time is digits and their signs too, and wraps as a sentence.
+ *
+ * @param s The screen.
+ * @param i The text's place.
+ * @param t Out: what the text is drawn as.
+ */
+static void text_read(const screen_t *s, uint32_t i, kode_look_text_t *t)
+{
+    kode_look_read(s->text[i], t);
+    if ( KODE_LOOK_ONE != s->mode )
+    {
+        t->shape = KODE_LOOK_SENTENCE;
+    }
+    else if ( (KODE_LOOK_SENTENCE != t->shape)
+             && (text_width(&look()->number_64, &s->text[i][t->number_at], t->number_len)
+                 > (int32_t)KODE_CANVAS_BODY_W) )
+    {
+        t->shape = KODE_LOOK_SENTENCE;
+    }
+    else
+    {
+        /* a number that fits, or a sentence */
+    }
+}
+
+/**
+ * @brief Make text @p i say what is kept for it, in the labels it was given.
+ * @param s The screen; the text's labels are those of its shape.
+ * @param i The text's place.
+ */
+static void text_say(screen_t *s, uint32_t i)
+{
+    kode_look_text_t t;
+
+    text_read(s, i, &t);
+    if ( KODE_LOOK_SENTENCE == t.shape )
+    {
+        label_say(s, s->widget[i], s->text[i], WIDGET_COLOR_KIT != s->color[i]);
+        if ( KODE_LOOK_ONE == s->mode )
+        {
+            sentence_fit(s->body, s->widget[i], s->text[i]);
+        }
+    }
+    else
+    {
+        char unit[KODE_LOOK_UNIT_MAX + 1U];
+
+        (void)memcpy(unit, &s->text[i][t.unit_at], t.unit_len);
+        unit[t.unit_len] = '\0';
+        if ( NULL != s->name )
+        {
+            (void)memcpy(s->part, s->text[i], t.name_len);
+            s->part[t.name_len] = '\0';
+            lv_label_set_text(s->name, s->part);
+        }
+        (void)memcpy(s->part, &s->text[i][t.number_at], t.number_len);
+        s->part[t.number_len] = '\0';
+        value_say(s->widget[i], s->unit_obj[i], s->mode, s->part, unit);
+    }
+}
+
+/**
+ * @brief Put text @p i on the glass: a line, or alone and read as a number,
+ *        its name over the number and its unit.
+ * @param s The screen; s->body exists.
+ * @param i The text's place.
+ */
+static void text_create(screen_t *s, uint32_t i)
+{
+    kode_look_text_t t;
+
+    text_read(s, i, &t);
+    if ( KODE_LOOK_ONE == s->mode )
+    {
+        s->shape = t.shape;
+    }
+    if ( KODE_LOOK_SENTENCE == t.shape )
+    {
+        s->widget[i] = line_create(s->body, s->mode);
+    }
+    else
+    {
+        const look_t *const l   = look();
+        lv_obj_t *const     box = kui_flex_create(s->body, LV_FLEX_FLOW_COLUMN, (int32_t)KODE_LOOK_NAME_GAP,
+                                                  0U, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                                                  LV_FLEX_ALIGN_CENTER);
+
+        lv_obj_set_width(box, lv_pct(100));
+        lv_obj_set_scrollable(box, false);
+        s->name = NULL;
+        if ( KODE_LOOK_NAMED == t.shape )
+        {
+            s->name = lv_label_create(box);
+            lv_obj_add_style(s->name, &l->name, LV_PART_MAIN);
+            lv_obj_set_width(s->name, lv_pct(100));
+            lv_label_set_long_mode(s->name, LV_LABEL_LONG_MODE_WRAP);
+        }
+        s->widget[i] = value_create(box, false, &s->unit_obj[i]);
+    }
+}
+
+/**
+ * @brief Make widget @p i say what is kept for it.
+ * @param s The screen; the widget is on the glass.
+ * @param i The widget's place.
+ */
+static void widget_say(screen_t *s, uint32_t i)
+{
+    if ( (uint8_t)WIDGET_TEXT == s->kind[i] )
+    {
+        text_say(s, i);
+    }
+    else if ( (uint8_t)WIDGET_VALUE == s->kind[i] )
+    {
+        value_say(s->widget[i], s->unit_obj[i], s->mode, s->text[i], s->unit[i]);
+    }
+    else
+    {
+        /* a button keeps its label, a canvas its pixels */
     }
 }
 
@@ -440,9 +852,11 @@ static void canvas_create(screen_t *s, uint32_t i)
  */
 static void widget_create(screen_t *s, uint32_t i)
 {
+    s->widget[i]   = NULL;
+    s->unit_obj[i] = NULL;
     if ( (uint8_t)WIDGET_VALUE == s->kind[i] )
     {
-        s->widget[i] = value_create(s->body, s->text[i], s->unit[i]);
+        s->widget[i] = value_create(s->body, KODE_LOOK_MANY == s->mode, &s->unit_obj[i]);
     }
     else if ( (uint8_t)WIDGET_BUTTON == s->kind[i] )
     {
@@ -454,68 +868,128 @@ static void widget_create(screen_t *s, uint32_t i)
     }
     else
     {
-        s->widget[i] = line_create(s->body, s->text[i]);
+        text_create(s, i);
     }
     widget_paint(s, i);
+    widget_say(s, i);
 }
 
 /**
- * @brief Put a sheet on the glass, its header filled and its body empty.
- * @param title The title; "" for no header.
- * @param card  Out: its card; NULL when the kit's sheet has none.
- * @param body  Out: the column its widgets go in; NULL likewise.
- * @return The sheet.
+ * @brief Stand a column's widgets in the middle of it, or at its top when they are taller.
+ *
+ * The column lays from its top, so one taller than it scrolls from its first
+ * widget; the room left over is split by a pad above them. How tall the
+ * widgets are does not depend on that pad, so it is measured as they stand
+ * and the pad changes only when it must.
+ *
+ * @param body The column.
  */
-static lv_obj_t *sheet_create(const char *title, lv_obj_t **card, lv_obj_t **body)
+static void body_center(lv_obj_t *body)
 {
-    lv_obj_t *const root = kui_sheet_create(lv_screen_active());
-    lv_obj_t *const c    = lv_obj_find_by_name(root, "card");
-    lv_obj_t       *b    = NULL;
+    lv_obj_update_layout(body);
 
-    if ( NULL != c )
+    const uint32_t count  = lv_obj_get_child_count(body);
+    int32_t        top    = 0;
+    int32_t        bottom = 0;
+    int32_t        pad    = 0;
+    bool           any    = false;
+
+    for ( uint32_t n = 0U; n < count; n++ )
     {
-        b = lv_obj_find_by_name(c, "body");
-        child_hide(c, "handle");
-        if ( '\0' != title[0] )
+        const lv_obj_t *const child = lv_obj_get_child(body, (int32_t)n);
+        const int32_t         y     = lv_obj_get_y(child);
+        const int32_t         end   = y + lv_obj_get_height(child);
+
+        if ( (!any) || (y < top) )
         {
-            header_set(c, title);
-            if ( (NULL != b)
-                && (lv_obj_get_style_height(b, LV_PART_MAIN) != (int32_t)KODE_CANVAS_BODY_H_TITLE) )
-            {
-                KLOG_E(TAG, "the sheet's body is not %" PRIu32 " px tall; a canvas may be cropped",
-                       (uint32_t)KODE_CANVAS_BODY_H_TITLE);
-            }
+            top = y;
         }
-        else
+        if ( (!any) || (end > bottom) )
         {
-            child_hide(c, "hdr_disc");
-            child_hide(c, "hdr_title");
-            child_hide(c, "hdr_sub");
-            if ( NULL != b )
-            {
-                lv_obj_set_y(b, KUI_SCREEN_TOP);
-                lv_obj_set_height(b, (int32_t)KODE_CANVAS_BODY_H_BARE);
-            }
+            bottom = end;
         }
+        any = true;
     }
-    if ( NULL == b )
+
+    const int32_t spare = lv_obj_get_height(body) - (bottom - top);
+
+    if ( any && (0 < spare) )
     {
-        KLOG_E(TAG, "the kit's sheet has no body; the screen stays empty");
+        pad = spare / LOOK_HALVES;
     }
-    else
+    if ( lv_obj_get_style_pad_top(body, LV_PART_MAIN) != pad )
     {
-        lv_obj_set_flex_align(b, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
-                              LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_top(body, pad, LV_PART_MAIN);
     }
-    *card = c;
-    *body = b;
+}
+
+/**
+ * @brief Put an empty page on the glass: its title, when it has one, and the column under it.
+ * @param title The title; "" for none.
+ * @param mode  How its widgets will be drawn: rows stand closer than lines.
+ * @param body  Out: the column its widgets go in.
+ * @return The page.
+ */
+static lv_obj_t *page_create(const char *title, kode_look_mode_t mode, lv_obj_t **body)
+{
+    const look_t *const l    = look();
+    lv_obj_t *const     root = lv_obj_create(lv_screen_active());
+    int32_t             top  = KUI_SCREEN_TOP;
+    int32_t             tall = (int32_t)KODE_CANVAS_BODY_H_BARE;
+    int32_t             gap  = (int32_t)KODE_SCREEN_GAP_H;
+
+    lv_obj_remove_style_all(root);
+    lv_obj_set_pos(root, 0, 0);
+    lv_obj_set_size(root, (int32_t)KBSP_LCD_H_RES, (int32_t)KBSP_LCD_V_RES);
+    lv_obj_set_scrollable(root, false);
+    if ( '\0' != title[0] )
+    {
+        lv_obj_t *const head = lv_label_create(root);
+
+        lv_obj_add_style(head, &l->title, LV_PART_MAIN);
+        lv_obj_set_align(head, LV_ALIGN_TOP_MID);
+        lv_obj_set_y(head, (int32_t)KODE_LOOK_TITLE_Y);
+        lv_obj_set_size(head, (int32_t)KODE_LOOK_TITLE_W, lv_font_get_line_height(&kui_font_name));
+        lv_label_set_long_mode(head, LV_LABEL_LONG_MODE_DOTS);
+        lv_label_set_text(head, title);
+        top  = (int32_t)KODE_LOOK_BODY_Y;
+        tall = (int32_t)KODE_LOOK_BODY_H;
+    }
+    if ( KODE_LOOK_MANY == mode )
+    {
+        gap = (int32_t)KODE_LOOK_ROW_GAP;
+    }
+
+    lv_obj_t *const column = kui_flex_create(root, LV_FLEX_FLOW_COLUMN, gap, 0U, LV_FLEX_ALIGN_START,
+                                             LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_set_pos(column, KUI_SCREEN_SIDE, top);
+    lv_obj_set_size(column, (int32_t)KODE_CANVAS_BODY_W, tall);
+    lv_obj_add_style(column, &kui_style_scrollbar_hidden, LV_PART_SCROLLBAR);
+    *body = column;
     return root;
+}
+
+/**
+ * @brief How the screen kept is drawn.
+ * @param s The screen.
+ * @return Its mode.
+ */
+static kode_look_mode_t screen_mode(const screen_t *s)
+{
+    bool pixels = false;
+
+    for ( uint32_t i = 0U; i < s->count; i++ )
+    {
+        pixels = pixels || ((uint8_t)WIDGET_CANVAS == s->kind[i]) || ((uint8_t)WIDGET_IMAGE == s->kind[i]);
+    }
+    return kode_look_mode(s->count, pixels);
 }
 
 /**
  * @brief Build the whole screen from what is kept, in place of the last one.
  *
- * Hidden while the calibration's sheet is up.
+ * Hidden while the calibration's page is up.
  *
  * @param s The screen; LVGL is open.
  */
@@ -525,19 +999,69 @@ static void screen_build(screen_t *s)
     {
         lv_obj_delete(s->root);
     }
-    s->root = sheet_create(s->title, &s->card, &s->body);
-    if ( NULL != s->body )
+    s->mode  = screen_mode(s);
+    s->shape = KODE_LOOK_SENTENCE;
+    s->name  = NULL;
+    (void)memset(s->widget, 0, sizeof(s->widget));
+    (void)memset(s->unit_obj, 0, sizeof(s->unit_obj));
+    s->root = page_create(s->title, s->mode, &s->body);
+    for ( uint32_t i = 0U; i < s->count; i++ )
     {
-        for ( uint32_t i = 0U; i < s->count; i++ )
-        {
-            widget_create(s, i);
-        }
+        widget_create(s, i);
     }
+    body_center(s->body);
     lv_obj_set_hidden(s->root, NULL != s->compass.root);
 }
 
 /**
- * @brief Make the glass show what is kept of the calibration's sheet: up over
+ * @brief Put the widget just kept on the glass: under the others, or with all
+ *        of them drawn again when it changes how big they are.
+ * @param s The screen; LVGL is open.
+ * @param i The widget's place, the last.
+ */
+static void widget_added(screen_t *s, uint32_t i)
+{
+    if ( screen_mode(s) != s->mode )
+    {
+        screen_build(s);
+    }
+    else
+    {
+        widget_create(s, i);
+        body_center(s->body);
+    }
+}
+
+/**
+ * @brief Show what widget @p i now says: in its labels, or with the screen
+ *        built again when a text alone stops or starts reading as a number.
+ * @param s The screen; LVGL is open.
+ * @param i The widget's place.
+ */
+static void widget_changed(screen_t *s, uint32_t i)
+{
+    bool same = true;
+
+    if ( ((uint8_t)WIDGET_TEXT == s->kind[i]) && (KODE_LOOK_ONE == s->mode) )
+    {
+        kode_look_text_t t;
+
+        text_read(s, i, &t);
+        same = (t.shape == s->shape);
+    }
+    if ( same )
+    {
+        widget_say(s, i);
+        body_center(s->body);
+    }
+    else
+    {
+        screen_build(s);
+    }
+}
+
+/**
+ * @brief Make the glass show what is kept of the calibration's page: up over
  *        the app's screen, or down with that screen back.
  * @param s The screen; LVGL is open and the app's screen is built.
  */
@@ -551,10 +1075,13 @@ static void compass_show(screen_t *s)
         {
             lv_obj_delete(k->root);
             lv_obj_set_hidden(s->root, false);
+            body_center(s->body);
         }
         k->root = NULL;
+        k->body = NULL;
         k->ask  = NULL;
         k->num  = NULL;
+        k->unit = NULL;
     }
     else
     {
@@ -563,26 +1090,14 @@ static void compass_show(screen_t *s)
         (void)snprintf(pct, sizeof(pct), "%" PRIu32, k->pct);
         if ( NULL == k->root )
         {
-            lv_obj_t *card = NULL;
-            lv_obj_t *body = NULL;
-
-            k->root = sheet_create(COMPASS_TITLE, &card, &body);
-            if ( NULL != body )
-            {
-                k->ask = line_create(body, k->line);
-                k->num = value_create(body, pct, COMPASS_UNIT);
-            }
+            k->root = page_create(COMPASS_TITLE, KODE_LOOK_FEW, &k->body);
+            k->ask  = line_create(k->body, KODE_LOOK_FEW);
+            k->num  = value_create(k->body, false, &k->unit);
             lv_obj_set_hidden(s->root, true);
         }
-        else if ( NULL != k->ask )
-        {
-            lv_label_set_text(k->ask, k->line);
-            lv_label_set_text(k->num, pct);
-        }
-        else
-        {
-            /* a sheet with no body says nothing */
-        }
+        label_say(s, k->ask, k->line, false);
+        value_say(k->num, k->unit, KODE_LOOK_FEW, pct, COMPASS_UNIT);
+        body_center(k->body);
     }
 }
 
@@ -617,7 +1132,7 @@ static void widget_keep(screen_t *s, KodeScreenReqEvt const *r, uint8_t kind)
         s->count++;
         if ( s->open && (NULL != s->body) )
         {
-            widget_create(s, i);
+            widget_added(s, i);
         }
     }
     else
@@ -649,7 +1164,7 @@ static void canvas_keep(screen_t *s, KodeScreenReqEvt const *r, uint8_t kind)
         s->count++;
         if ( s->open && (NULL != s->body) )
         {
-            widget_create(s, i);
+            widget_added(s, i);
         }
     }
     else
@@ -1060,7 +1575,7 @@ static void request_apply(screen_t *s, KodeScreenReqEvt const *r)
                 s->text[i][KODE_SCREEN_TEXT_MAX - 1U] = '\0';
                 if ( s->open && (NULL != s->body) )
                 {
-                    lv_label_set_text(s->widget[i], s->text[i]);
+                    widget_changed(s, i);
                 }
             }
             else
@@ -1077,6 +1592,7 @@ static void request_apply(screen_t *s, KodeScreenReqEvt const *r)
                 if ( s->open && (NULL != s->body) )
                 {
                     widget_paint(s, i);
+                    widget_say(s, i);
                 }
             }
             else

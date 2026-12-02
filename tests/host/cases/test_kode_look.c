@@ -1,0 +1,358 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/**
+ * @file test_kode_look.c
+ * @brief How a screen is drawn from what it holds: the mode, a text read as a number, the faces, the marks.
+ */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "unity.h"
+
+#include "kode_look.h"
+
+/** @brief Bytes of the marked text a case asks for. */
+#define MARKED_BYTES 96U
+
+/** @brief The colour the cases mark numbers with. */
+#define YELLOW 0xFFAC00U
+
+/** @brief Bytes of a part copied out of a text. */
+#define PART_BYTES 32U
+
+/** @brief The room the fitting cases give a number and its unit, px. */
+#define ROOM 346
+
+/** @brief The Greek letter mu, two bytes of UTF-8. */
+#define MU "\xC2\xB5"
+
+/** @brief The degree sign, two bytes of UTF-8. */
+#define DEGREE "\xC2\xB0"
+
+/** @brief The letter e with an acute accent, two bytes of UTF-8. */
+#define E_ACUTE "\xC3\xA9"
+
+/**
+ * @brief Copy a part of a text out as a string.
+ * @param text The text.
+ * @param at   Where the part starts.
+ * @param len  Its bytes, under PART_BYTES.
+ * @param out  PART_BYTES of room.
+ */
+static void part(const char *text, size_t at, size_t len, char *out)
+{
+    TEST_ASSERT_LESS_THAN(PART_BYTES, len);
+    (void)memcpy(out, &text[at], len);
+    out[len] = '\0';
+}
+
+/**
+ * @brief Check that a text reads as a name, a number and a unit.
+ * @param text   The text.
+ * @param name   The name expected.
+ * @param number The number expected.
+ * @param unit   The unit expected; "" for none.
+ */
+static void expect_named(const char *text, const char *name, const char *number, const char *unit)
+{
+    kode_look_text_t t;
+    char             got[PART_BYTES];
+
+    kode_look_read(text, &t);
+    TEST_ASSERT_EQUAL_MESSAGE(KODE_LOOK_NAMED, t.shape, text);
+    part(text, 0U, t.name_len, got);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(name, got, text);
+    part(text, t.number_at, t.number_len, got);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(number, got, text);
+    part(text, t.unit_at, t.unit_len, got);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(unit, got, text);
+}
+
+/**
+ * @brief The shape a text reads as.
+ * @param text The text.
+ * @return Its shape.
+ */
+static kode_look_shape_t shape_of(const char *text)
+{
+    kode_look_text_t t;
+
+    kode_look_read(text, &t);
+    return t.shape;
+}
+
+/**
+ * @brief Check what a text is marked as.
+ * @param text   The text.
+ * @param marked The marked text expected; "" when it is drawn as it is.
+ */
+static void expect_mark(const char *text, const char *marked)
+{
+    char         out[MARKED_BYTES];
+    const size_t n = kode_look_mark(text, YELLOW, out, sizeof(out));
+
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(marked, out, text);
+    TEST_ASSERT_EQUAL_MESSAGE(strlen(marked), n, text);
+}
+
+/**
+ * @brief Check how a number is fitted in ROOM pixels.
+ * @param mode   The screen's mode.
+ * @param number The number.
+ * @param w160   What it takes with its unit in the 160 px face.
+ * @param w80    The same in the 80 px face.
+ * @param w64    The same in the 64 px face.
+ * @param face   The face expected.
+ * @param beside Whether the unit is expected beside the number.
+ */
+static void expect_fit(kode_look_mode_t mode, const char *number, int32_t w160, int32_t w80, int32_t w64,
+                       kode_look_face_t face, bool beside)
+{
+    int32_t need[KODE_LOOK_FACE_COUNT];
+
+    need[KODE_LOOK_FACE_160] = w160;
+    need[KODE_LOOK_FACE_80]  = w80;
+    need[KODE_LOOK_FACE_64]  = w64;
+
+    const kode_look_fit_t fit = kode_look_fit(mode, number, strlen(number), need, ROOM);
+
+    TEST_ASSERT_EQUAL_MESSAGE(face, fit.face, number);
+    TEST_ASSERT_EQUAL_MESSAGE(beside, fit.beside, number);
+}
+
+TEST_CASE("a screen's mode follows how many widgets it holds", "[kode_look]")
+{
+    TEST_ASSERT_EQUAL(KODE_LOOK_ONE, kode_look_mode(0U, false));
+    TEST_ASSERT_EQUAL(KODE_LOOK_ONE, kode_look_mode(1U, false));
+    TEST_ASSERT_EQUAL(KODE_LOOK_FEW, kode_look_mode(2U, false));
+    TEST_ASSERT_EQUAL(KODE_LOOK_FEW, kode_look_mode(3U, false));
+    TEST_ASSERT_EQUAL(KODE_LOOK_MANY, kode_look_mode(4U, false));
+    TEST_ASSERT_EQUAL(KODE_LOOK_MANY, kode_look_mode(32U, false));
+}
+
+TEST_CASE("a screen with a canvas or an image is plain, whatever else it holds", "[kode_look]")
+{
+    TEST_ASSERT_EQUAL(KODE_LOOK_PLAIN, kode_look_mode(1U, true));
+    TEST_ASSERT_EQUAL(KODE_LOOK_PLAIN, kode_look_mode(3U, true));
+    TEST_ASSERT_EQUAL(KODE_LOOK_PLAIN, kode_look_mode(9U, true));
+}
+
+TEST_CASE("a name, a colon and a number read as a named number", "[kode_look]")
+{
+    expect_named("Presses: 2", "Presses", "2", "");
+    expect_named("Level: 100 %", "Level", "100", "%");
+    expect_named("Voltage: 4157 mV", "Voltage", "4157", "mV");
+    expect_named("Temperature: -12.5 C", "Temperature", "-12.5", "C");
+    expect_named("x: -0.03 g", "x", "-0.03", "g");
+    expect_named("Top speed: 7 km/h", "Top speed", "7", "km/h");
+    expect_named("n: 123456789", "n", "123456789", "");
+    expect_named("d: 1 123456789012345", "d", "1", "123456789012345");
+}
+
+TEST_CASE("a named number's sign and point count among its nine characters", "[kode_look]")
+{
+    expect_named("x: -12345678", "x", "-12345678", "");
+    expect_named("x: 1234.5678", "x", "1234.5678", "");
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("x: -123456789"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("x: 12345.6789"));
+}
+
+TEST_CASE("a unit is measured in bytes, whatever its letters", "[kode_look]")
+{
+    expect_named("t: 5 " DEGREE "C", "t", "5", DEGREE "C");
+    expect_named("d: 1 " MU MU MU MU MU MU MU "g", "d", "1", MU MU MU MU MU MU MU "g");
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("d: 1 " MU MU MU MU MU MU MU MU));
+}
+
+TEST_CASE("a text that only looks like a named number is a sentence", "[kode_look]")
+{
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("Press the top button"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("up: up, presses 2"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("Offline: no network: call first"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("Presses:2"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("Level: 100 % full"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("Level: 12. %"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("Level: - %"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("Level: 100 "));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("Time: 15:21"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("n: 1234567890"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("d: 1 1234567890123456"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("Tag 04A1B2C3"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of(""));
+}
+
+TEST_CASE("a text of digits and their signs alone is a number", "[kode_look]")
+{
+    kode_look_text_t t;
+
+    kode_look_read("15:21:54", &t);
+    TEST_ASSERT_EQUAL(KODE_LOOK_NUMBER, t.shape);
+    TEST_ASSERT_EQUAL(0U, t.number_at);
+    TEST_ASSERT_EQUAL(8U, t.number_len);
+    TEST_ASSERT_EQUAL(0U, t.unit_len);
+    TEST_ASSERT_EQUAL(KODE_LOOK_NUMBER, shape_of("42"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_NUMBER, shape_of("-12.5"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_NUMBER, shape_of("60 %"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_NUMBER, shape_of("3/4"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_NUMBER, shape_of(": 2"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("15:21 h"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("x 120, y 300"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("--"));
+    TEST_ASSERT_EQUAL(KODE_LOOK_SENTENCE, shape_of("%"));
+}
+
+TEST_CASE("each mode starts from its biggest number face", "[kode_look]")
+{
+    TEST_ASSERT_EQUAL(KODE_LOOK_FACE_160, kode_look_face_first(KODE_LOOK_ONE));
+    TEST_ASSERT_EQUAL(KODE_LOOK_FACE_80, kode_look_face_first(KODE_LOOK_FEW));
+    TEST_ASSERT_EQUAL(KODE_LOOK_FACE_64, kode_look_face_first(KODE_LOOK_MANY));
+    TEST_ASSERT_EQUAL(KODE_LOOK_FACE_64, kode_look_face_first(KODE_LOOK_PLAIN));
+}
+
+TEST_CASE("a face has a number only when it draws every character of it", "[kode_look]")
+{
+    TEST_ASSERT_TRUE(kode_look_face_has(KODE_LOOK_FACE_160, "100", 3U));
+    TEST_ASSERT_TRUE(kode_look_face_has(KODE_LOOK_FACE_160, "60 %", 4U));
+    TEST_ASSERT_FALSE(kode_look_face_has(KODE_LOOK_FACE_160, "-5", 2U));
+    TEST_ASSERT_FALSE(kode_look_face_has(KODE_LOOK_FACE_160, "1.5", 3U));
+    TEST_ASSERT_FALSE(kode_look_face_has(KODE_LOOK_FACE_160, "15:21", 5U));
+    TEST_ASSERT_TRUE(kode_look_face_has(KODE_LOOK_FACE_80, "-12.5", 5U));
+    TEST_ASSERT_TRUE(kode_look_face_has(KODE_LOOK_FACE_80, "15:21:54", 8U));
+    TEST_ASSERT_TRUE(kode_look_face_has(KODE_LOOK_FACE_80, "+3/4 %", 6U));
+    TEST_ASSERT_FALSE(kode_look_face_has(KODE_LOOK_FACE_80, "1,5", 3U));
+    TEST_ASSERT_FALSE(kode_look_face_has(KODE_LOOK_FACE_80, "0x1F", 4U));
+    TEST_ASSERT_TRUE(kode_look_face_has(KODE_LOOK_FACE_64, "0x1F", 4U));
+    TEST_ASSERT_TRUE(kode_look_face_has(KODE_LOOK_FACE_64, "1,5", 3U));
+}
+
+TEST_CASE("a face is asked only about the bytes it is given", "[kode_look]")
+{
+    TEST_ASSERT_TRUE(kode_look_face_has(KODE_LOOK_FACE_160, "100 mV", 3U));
+    TEST_ASSERT_TRUE(kode_look_face_has(KODE_LOOK_FACE_160, "", 0U));
+}
+
+TEST_CASE("a number takes the biggest face of its mode that has it and fits", "[kode_look]")
+{
+    expect_fit(KODE_LOOK_ONE, "87", 300, 150, 120, KODE_LOOK_FACE_160, true);
+    expect_fit(KODE_LOOK_ONE, "87", ROOM, 150, 120, KODE_LOOK_FACE_160, true);
+    expect_fit(KODE_LOOK_ONE, "87", ROOM + 1, 150, 120, KODE_LOOK_FACE_80, true);
+    expect_fit(KODE_LOOK_ONE, "87", 400, 400, 120, KODE_LOOK_FACE_64, true);
+    expect_fit(KODE_LOOK_ONE, "-5", 100, 100, 100, KODE_LOOK_FACE_80, true);
+    expect_fit(KODE_LOOK_ONE, "0x1F", 100, 100, 100, KODE_LOOK_FACE_64, true);
+    expect_fit(KODE_LOOK_FEW, "87", 100, 150, 120, KODE_LOOK_FACE_80, true);
+    expect_fit(KODE_LOOK_FEW, "87", 100, 400, 120, KODE_LOOK_FACE_64, true);
+    expect_fit(KODE_LOOK_MANY, "87", 100, 100, 120, KODE_LOOK_FACE_64, true);
+    expect_fit(KODE_LOOK_PLAIN, "87", 100, 100, 120, KODE_LOOK_FACE_64, true);
+}
+
+TEST_CASE("a number too wide with its unit in every face has the unit under it", "[kode_look]")
+{
+    expect_fit(KODE_LOOK_ONE, "87", 900, 500, ROOM + 1, KODE_LOOK_FACE_64, false);
+    expect_fit(KODE_LOOK_FEW, "87", 100, 500, 400, KODE_LOOK_FACE_64, false);
+    expect_fit(KODE_LOOK_MANY, "87", 100, 100, 400, KODE_LOOK_FACE_64, false);
+    expect_fit(KODE_LOOK_PLAIN, "87", 100, 100, 400, KODE_LOOK_FACE_64, false);
+    expect_fit(KODE_LOOK_ONE, "0x1F", 100, 100, 400, KODE_LOOK_FACE_64, false);
+}
+
+TEST_CASE("each number of a text is marked whole", "[kode_look]")
+{
+    expect_mark("Level: 100 %", "Level: #FFAC00 100# %");
+    expect_mark("x: -0.03 g", "x: #FFAC00 -0.03# g");
+    expect_mark("15:21:54", "#FFAC00 15:21:54#");
+    expect_mark("up: up, presses 2", "up: up, presses #FFAC00 2#");
+    expect_mark("x 120, y 300", "x #FFAC00 120#, y #FFAC00 300#");
+    expect_mark("Level: 100%", "Level: #FFAC00 100#%");
+}
+
+TEST_CASE("digits joined by points and colons are one number", "[kode_look]")
+{
+    expect_mark("1.2.3", "#FFAC00 1.2.3#");
+    expect_mark("12:30.5", "#FFAC00 12:30.5#");
+    expect_mark("at 192.168.1.100 now", "at #FFAC00 192.168.1.100# now");
+    expect_mark("1..2", "#FFAC00 1#..#FFAC00 2#");
+}
+
+TEST_CASE("digits a letter or an underscore touches are part of a word and stay as they are", "[kode_look]")
+{
+    expect_mark("button_2", "");
+    expect_mark("GPIO_8", "");
+    expect_mark("2_3", "");
+    expect_mark("a_1 and 2", "a_1 and #FFAC00 2#");
+    expect_mark("IO8 to IO21", "");
+    expect_mark("v1.2.3", "");
+    expect_mark("KODE1R8JZ1R7783", "");
+    expect_mark("Tag 04A1B2C3", "");
+    expect_mark("5V", "");
+    expect_mark("5V and 12 ms", "5V and #FFAC00 12# ms");
+    expect_mark("the 3rd of 4", "the 3rd of #FFAC00 4#");
+    expect_mark("x-1", "x-#FFAC00 1#");
+}
+
+TEST_CASE("only an ASCII letter makes digits part of a word", "[kode_look]")
+{
+    expect_mark("23" DEGREE "C", "#FFAC00 23#" DEGREE "C");
+    expect_mark("caf" E_ACUTE "5", "caf" E_ACUTE "#FFAC00 5#");
+}
+
+TEST_CASE("a minus is a number's only when nothing of a word stands before it", "[kode_look]")
+{
+    expect_mark("-5", "#FFAC00 -5#");
+    expect_mark("from -5 to 5", "from #FFAC00 -5# to #FFAC00 5#");
+    expect_mark("3-1", "#FFAC00 3#-#FFAC00 1#");
+    expect_mark("5.", "#FFAC00 5#.");
+    expect_mark("5:", "#FFAC00 5#:");
+}
+
+TEST_CASE("a text with no number, or with the recolour's own character, is drawn as it is", "[kode_look]")
+{
+    expect_mark("Press the top button", "");
+    expect_mark("", "");
+    expect_mark("Channel #3", "");
+    expect_mark("3 # 4", "");
+}
+
+TEST_CASE("a marked text that does not fit is drawn as it is", "[kode_look]")
+{
+    char   out[MARKED_BYTES];
+    size_t n;
+
+    /* "a #FFAC00 1#" is 12 bytes and its NUL. */
+    n = kode_look_mark("a 1", YELLOW, out, 13U);
+    TEST_ASSERT_EQUAL(12U, n);
+    TEST_ASSERT_EQUAL_STRING("a #FFAC00 1#", out);
+    n = kode_look_mark("a 1", YELLOW, out, 12U);
+    TEST_ASSERT_EQUAL(0U, n);
+    TEST_ASSERT_EQUAL_STRING("", out);
+    n = kode_look_mark("abc 1", YELLOW, out, 3U);
+    TEST_ASSERT_EQUAL(0U, n);
+    TEST_ASSERT_EQUAL_STRING("", out);
+}
+
+TEST_CASE("what follows a marked number must fit too", "[kode_look]")
+{
+    char   out[MARKED_BYTES];
+    size_t n;
+
+    /* "#FFAC00 1# ab" is 13 bytes and its NUL. */
+    n = kode_look_mark("1 ab", YELLOW, out, 14U);
+    TEST_ASSERT_EQUAL(13U, n);
+    TEST_ASSERT_EQUAL_STRING("#FFAC00 1# ab", out);
+    n = kode_look_mark("1 ab", YELLOW, out, 13U);
+    TEST_ASSERT_EQUAL(0U, n);
+    TEST_ASSERT_EQUAL_STRING("", out);
+    /* A word's digits are copied whole or not at all. */
+    n = kode_look_mark("IO12345 6", YELLOW, out, 7U);
+    TEST_ASSERT_EQUAL(0U, n);
+    TEST_ASSERT_EQUAL_STRING("", out);
+}
+
+TEST_CASE("a colour is written as six hex digits", "[kode_look]")
+{
+    char out[MARKED_BYTES];
+
+    (void)kode_look_mark("7", 0x00028AU, out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("#00028A 7#", out);
+    (void)kode_look_mark("7", 0xDED7CDU, out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("#DED7CD 7#", out);
+}

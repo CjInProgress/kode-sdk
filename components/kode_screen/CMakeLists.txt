@@ -5,7 +5,8 @@
 # Two halves. kode_widget.c, kode_canvas.c, kode_png.c and kode_compass.c run in the
 # app's tasks: they post, draw, read PNG files and guide the compass.
 # kode_screen.c runs on the standard layer's Active Object, drives kscreen and
-# is the only file that calls LVGL. They meet
+# is the only file that calls LVGL; kode_look.c holds what it decides about a
+# screen's look, with no LVGL, so the host suite can run it. They meet
 # kode through kode_internal.h, the table the Active Object takes, the post
 # it offers and the call prologue.
 #
@@ -13,7 +14,8 @@
 # kode.h. kscreen and kui are private: the screen is built with them, and an
 # app that draws through kode.h never names an LVGL type.
 idf_component_register(
-    SRCS "src/kode_widget.c" "src/kode_canvas.c" "src/kode_png.c" "src/kode_compass.c" "src/kode_screen.c"
+    SRCS "src/kode_widget.c" "src/kode_canvas.c" "src/kode_png.c" "src/kode_compass.c" "src/kode_look.c"
+         "src/kode_screen.c"
     PRIV_INCLUDE_DIRS "src"
     REQUIRES kode
     PRIV_REQUIRES kscreen kui kbsp kdrv khal klog kqp

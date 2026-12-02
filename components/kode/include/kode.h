@@ -2958,9 +2958,13 @@ bool kode_touch_read(int16_t *x, int16_t *y);
 
 /* ---- Screen ---- */
 
-/* One screen on the glass at a time: a header with a title, or none, and its
- * widgets under it, top to bottom and centred, in the order they are added.
- * Widgets added before any kode_screen_new() go on a screen with no header. A call
+/* One screen on the glass at a time: its title at the top, or none, and its
+ * widgets under it in the order they are added, in the middle of the glass.
+ * The less a screen holds, the bigger it is drawn: one widget as big as the
+ * glass allows, two or three as big lines, four or more as rows. A screen that
+ * holds a canvas or an image draws its other widgets at one size, so the room
+ * a canvas is promised holds.
+ * Widgets added before any kode_screen_new() go on a screen with no title. A call
  * checks what it is given, hands the screen a copy and returns; while the
  * screen is behind it waits up to KODE_SCREEN_BUSY_MS, after any screen calls
  * of other tasks ahead of it, so a wait can be longer. The calls live in the
@@ -2989,6 +2993,15 @@ bool kode_screen_new(const char *title);
 
 /**
  * @brief Add a line of text under the screen's last widget; a long one wraps.
+ *
+ * A number that stands by itself in the text is drawn in yellow; digits a
+ * letter or an underscore touches, as in `IO8`, `GPIO_8` or a serial, are
+ * not. Alone on its screen, a text of the form `name: number` or
+ * `name: number unit`, or one made only of digits, spaces and `% + - . / :`,
+ * is drawn as that number, as kode_screen_add_value() draws one; when the
+ * number is too wide for the screen, as a date with its time is, the text
+ * stays a sentence.
+ *
  * @param text At most KODE_WIDGET_TEXT_MAX - 1 bytes; copied.
  * @return The widget; 0 with kode_error() saying why, also when the screen
  *         already holds KODE_WIDGETS_MAX.
@@ -2996,10 +3009,17 @@ bool kode_screen_new(const char *title);
 kode_widget_t kode_screen_add_text(const char *text);
 
 /**
- * @brief Add a value: a number in the kit's big face, its unit under it.
+ * @brief Add a value: a number in the biggest face that fits, its unit beside it.
  *
- * The big face draws digits and a space; a sign or a point comes out in the
- * kit's title face, smaller. A number wider than the glass is clipped.
+ * The kit has three faces for a number. The biggest draws digits, a space and
+ * `%`; the next those and `+ - . / :`; the smallest draws digits and a space,
+ * and any other character comes out in the kit's title face, smaller. Alone
+ * on its screen a number is tried in the biggest first, with one or two other
+ * widgets in the next, and on any other screen it is drawn in the smallest.
+ * It takes the first of them that has all its characters and fits the
+ * screen's width with its unit beside it. When none does, the unit goes under
+ * the number in the smallest; a number too wide for that face by itself is
+ * clipped.
  *
  * @param number At most KODE_VALUE_NUMBER_MAX - 1 bytes; copied.
  * @param unit   At most KODE_VALUE_UNIT_MAX - 1 bytes; copied. NULL for none.
@@ -3009,10 +3029,10 @@ kode_widget_t kode_screen_add_text(const char *text);
 kode_widget_t kode_screen_add_value(const char *number, const char *unit);
 
 /**
- * @brief Add a button: a pill with the label on it.
- * @param label At most KODE_BUTTON_LABEL_MAX - 1 bytes; copied. Another
- *              button of the screen may not spell it the same apart from ASCII
- *              case.
+ * @brief Add a button: a yellow pill with the label on it.
+ * @param label At most KODE_BUTTON_LABEL_MAX - 1 bytes; copied. One too long
+ *              for the pill ends in dots. Another button of the screen may
+ *              not spell it the same apart from ASCII case.
  * @return The widget; 0 with kode_error() saying why, also when the screen
  *         already holds KODE_WIDGETS_MAX.
  */
@@ -3035,7 +3055,8 @@ bool kode_widget_set_text(kode_widget_t p, const char *fmt, ...) KODE_PRINTF_FOR
  * @brief Paint a widget: a button's fill, a text's letters or a value's number.
  *
  * A button keeps its label readable: dark letters on a light fill, light ones
- * on a dark fill, and it still greys while a finger holds it. The colour stays
+ * on a dark fill, and it still greys while a finger holds it. A text is drawn
+ * whole in its colour, its numbers too. The colour stays
  * until the next kode_screen_new(). A canvas or an image has no colour of its own.
  *
  * @param p     A widget of the current screen.
