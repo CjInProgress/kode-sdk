@@ -30,8 +30,10 @@ extern "C" {
  * brings raises it, and each release of the SDK states it beside the kode_c5
  * release it carries. */
 
-/** @brief The oldest kode_c5 release this firmware works with. */
-#define KDRV_C5_RELEASE_MIN        "0.1.0"
+/** @brief The oldest kode_c5 release this firmware works with: 0.1.4 brings
+ *         the infrared capture with pauses up to 32 ms and the count of the
+ *         frames the link loses. */
+#define KDRV_C5_RELEASE_MIN        "0.1.4"
 
 /** @brief The release a kode_c5 from before its own releases counts as. Those
  *         images stamped esp-hosted's version instead, so one of them could

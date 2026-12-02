@@ -15239,6 +15239,21 @@ TEST_CASE("a kode_c5 older than the minimum reads old in the link's state, "
                             ", the oldest this firmware works with"));
 }
 
+/* The infrared capture with pauses up to 32 ms and the count of the frames
+ * the link loses come with kode_c5 0.1.4: an older C5 is to be updated. */
+TEST_CASE("a kode_c5 0.1.3, or one with no release of its own, reads old",
+          "[radio_ao]")
+{
+    up_to_release("0.1.3");
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_C5_FIT_OLD, c5_fit_now());
+
+    up_to_release(NULL);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_C5_FIT_OLD, c5_fit_now());
+
+    up_to_release("0.1.4");
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_C5_FIT_YES, c5_fit_now());
+}
+
 TEST_CASE("a kode_c5 at the minimum or newer reads yes, and nothing is said",
           "[radio_ao]")
 {
