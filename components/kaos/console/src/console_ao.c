@@ -354,6 +354,9 @@ typedef struct {
  */
 #define KCLI_AD_MAX     48U
 
+/** @brief The characters a gathered name may hold: a slot less its NUL. */
+#define KCLI_AD_NAME_CHARS  ((int)KODE_APP_FILE_MAX - 1)
+
 /** @brief A row's share of the budget; a long listing buys it one row at a time. */
 #define KCLI_AD_ROW_MS  1000U
 
@@ -2187,7 +2190,11 @@ static void ad_add(Console *me, const char *name, kcli_ad_kind_t kind)
                (unsigned)me->ad_n);
         return;
     }
-    (void)snprintf(me->ad_name[me->ad_n], sizeof(me->ad_name[0]), "%s", name);
+    /* Every caller hands a name that fits: the image listing skips longer
+     * ones and the folder phase checks. The precision says so to GCC, which
+     * at -O2 sees a listing entry's 96 bytes and fails the build. */
+    (void)snprintf(me->ad_name[me->ad_n], sizeof(me->ad_name[0]), "%.*s",
+                   KCLI_AD_NAME_CHARS, name);
     me->ad_kind[me->ad_n] = (uint8_t)kind;
     ++me->ad_n;
 }
