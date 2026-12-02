@@ -219,8 +219,8 @@ TEST_CASE("ir answers even when the block never came up", "[console_ir]")
     TEST_ASSERT_TRUE(replied(">ok"));
 }
 
-TEST_CASE("ir prints the last frame heard, decoded, with its age",
-          "[console_ir]")
+TEST_CASE("ir prints the last frame heard, decoded, with its age, in the "
+          "decimal ir_send takes", "[console_ir]")
 {
     IrInfoReqEvt q;
 
@@ -228,10 +228,10 @@ TEST_CASE("ir prints the last frame heard, decoded, with its age",
     type_line("ir");
     TEST_ASSERT_TRUE(posted_info(&q));
 
-    answer_info(true, false, true, true, 0x0004U, 0x0008U, 34U, true, 1234U);
+    answer_info(true, false, true, true, 1234U, 5678U, 34U, true, 1234U);
 
-    TEST_ASSERT_TRUE(replied(">|ir=last state=heard nec=1 addr=0x0004 "
-                             "cmd=0x0008 symbols=34 age_ms=1234"));
+    TEST_ASSERT_TRUE(replied(">|ir=last state=heard nec=1 addr=1234 "
+                             "cmd=5678 symbols=34 age_ms=1234"));
     TEST_ASSERT_TRUE(replied(">ok"));
 }
 
@@ -405,14 +405,14 @@ TEST_CASE("an ir_rx refused for its ms= arms nothing", "[console_ir]")
     TEST_ASSERT_FALSE(posted_capture(&q));
 }
 
-TEST_CASE("ir_rx reports each frame as it arrives", "[console_ir]")
+TEST_CASE("ir_rx reports each frame as it arrives, in the decimal ir_send "
+          "takes", "[console_ir]")
 {
     console_up();
     type_line("ir_rx ms=1000");
 
-    deliver_rx(0x0004U, 0x0008U, 34U, true);
-    TEST_ASSERT_TRUE(replied(">|ir=rx nec=1 addr=0x0004 cmd=0x0008 "
-                             "symbols=34"));
+    deliver_rx(1234U, 5678U, 34U, true);
+    TEST_ASSERT_TRUE(replied(">|ir=rx nec=1 addr=1234 cmd=5678 symbols=34"));
     TEST_ASSERT_FALSE_MESSAGE(replied(">ok"), "the window has not run out");
 
     fake_klog_reset();

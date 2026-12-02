@@ -184,8 +184,10 @@ static bool ir_answer(QEvt const *e)
                 {
                     if ( a->nec )
                     {
-                        console_reply(">|ir=last state=heard nec=1 addr=0x%04" PRIX32 " "
-                              "cmd=0x%04" PRIX32 " symbols=%" PRIu32 " age_ms=%" PRIu32,
+                        /* Decimal, as ir_send takes them: what was heard
+                         * can be sent back as it reads. */
+                        console_reply(">|ir=last state=heard nec=1 addr=%" PRIu32 " "
+                              "cmd=%" PRIu32 " symbols=%" PRIu32 " age_ms=%" PRIu32,
                               (uint32_t)a->addr, (uint32_t)a->cmd,
                               (uint32_t)a->symbols, (uint32_t)a->age_ms);
                     }
@@ -217,7 +219,8 @@ static bool ir_answer(QEvt const *e)
                 IrRxEvt const * const a = Q_EVT_CAST(IrRxEvt);
                 if ( a->nec )
                 {
-                    console_reply(">|ir=rx nec=1 addr=0x%04" PRIX32 " cmd=0x%04" PRIX32 " symbols=%" PRIu32,
+                    /* Decimal, as ir_send takes them. */
+                    console_reply(">|ir=rx nec=1 addr=%" PRIu32 " cmd=%" PRIu32 " symbols=%" PRIu32,
                           (uint32_t)a->addr, (uint32_t)a->cmd,
                           (uint32_t)a->symbols);
                 }
