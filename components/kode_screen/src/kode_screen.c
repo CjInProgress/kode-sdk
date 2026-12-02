@@ -729,7 +729,7 @@ static void canvas_create(screen_t *s, uint32_t i)
  * @param i The text's place.
  * @param t Out: what the text is drawn as.
  */
-static void text_read(const screen_t *s, uint32_t i, kode_look_text_t *t)
+static void text_look(const screen_t *s, uint32_t i, kode_look_text_t *t)
 {
     kode_look_read(s->text[i], t);
     if ( KODE_LOOK_ONE != s->mode )
@@ -757,7 +757,7 @@ static void text_say(screen_t *s, uint32_t i)
 {
     kode_look_text_t t;
 
-    text_read(s, i, &t);
+    text_look(s, i, &t);
     if ( KODE_LOOK_SENTENCE == t.shape )
     {
         label_say(s, s->widget[i], s->text[i], WIDGET_COLOR_KIT != s->color[i]);
@@ -794,7 +794,7 @@ static void text_create(screen_t *s, uint32_t i)
 {
     kode_look_text_t t;
 
-    text_read(s, i, &t);
+    text_look(s, i, &t);
     if ( KODE_LOOK_ONE == s->mode )
     {
         s->shape = t.shape;
@@ -1046,7 +1046,7 @@ static void widget_changed(screen_t *s, uint32_t i)
     {
         kode_look_text_t t;
 
-        text_read(s, i, &t);
+        text_look(s, i, &t);
         same = (t.shape == s->shape);
     }
     if ( same )
