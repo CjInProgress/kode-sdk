@@ -267,8 +267,8 @@ TEST_CASE("an unknown keyword, a short or long nec line and a bad number are ref
 TEST_CASE("a raw block with no carrier, a bad carrier, no durations or a bad duration is refused", "[kode_ir_file]")
 {
     expect_refused("raw\n", 1U, "raw needs a carrier in Hz");
-    expect_refused("raw 0\n", 1U, "carrier out of range (20000 to 500000)");
-    expect_refused("raw 500001\n", 1U, "carrier out of range (20000 to 500000)");
+    expect_refused("raw 0\n", 1U, "carrier out of range (20000 to 2000000)");
+    expect_refused("raw 2000001\n", 1U, "carrier out of range (20000 to 2000000)");
     expect_refused("raw khz\n", 1U, "not a number");
     /* The block is wrong where it began. */
     expect_refused("nec 1 2\n\nraw 38000\n", 3U, "raw has no durations");
@@ -383,8 +383,8 @@ TEST_CASE("a twelve digit duration, carrier, address and command are out of rang
 {
     expect_refused("raw 38000 100000000000\n", 1U, "duration out of range (1 to 32767)");
     expect_refused("raw 38000 4294967297\n", 1U, "duration out of range (1 to 32767)");
-    expect_refused("raw 100000000000\n", 1U, "carrier out of range (20000 to 500000)");
-    expect_refused("raw 4294967297 5\n", 1U, "carrier out of range (20000 to 500000)");
+    expect_refused("raw 100000000000\n", 1U, "carrier out of range (20000 to 2000000)");
+    expect_refused("raw 4294967297 5\n", 1U, "carrier out of range (20000 to 2000000)");
     expect_refused("nec 100000000000 1\n", 1U, "out of range (0 to 65535)");
     expect_refused("nec 1 0x100000000001\n", 1U, "out of range (0 to 65535)");
     /* Leading zeros are digits of a small number. */
@@ -392,15 +392,16 @@ TEST_CASE("a twelve digit duration, carrier, address and command are out of rang
     TEST_ASSERT_EQUAL_UINT32(42U, s_sig[0].command);
 }
 
-TEST_CASE("a carrier outside 20000 to 500000 Hz is refused at its line, and the limits are read", "[kode_ir_file]")
+TEST_CASE("a carrier outside 20000 to 2000000 Hz is refused at its line, and the limits are read", "[kode_ir_file]")
 {
-    expect_refused("# kode ir capture v1\n\nraw 38\n9000 4500\n", 3U, "carrier out of range (20000 to 500000)");
-    expect_refused("raw 19999 9000\n", 1U, "carrier out of range (20000 to 500000)");
-    expect_refused("raw 500001 9000\n", 1U, "carrier out of range (20000 to 500000)");
-    expect_signals("raw 20000 9000\n\nraw 38000 9000\n\nraw 500000 9000\n", 3U);
+    expect_refused("# kode ir capture v1\n\nraw 38\n9000 4500\n", 3U, "carrier out of range (20000 to 2000000)");
+    expect_refused("raw 19999 9000\n", 1U, "carrier out of range (20000 to 2000000)");
+    expect_refused("raw 2000001 9000\n", 1U, "carrier out of range (20000 to 2000000)");
+    expect_signals("raw 20000 9000\n\nraw 38000 9000\n\nraw 1250000 9000\n\nraw 2000000 9000\n", 4U);
     TEST_ASSERT_EQUAL_UINT32(20000U, s_sig[0].carrier_hz);
     TEST_ASSERT_EQUAL_UINT32(38000U, s_sig[1].carrier_hz);
-    TEST_ASSERT_EQUAL_UINT32(500000U, s_sig[2].carrier_hz);
+    TEST_ASSERT_EQUAL_UINT32(1250000U, s_sig[2].carrier_hz);
+    TEST_ASSERT_EQUAL_UINT32(2000000U, s_sig[3].carrier_hz);
 }
 
 TEST_CASE("a duration over 32767 us is refused at its line, and 32767 us is read", "[kode_ir_file]")

@@ -20,8 +20,8 @@
 /** @brief Durations the writer puts on a line. */
 #define IR_FILE_PER_LINE 16U
 
-/** @brief Digits of the highest carrier, 500000. */
-#define IR_FILE_CARRIER_DIGITS 6U
+/** @brief Digits of the highest carrier, 2000000. */
+#define IR_FILE_CARRIER_DIGITS 7U
 
 /** @brief Digits of the longest duration, 32767. */
 #define IR_FILE_VALUE_DIGITS 5U
@@ -47,8 +47,8 @@
 _Static_assert(KODE_IR_FILE_SIGNALS_MAX == 32U, "the text of the signal limit says 32");
 _Static_assert(KODE_IR_RAW_MAX == 512U, "the text of the duration limit says 512");
 _Static_assert(KODE_IR_FILE_VALUE_MAX == 65535U, "the text of the value limit says 65535");
-_Static_assert((KODE_IR_CARRIER_MIN_HZ == 20000U) && (KODE_IR_CARRIER_MAX_HZ == 500000U),
-               "the text of the carrier limit says 20000 to 500000");
+_Static_assert((KODE_IR_CARRIER_MIN_HZ == 20000U) && (KODE_IR_CARRIER_MAX_HZ == 2000000U),
+               "the text of the carrier limit says 20000 to 2000000");
 _Static_assert(KODE_IR_DURATION_MAX_US == 32767U, "the text of the duration limit says 32767");
 
 /** @brief Why a line is refused. */
@@ -406,7 +406,7 @@ static void reader_fail(reader_t *r, uint32_t line, why_t why)
         [WHY_NUMBER]         = "not a number",
         [WHY_NEC_RANGE]      = "out of range (0 to 65535)",
         [WHY_CARRIER_NONE]   = "raw needs a carrier in Hz",
-        [WHY_CARRIER_RANGE]  = "carrier out of range (20000 to 500000)",
+        [WHY_CARRIER_RANGE]  = "carrier out of range (20000 to 2000000)",
         [WHY_DURATION_RANGE] = "duration out of range (1 to 32767)",
         [WHY_DURATIONS_NONE] = "raw has no durations",
         [WHY_DURATIONS_MANY] = "raw holds at most 512 durations",

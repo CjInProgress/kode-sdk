@@ -23,9 +23,10 @@ extern "C" {
  *         and well above the 611 Hz the C5's RMT reaches at its 80 MHz clock. */
 #define KDRV_IR_CARRIER_MIN_HZ  20000U
 
-/** @brief The highest carrier a frame is sent on, in Hz: above the 455 kHz of
- *         the fastest remotes, and far below the RMT's own limit. */
-#define KDRV_IR_CARRIER_MAX_HZ  500000U
+/** @brief The highest carrier a frame is sent on, in Hz: 40 ticks of the C5's
+ *         80 MHz RMT clock, 20 high and 20 low, so it is exact; past every
+ *         remote's, 1.25 MHz included, and below what the LEDs give. */
+#define KDRV_IR_CARRIER_MAX_HZ  2000000U
 
 /** @brief The longest mark or space a frame carries, in microseconds: the 15-bit
  *         duration of the C5's RMT symbol at one tick a microsecond. */

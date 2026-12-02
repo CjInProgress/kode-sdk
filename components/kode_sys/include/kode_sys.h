@@ -889,7 +889,7 @@ kode_status_t kode_sys_nvs_set(const char *key, const char *value);
 #define KODE_SYS_IR_CARRIER_MIN_HZ   20000U
 
 /** @brief The highest carrier a raw frame is sent on, Hz: the driver's limit. */
-#define KODE_SYS_IR_CARRIER_MAX_HZ   500000U
+#define KODE_SYS_IR_CARRIER_MAX_HZ   2000000U
 
 /** @brief The longest mark or space of a raw frame, us: the C5's RMT symbol, as the driver says. */
 #define KODE_SYS_IR_DURATION_MAX_US  32767U
