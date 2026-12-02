@@ -7,6 +7,7 @@
 #include "kode_sys_priv.h"
 #include "kode_banner.h"
 #include "kode_gate.h"
+#include "kode_region.h"
 
 #include "kaos.h"
 #include "khal_exp.h"
@@ -204,6 +205,9 @@ void kode_sys_rows_walk(const kode_sys_row_t *rows, size_t n)
 static void kode_bringup(void)
 {
     kode_log_init();
+
+    /* A kodeOS installed as an app gives the board back before it touches a thing. */
+    kode_region_gate();
 
 #if CONFIG_KODE_LOWPOWER
     /* Before anything else is started or touched: a board that was woken

@@ -31,11 +31,13 @@
 #if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
 #include "esp_core_dump.h"
 #endif
-#if CONFIG_KODEOS_BOOT_ROLE_APP
+#ifndef CONFIG_IDF_TARGET_LINUX
 #include "esp_image_format.h"
-#include "esp_flash.h"
 #include "spi_flash_mmap.h"
 #include "kapps_fmt.h"
+#endif
+#if CONFIG_KODEOS_BOOT_ROLE_APP
+#include "esp_flash.h"
 #endif
 
 #if CONFIG_KODEOS_BOOT_ROLE_APP
@@ -835,6 +837,47 @@ int kdrv_reset_reason(void)
     return (int)esp_reset_reason();
 }
 
+#ifndef CONFIG_IDF_TARGET_LINUX
+/** @brief The descriptor's place in an image: after its header and its first segment's. */
+#define SLOT_DESC_OFF  (sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t))
+
+/**
+ * @brief Where in the apps region the running image starts, asked of the flash cache.
+ * @param start Receives its flash address. Not NULL.
+ * @return The region, or NULL when the image does not run from it.
+ */
+static const esp_partition_t *running_region(uint32_t *start)
+{
+    const esp_app_desc_t * const desc = esp_app_get_description();
+    const esp_partition_t * const apps =
+        esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                 (esp_partition_subtype_t)KAPPS_PART_SUBTYPE, NULL);
+    const esp_partition_t *in = NULL;
+    size_t phys = SPI_FLASH_CACHE2PHYS_FAIL;
+
+    if ( NULL != desc )
+    {
+        phys = spi_flash_cache2phys((const void *)desc);
+    }
+    if ( (SPI_FLASH_CACHE2PHYS_FAIL != phys) && (NULL != apps) )
+    {
+        *start = (uint32_t)phys - (uint32_t)SLOT_DESC_OFF;
+        if ( (apps->address <= *start) && (*start < (apps->address + apps->size)) )
+        {
+            in = apps;
+        }
+    }
+    return in;
+}
+
+bool kdrv_running_in_apps(void)
+{
+    uint32_t start = 0U;
+
+    return NULL != running_region(&start);
+}
+#endif /* !CONFIG_IDF_TARGET_LINUX */
+
 #if CONFIG_KODEOS_BOOT_ROLE_APP
 /* ---- Flash-write guard for an app running in place from the region ---------
  *
@@ -874,25 +917,9 @@ const esp_partition_t *__wrap_esp_ota_get_running_partition(void)
         return &part;
     }
 
-    const esp_app_desc_t *desc = esp_app_get_description();
-    if ( NULL == desc )
-    {
-        return __real_esp_ota_get_running_partition();
-    }
-    size_t const phys = spi_flash_cache2phys((const void *)desc);
-    if ( SPI_FLASH_CACHE2PHYS_FAIL == phys )
-    {
-        return __real_esp_ota_get_running_partition();
-    }
-    /* The descriptor sits at image offset 0x20 (24-byte image header + one
-     * 8-byte segment header), so the image starts 0x20 below it. */
-    uint32_t const start = (uint32_t)phys - 0x20U;
-
-    const esp_partition_t *apps =
-        esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
-                                 (esp_partition_subtype_t)KAPPS_PART_SUBTYPE, NULL);
-    if ( (NULL == apps) || (start < apps->address)
-        || ((apps->address + apps->size) <= start) )
+    uint32_t start = 0U;
+    const esp_partition_t * const apps = running_region(&start);
+    if ( NULL == apps )
     {
         return __real_esp_ota_get_running_partition();
     }

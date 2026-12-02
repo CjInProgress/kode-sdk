@@ -351,6 +351,14 @@ kode_status_t kdrv_running_desc(kdrv_slot_desc_t *out);
 bool kdrv_running_is_factory(void);
 
 /**
+ * @brief Whether this firmware runs in place from the apps region, as an app does.
+ *
+ * Asks the flash cache where the running image is, not the partition table:
+ * kdrv_running_info() and its kin abort in a kodeOS that runs from there.
+ */
+bool kdrv_running_in_apps(void);
+
+/**
  * @brief The reset reasons kdrv_reset_reason() can answer, numbered as
  *        ESP-IDF's esp_reset_reason_t numbers them (kdrv_slot.c asserts it).
  */

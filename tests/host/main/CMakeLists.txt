@@ -80,6 +80,7 @@ set(SOURCES_UNDER_TEST
     "${SDK_DIR}/components/kode_sys/src/kode_banner.c"
     "${SDK_DIR}/components/kode_sys/src/kode_banner_text.c"
     "${SDK_DIR}/components/kode_sys/src/kode_gate.c"
+    "${SDK_DIR}/components/kode_sys/src/kode_region.c"
     "${SDK_DIR}/components/khal/sync/src/khal_once.c"
     "${SDK_DIR}/components/khal/time/src/khal_time_zone.c"
     "${SDK_DIR}/components/khal/utf8/src/khal_utf8.c"

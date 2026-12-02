@@ -370,6 +370,9 @@ typedef struct {
      * `install src="pending" dst=app`'s `run`. Read only when keep_forced
      * says the console asked; a boot-time adoption is always sticky. */
     bool                  adopt_run;
+    char                  own[KDRV_SLOT_PROJECT_MAX]; /**< The project of the kodeOS running:
+                                                       *   no app's. "" in an app, and when the
+                                                       *   image cannot say. */
     /* Which medium the chunks come from. A URL and a file are the same
      * conversation - open, response, data with a lent buffer, return - so
      * this only decides which AO to talk to, not how. */
@@ -2230,6 +2233,57 @@ static void pending_project(AppMgr * const me, char *out, size_t max)
 }
 
 /**
+ * @brief Keep the project of the kodeOS running; an app that runs AO_AppMgr keeps "".
+ * @param me The AO.
+ */
+static void own_note(AppMgr * const me)
+{
+    me->own[0] = '\0';
+#if CONFIG_KODEOS_BOOT_ROLE_OS
+    kdrv_slot_desc_t run;
+
+    if ( kdrv_running_desc(&run) == KODE_OK )
+    {
+        (void)snprintf(me->own, sizeof(me->own), "%s", run.project);
+    }
+#endif
+}
+
+/**
+ * @brief Is this image another kodeOS? It runs from a slot alone, never from the region.
+ * @param me   The AO.
+ * @param name The project the image names, "" or NULL when it names none.
+ * @return true, with an error in the log, when it names the project that runs.
+ */
+static bool own_refuse(AppMgr const * const me, const char *name)
+{
+    bool const own = (NULL != name) && ('\0' != me->own[0])
+                  && (strcmp(me->own, name) == 0);
+
+    if ( own )
+    {
+        KLOG_E(TAG, "'%s' is kodeOS, not an app: it is installed with dst=os", name);
+    }
+    return own;
+}
+
+/**
+ * @brief own_refuse() of what the mailbox holds.
+ * @param me The AO; its chunk buffer may be NULL, and then nothing is refused.
+ */
+static bool pending_refuse(AppMgr * const me)
+{
+    char project[KDRV_SLOT_PROJECT_MAX];
+
+    project[0] = '\0';
+    if ( NULL != me->chunk )
+    {
+        pending_project(me, project, sizeof(project));
+    }
+    return own_refuse(me, project);
+}
+
+/**
  * @brief Post the answer to a find request to its asker.
  *
  * @param who       The asker. Not NULL.
@@ -3166,6 +3220,11 @@ static kode_status_t appmgr_place(void *ctx, uint32_t img_len, const char *name)
         return KODE_OK;   /* one image, one slot: nothing to place */
     }
     project_note(me, name);   /* the image's own word for what it is */
+    if ( own_refuse(me, name) )
+    {
+        appmgr_inst_why(APPMGR_WHY_WRONG_BOARD);
+        return KODE_ERROR;       /* the decoder stops before the sink opens */
+    }
 
     kapps_plan_t plan;
     kapps_dir_t  dir = *kdrv_apps_dir();          /* work on a copy */
@@ -4156,6 +4215,7 @@ static QState AppMgr_initial(AppMgr * const me, void const * const par)
     }
 #endif
     (void)kdrv_apps_init();
+    own_note(me);
     /* cppcheck-suppress misra-c2012-11.5 ; khal_alloc_psram() hands back an untyped block aligned for any type */
     me->chunk = (uint8_t *)khal_alloc_psram(sizeof(uint32_t), (size_t)KODE_RECV_CHUNK);
     if ( NULL == me->chunk )
@@ -4694,6 +4754,12 @@ static QState AppMgr_idle(AppMgr * const me, QEvt const * const e)
                     status = Q_HANDLED();
                     break;
                 }
+                if ( ((uint8_t)KFW_TARGET_APP == req->dst_kind) && pending_refuse(me) )
+                {
+                    req_settle(me, APP_REQ_REFUSED);
+                    status = Q_HANDLED();
+                    break;
+                }
                 me->os_target  = ((uint8_t)KFW_TARGET_OS == req->dst_kind);
                 me->dst_forced = true;
                 me->adopt_run  = req->launch;
@@ -5035,6 +5101,16 @@ static QState AppMgr_idle(AppMgr * const me, QEvt const * const e)
                  * copy loop below still runs over what the mailbox holds. */
                 char project[KDRV_SLOT_PROJECT_MAX];
                 pending_project(me, project, sizeof(project));
+                /* A kodeOS parked for `install src="pending" dst=os`, met by the
+                 * boot first: as an app it would restart the board for ever, its
+                 * request being sticky. It waits where it is. */
+                if ( own_refuse(me, project) )
+                {
+                    KLOG_W(TAG, "the mailbox keeps it: install src=\"pending\" dst=os");
+                    keep_clear(me);
+                    status = Q_HANDLED();
+                    break;
+                }
                 if ( kdrv_apps_plan(&dir, kdrv_apps_region_size(), decoded_len,
                                    replacing_idx(&dir, project),
                                    backup_copied(me, &dir), &plan)

@@ -25,6 +25,7 @@
 #include "esp_task_wdt.h"
 #include "esp_attr.h"
 #include "esp_private/esp_clk.h"
+#include "hal/wdt_hal.h"
 #include "soc/lp_system_reg.h"
 #include "soc/rtc.h"
 #include "soc/soc.h"
@@ -38,9 +39,30 @@
 #error "this project does not carry the Kode Dot's memory policy: read sdk/components/kbsp/sdkconfig.board before your own sdkconfig defaults (CONFIG_SPIRAM_USE_MALLOC=y, CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0)"
 #endif
 
+/** @brief Milliseconds in a second: the task watchdog's Kconfig seconds, the RTC watchdog's ticks. */
+#define SYS_MS_PER_S 1000U
+
 void khal_restart(void)
 {
     esp_restart();
+}
+
+void khal_restart_hard(void)
+{
+    wdt_hal_context_t wdt   = RWDT_HAL_CONTEXT_DEFAULT();
+    uint32_t const    ticks = (uint32_t)(((uint64_t)KHAL_RESTART_HARD_MS
+                                          * (uint64_t)rtc_clk_slow_freq_get_hz())
+                                         / (uint64_t)SYS_MS_PER_S);
+
+    wdt_hal_init(&wdt, WDT_RWDT, 0U, false);
+    wdt_hal_write_protect_disable(&wdt);
+    wdt_hal_config_stage(&wdt, WDT_STAGE0, ticks, WDT_STAGE_ACTION_RESET_SYSTEM);
+    wdt_hal_enable(&wdt);
+    wdt_hal_write_protect_enable(&wdt);
+    for ( ;; )
+    {
+        /* Until it fires. */
+    }
 }
 
 void khal_panic(const char *why)
@@ -368,9 +390,6 @@ void khal_task_slot_set_owned(void *p, khal_task_slot_free_t free_fn)
 
 /** @brief Alignment of the supervisor's stack, in bytes (the RISC-V ABI's). */
 #define SYS_WATCH_STACK_ALIGN 16U
-
-/** @brief Milliseconds in a second, to turn the task watchdog's Kconfig seconds. */
-#define SYS_MS_PER_S 1000U
 
 /** @brief Name of the supervisor task, as `tasks` and the watchdog print it. */
 #define SYS_WATCH_TASK_NAME "kqp.watch"

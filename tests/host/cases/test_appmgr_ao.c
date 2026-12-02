@@ -46,6 +46,22 @@
  */
 static bool s_card_on_bus;
 
+/** @brief The project of the kodeOS that runs, as kdrv_running_desc() gives it;
+ *         NULL when it cannot say. A case that sets it puts it back. */
+static const char *s_running_project;
+
+static kode_status_t running_desc(kdrv_slot_desc_t *out, int calls)
+{
+    (void)calls;
+    if ( NULL == s_running_project )
+    {
+        return KODE_DENIED;
+    }
+    (void)memset(out, 0, sizeof(*out));
+    (void)snprintf(out->project, sizeof(out->project), "%s", s_running_project);
+    return KODE_OK;
+}
+
 /**
  * @brief Construct and start AO_AppMgr over what the board holds, and leave what its
  *        initial transition posted in its queue.
@@ -93,6 +109,7 @@ static void appmgr_make(void)
         QActive_register_(AO_AppMgr);
         s_registered = true;
     }
+    kdrv_running_desc_StubWithCallback(&running_desc);
     QASM_INIT(AO_AppMgr, (void *)0, 0U);
 
     /* A subscription lasts as long as the binary, and the files after this
@@ -1778,6 +1795,7 @@ TEST_CASE("no PSRAM for the chunk buffer refuses a stream before the console "
     recv_fresh();
     fake_psram_refuse(1U);                    /* the chunk buffer */
     AppMgr_ctor();
+    kdrv_running_desc_StubWithCallback(&running_desc);
     QASM_INIT(AO_AppMgr, (void *)0, 0U);
     ao_spy_subscribe(RECV_FAIL_SIG);
 
@@ -5725,6 +5743,131 @@ TEST_CASE("install src=pending boots the adopted app only on run, and once",
     TEST_ASSERT_TRUE_MESSAGE(booted_on, "run=on never asked AO_Boot to boot it");
     TEST_ASSERT_EQUAL_INT_MESSAGE(KBOOT_RUN_ONCE, mode_on,
         "a console install boots once: any reset must come home");
+}
+
+/** @brief A kodeOS runs whose project is "kodeos", the directory is empty and
+ *         the mailbox holds another kodeOS.
+ *  @param saved Receives the directory as it was, for own_end(). */
+static void own_begin(kapps_dir_t *saved)
+{
+    kapps_dir_t dir;
+
+    Mockkdrv_slot_Init();
+    s_running_project = "kodeos";
+    appmgr_fresh();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_apps_init());
+    *saved    = *kdrv_apps_dir();
+    dir       = *saved;
+    dir.count = 0U;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_apps_dir_commit(&dir));
+    (void)park_pending("kodeos");
+    fake_klog_reset();
+}
+
+/** @brief Put back what own_begin() changed. */
+static void own_end(kapps_dir_t *saved)
+{
+    s_running_project = NULL;
+    (void)kdrv_apps_pending_consume();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_apps_dir_commit(saved));
+    Mockkdrv_slot_Destroy();
+}
+
+/* A kodeOS cannot run from the apps region: it aborts on every boot, and an
+ * adoption's request is sticky, so the board would restart until BOT+LEFT. One
+ * parked with dst=pending meets a boot's adoption whenever the board restarts
+ * before `install src="pending" dst=os` ended. */
+TEST_CASE("a kodeOS waiting in the mailbox is not adopted as an app", "[appmgr_ao]")
+{
+    static const QEvt adopt = QEVT_INITIALIZER(APP_ADOPT_SIG);
+    uint32_t          off  = 0U;
+    uint32_t          size = 0U;
+    kboot_run_mode_t  mode = KBOOT_RUN_ONCE;
+    kapps_dir_t       saved;
+
+    own_begin(&saved);
+    (void)boot_run_request(&off, &size, &mode);
+    QASM_DISPATCH(AO_AppMgr, &adopt, 0U);
+    run_ticks(4U);
+
+    bool const asked   = boot_run_request(&off, &size, &mode);
+    uint32_t const n   = kdrv_apps_dir()->count;
+    bool const parked  = kdrv_apps_pending_present(NULL, NULL);
+    bool const said    = klog_has("dst=os");
+    own_end(&saved);
+
+    TEST_ASSERT_FALSE_MESSAGE(asked, "the kodeOS was given a boot request");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, n, "the kodeOS was installed as an app");
+    TEST_ASSERT_TRUE_MESSAGE(parked, "the mailbox must keep what it holds");
+    TEST_ASSERT_TRUE_MESSAGE(said, "the log must say how it is installed");
+}
+
+/* The same image, asked for as an app by hand. */
+TEST_CASE("a kodeOS in the mailbox is not installed as an app on request",
+          "[appmgr_ao]")
+{
+    FlashReqEvt      req;
+    uint32_t         off  = 0U;
+    uint32_t         size = 0U;
+    kboot_run_mode_t mode = KBOOT_RUN_ONCE;
+    kapps_dir_t      saved;
+
+    own_begin(&saved);
+    (void)boot_run_request(&off, &size, &mode);
+    (void)memset(&req, 0, sizeof(req));
+    req.super    = (QEvt)QEVT_INITIALIZER(FLASH_REQ_SIG);
+    req.src_kind = (uint8_t)KFW_SRC_PENDING;
+    req.dst_kind = (uint8_t)KFW_TARGET_APP;
+    req.launch   = true;
+    (void)snprintf(req.src, sizeof(req.src), "%s", "pending");
+    QASM_DISPATCH(AO_AppMgr, &req.super, 0U);
+    run_ticks(4U);
+
+    bool const asked  = boot_run_request(&off, &size, &mode);
+    uint32_t const n  = kdrv_apps_dir()->count;
+    bool const parked = kdrv_apps_pending_present(NULL, NULL);
+    own_end(&saved);
+
+    TEST_ASSERT_FALSE(asked);
+    TEST_ASSERT_EQUAL_UINT32(0U, n);
+    TEST_ASSERT_TRUE(parked);
+}
+
+/* Any other way in: the decoder's placement refuses it before a block is
+ * erased or an app given up. */
+TEST_CASE("a kodeOS sent over the terminal is not installed as an app",
+          "[appmgr_ao]")
+{
+    unsigned          done;
+    unsigned          fail;
+    kapps_dir_t       before;
+    uint32_t          len;
+
+    Mockkdrv_slot_Init();
+    s_running_project = "kodeos";
+    len = image_named("kodeos");
+    recv_fresh();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_apps_init());
+    before = *kdrv_apps_dir();
+    ao_spy_drain();
+    ao_spy_subscribe(RECV_DONE_SIG);
+    ao_spy_subscribe(RECV_FAIL_SIG);
+
+    ask_recv(len, khal_crc32(KHAL_CRC32_INIT, s_named_img, len), false);
+    raw_armed(true);
+    feed(s_named_img, (uint16_t)len);
+    count_verdicts(&done, &fail);
+    run_ticks(APPMGR_ANSWER_DRAIN_DEADLINE_TICKS + 2U);
+    (void)log_saw(CONSOLE_RAW_END_SIG);
+    s_running_project = NULL;
+
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, done, "a kodeOS went into the apps region");
+    TEST_ASSERT_EQUAL_UINT(1U, fail);
+    TEST_ASSERT_EQUAL_MEMORY(&before, kdrv_apps_dir(), sizeof(before));
+    QActive_unsubscribe(ao_spy(), RECV_DONE_SIG);
+    QActive_unsubscribe(ao_spy(), RECV_FAIL_SIG);
+    ao_spy_drain();
+    Mockkdrv_slot_Destroy();
 }
 
 /* An install asked for with nothing parked does nothing, and a host that
@@ -12666,6 +12809,7 @@ TEST_CASE("no PSRAM for the copies' state makes no copy and refuses nothing",
     keep_fresh();
     fake_psram_refuse_after(1U, 1U);          /* the chunk buffer, then the state */
     AppMgr_ctor();
+    kdrv_running_desc_StubWithCallback(&running_desc);
     QASM_INIT(AO_AppMgr, (void *)0, 0U);
     small_apps(1U, s_backup_names);
     (void)storage_tally();

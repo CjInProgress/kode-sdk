@@ -197,6 +197,9 @@ void fake_app_image(uint32_t offset);
 /** @brief How many times khal_restart() was reached. */
 unsigned fake_system_restarts(void);
 
+/** @brief How many times khal_restart_hard() was reached. */
+unsigned fake_system_hard_restarts(void);
+
 /** @brief How many times khal_panic() was reached. */
 unsigned fake_system_panics(void);
 
