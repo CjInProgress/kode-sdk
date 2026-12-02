@@ -33,6 +33,9 @@
 /** @brief The tag of a zone being set: the zone's own record, not a line of the boot. */
 #define ZONE_TAG "kaos.zone"
 
+/** @brief Microseconds in a second: the wall clock counts in them. */
+#define BOOT_US_PER_S  1000000LL
+
 /**
  * @brief The hold of the bottom button that means home in this build.
  *
@@ -493,11 +496,44 @@ static void zone_load(Boot * const me)
 }
 
 /**
+ * @brief Keep the hour a person set across the zone just applied.
+ *
+ * The local time @p was read in the zone before becomes, in the new one, a
+ * different second: the clock moves by the difference, which keeps the
+ * fraction of the second and the time the store took. A difference of none
+ * (the same offset) moves nothing; a result the clock would not count as
+ * known is not written.
+ *
+ * @param was    The local time read in the zone before.
+ * @param was_s  The second it was read from, UTC.
+ */
+static void zone_keep_hour(struct tm const *was, int64_t was_s)
+{
+    int64_t utc_s = 0;
+
+    if ( khal_time_utc(was, &utc_s) && (utc_s != was_s) )
+    {
+        int64_t const moved_us = (int64_t)khal_time_wall_us()
+                                 + ((utc_s - was_s) * BOOT_US_PER_S);
+
+        if ( (moved_us / BOOT_US_PER_S) > (int64_t)KODE_CLOCK_KNOWN_AFTER_S )
+        {
+            khal_time_wall_set((uint64_t)moved_us);
+            kdrv_clocks_wall_note_moved();
+            KLOG_N(ZONE_TAG, "zone: the time stays %02d:%02d, set by hand",
+                   was->tm_hour, was->tm_min);
+        }
+    }
+}
+
+/**
  * @brief Take @p zone: apply it, then store it, or change nothing.
  *
  * Applied first, so a zone the C library has no memory for is never stored;
  * stored second, so a zone the store refuses does not outlive this boot. On
- * either refusal the zone before it is put back.
+ * either refusal the zone before it is put back. A clock a person set keeps
+ * the hour it read (zone_keep_hour()); a time server's clock keeps its second,
+ * and the hour moves.
  *
  * @param me   AO_Boot.
  * @param zone A zone boot_zone_valid() allowed.
@@ -505,8 +541,17 @@ static void zone_load(Boot * const me)
  */
 static kode_status_t zone_take(Boot * const me, const char *zone)
 {
-    kode_status_t st = KODE_DENIED;
+    kode_status_t st   = KODE_DENIED;
+    bool          keep = false;
+    struct tm     was;
+    uint64_t const now_s = khal_time_wall_us() / (uint64_t)BOOT_US_PER_S;
+    int64_t const  was_s = (int64_t)now_s;
 
+    (void)memset(&was, 0, sizeof(was));
+    if ( (!kdrv_clocks_wall_auto()) && khal_time_wall_known() )
+    {
+        keep = khal_time_local(was_s, &was);
+    }
     if ( !khal_time_zone_set(zone) )
     {
         KLOG_W(ZONE_TAG, "zone: no memory for %s; staying in %s", zone, me->zone);
@@ -522,6 +567,10 @@ static kode_status_t zone_take(Boot * const me, const char *zone)
         (void)snprintf(me->zone, sizeof(me->zone), "%s", zone);
         me->zone_stored = true;
         KLOG_N(ZONE_TAG, "zone: %s (stored)", me->zone);
+        if ( keep )
+        {
+            zone_keep_hour(&was, was_s);
+        }
         st = KODE_OK;
     }
     return st;

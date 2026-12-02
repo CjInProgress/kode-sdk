@@ -32,6 +32,7 @@
 #include "kqp_worker.h"
 #include "net_channel.h"
 #include "net_mirror.h"
+#include "kdrv_clocks.h"
 #include "kset.h"
 #include "lowpower_cases.h"
 #include "qf_support.h"
@@ -294,6 +295,16 @@ static kode_status_t stub_sntp_sync_now(int calls)
     return KODE_OK;
 }
 
+/* How often it was stopped since the last Net_ctor(). */
+static unsigned s_sntp_stops;
+
+static kode_status_t stub_sntp_stop(int calls)
+{
+    (void)calls;
+    ++s_sntp_stops;
+    return KODE_OK;
+}
+
 /** @brief The MAC the unit under test takes from its C5: a documentation address. */
 static const uint8_t NET_UNIT_MAC[KHAL_ID_MAC_LEN] = { 0x00U, 0x00U, 0x5EU, 0x00U, 0x53U, 0x01U };
 
@@ -330,8 +341,10 @@ static void net_fresh(void)
      * this file is about the state machine that surrounds it. */
     s_sntp_starts = 0U;
     s_sntp_asks   = 0U;
+    s_sntp_stops  = 0U;
     kdrv_net_sntp_start_Stub(&stub_sntp_start);
     kdrv_net_sntp_sync_now_Stub(&stub_sntp_sync_now);
+    kdrv_net_sntp_stop_Stub(&stub_sntp_stop);
     /* Every way out of the channel tells the driver to drop its copy of the
      * session; the cases that look at sessions stub it again. */
     kdrv_net_mqtt_session_IgnoreAndReturn(KODE_OK);
@@ -502,6 +515,142 @@ TEST_CASE("a time client that would not start is started again by the next addre
     go_online();
     TEST_ASSERT_EQUAL_UINT(2U, s_sntp_starts);
     TEST_ASSERT_EQUAL_UINT(1U, s_sntp_asks);
+
+    net_done();
+}
+
+/* ---- time_auto --------------------------------------------------------------
+ * The switch between a clock a time server sets and one a person sets. Off,
+ * the client is stopped and no address starts it: lwIP writes the clock
+ * before it calls back, so stopping it is the only way to keep a person's
+ * time. AO_Net tells the clock which it is, for the readers that are not
+ * AO_Net (AO_Boot keeps a person's hour across a new zone). */
+
+/** @brief What the store holds for `time_auto`, or 0xFF when nothing. */
+static uint8_t time_auto_kept(void)
+{
+    uint8_t v = 0xFFU;
+
+    (void)khal_nvs_get_u8(KSET_NAMESPACE, KSET_KEY_TIME_AUTO, &v);
+    return v;
+}
+
+TEST_CASE("time_auto reads on with nothing stored, and the clock is told",
+          "[net_ao]")
+{
+    const KodeConfigAnsEvt *a;
+
+    fake_nvs_reset();
+    kdrv_clocks_wall_auto_set(false);
+    net_fresh();
+    TEST_ASSERT_TRUE(kdrv_clocks_wall_auto());
+
+    a = config_ask(AO_Net, &(config_ask_t){ .key = KSET_KEY_TIME_AUTO });
+    TEST_ASSERT_NOT_NULL(a);
+    TEST_ASSERT_EQUAL_UINT8(KODE_OK, a->status);
+    TEST_ASSERT_EQUAL_STRING("on", a->value);
+    TEST_ASSERT_FALSE(a->stored);
+
+    net_done();
+}
+
+TEST_CASE("time_auto off stops the time client, is stored, and no address "
+          "starts it again", "[net_ao]")
+{
+    const KodeConfigAnsEvt *a;
+
+    fake_nvs_reset();
+    net_fresh();
+    go_online();
+    TEST_ASSERT_EQUAL_UINT(1U, s_sntp_starts);
+    TEST_ASSERT_EQUAL_UINT(1U, s_sntp_asks);
+
+    a = config_ask(AO_Net, &(config_ask_t){ .key = KSET_KEY_TIME_AUTO, .set = true,
+                                            .b = false });
+    TEST_ASSERT_NOT_NULL(a);
+    TEST_ASSERT_EQUAL_UINT8(KODE_OK, a->status);
+    TEST_ASSERT_EQUAL_STRING("off", a->value);
+    TEST_ASSERT_TRUE(a->stored);
+    TEST_ASSERT_EQUAL_UINT8(0U, time_auto_kept());
+    TEST_ASSERT_EQUAL_UINT(1U, s_sntp_stops);
+    TEST_ASSERT_FALSE(kdrv_clocks_wall_auto());
+
+    go_offline();
+    go_online();
+    TEST_ASSERT_EQUAL_UINT(1U, s_sntp_starts);
+    TEST_ASSERT_EQUAL_UINT(1U, s_sntp_asks);
+
+    net_done();
+}
+
+TEST_CASE("a stored time_auto off is read at start: no address starts the "
+          "client", "[net_ao]")
+{
+    const KodeConfigAnsEvt *a;
+    const uint8_t off = 0U;
+
+    fake_nvs_reset();
+    fake_nvs_seed(KSET_NAMESPACE, KSET_KEY_TIME_AUTO, &off, sizeof(off));
+    kdrv_clocks_wall_auto_set(true);
+    net_fresh();
+    TEST_ASSERT_FALSE(kdrv_clocks_wall_auto());
+    TEST_ASSERT_EQUAL_UINT(0U, s_sntp_starts);
+
+    go_online();
+    TEST_ASSERT_EQUAL_UINT(0U, s_sntp_starts);
+    TEST_ASSERT_EQUAL_UINT(0U, s_sntp_asks);
+
+    a = config_ask(AO_Net, &(config_ask_t){ .key = KSET_KEY_TIME_AUTO });
+    TEST_ASSERT_NOT_NULL(a);
+    TEST_ASSERT_EQUAL_STRING("off", a->value);
+    TEST_ASSERT_TRUE(a->stored);
+
+    net_done();
+}
+
+TEST_CASE("time_auto on while online starts the time client at once", "[net_ao]")
+{
+    const KodeConfigAnsEvt *a;
+    const uint8_t off = 0U;
+
+    fake_nvs_reset();
+    fake_nvs_seed(KSET_NAMESPACE, KSET_KEY_TIME_AUTO, &off, sizeof(off));
+    net_fresh();
+    go_online();
+    TEST_ASSERT_EQUAL_UINT(0U, s_sntp_starts);
+
+    a = config_ask(AO_Net, &(config_ask_t){ .key = KSET_KEY_TIME_AUTO, .set = true,
+                                            .b = true });
+    TEST_ASSERT_NOT_NULL(a);
+    TEST_ASSERT_EQUAL_STRING("on", a->value);
+    TEST_ASSERT_TRUE(a->stored);
+    TEST_ASSERT_EQUAL_UINT8(1U, time_auto_kept());
+    TEST_ASSERT_EQUAL_UINT(1U, s_sntp_starts);
+    TEST_ASSERT_TRUE(kdrv_clocks_wall_auto());
+
+    /* Started: the next address asks it again. */
+    go_offline();
+    go_online();
+    TEST_ASSERT_EQUAL_UINT(1U, s_sntp_starts);
+    TEST_ASSERT_EQUAL_UINT(1U, s_sntp_asks);
+
+    net_done();
+}
+
+TEST_CASE("time_auto on while offline waits for the next address", "[net_ao]")
+{
+    const uint8_t off = 0U;
+
+    fake_nvs_reset();
+    fake_nvs_seed(KSET_NAMESPACE, KSET_KEY_TIME_AUTO, &off, sizeof(off));
+    net_fresh();
+
+    (void)config_ask(AO_Net, &(config_ask_t){ .key = KSET_KEY_TIME_AUTO, .set = true,
+                                              .b = true });
+    TEST_ASSERT_EQUAL_UINT(0U, s_sntp_starts);
+
+    go_online();
+    TEST_ASSERT_EQUAL_UINT(1U, s_sntp_starts);
 
     net_done();
 }

@@ -5041,7 +5041,9 @@ static void h_exp_help(Console *me, const kcmd_t *c, const karg_val_t *v)
  * @brief time: read the wall clock, or set it.
  *
  * Synchronous: setting the clock is one whole write, so no owner is needed.
- * A clock never set says `state=unset`, not the epoch.
+ * A clock never set says `state=unset`, not the epoch. A set while a time
+ * server sets the clock (`time_auto` on) lasts until its next answer, and the
+ * log says so.
  */
 static void h_time(Console *me, const kcmd_t *c, const karg_val_t *v)
 {
@@ -5055,6 +5057,11 @@ static void h_time(Console *me, const kcmd_t *c, const karg_val_t *v)
         {
             console_reply_err(KCLI_ERR_VALUE, "set");
             return;
+        }
+        if ( kdrv_clocks_wall_auto() )
+        {
+            KLOG_N(TAG, "time: set by hand; time_auto is on, so the network's "
+                        "next answer replaces it");
         }
         console_reply(">ok");
         return;

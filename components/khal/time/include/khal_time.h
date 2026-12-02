@@ -88,6 +88,20 @@ bool khal_time_zone_set(const char *tz);
 bool khal_time_local(int64_t unix_s, struct tm *out);
 
 /**
+ * @brief The second @p local names, read in the zone khal_time_zone_set()
+ *        applied: the inverse of khal_time_local().
+ *
+ * mktime() under the environment lock, with summer time left for the zone's
+ * rules to decide (`tm_isdst = -1`): a reading the zone does not have, in
+ * the hour the clocks go forward, is moved the way the C library moves it.
+ *
+ * @param[in]  local The broken-down local time; not changed.
+ * @param[out] utc_s Seconds since the Unix epoch, UTC; written only on true.
+ * @return false for NULL, or when the library would not convert it.
+ */
+bool khal_time_utc(struct tm const *local, int64_t *utc_s);
+
+/**
  * @brief The khal_time_us() reading at which the wall clock will read a whole
  *        second.
  *

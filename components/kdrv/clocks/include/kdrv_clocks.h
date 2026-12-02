@@ -234,6 +234,38 @@ void kdrv_clocks_wall_note_sntp(void);
 void kdrv_clocks_wall_note_set(void);
 
 /**
+ * @brief Record that the value moved with a new zone, tell the hook, and keep
+ *        it in NVS at once.
+ *
+ * A person's hour stays where it was when the zone changes, so its UTC
+ * moves (AO_Boot). The source is left as it was: a time put back after a
+ * power cut is still approximate. Otherwise as kdrv_clocks_wall_note_set().
+ */
+void kdrv_clocks_wall_note_moved(void);
+
+/**
+ * @brief Say whether a time server sets the clock.
+ *
+ * AO_Net, the time client's owner, says so at its start and on every change
+ * of `time_auto`. Until somebody says so the answer is false: with no time
+ * client linked, nothing sets the clock from a network.
+ *
+ * @param on true while the time client sets the clock.
+ */
+void kdrv_clocks_wall_auto_set(bool on);
+
+/**
+ * @brief Whether a time server sets the clock.
+ *
+ * True: the clock is the network's true time, and a new zone moves the hour
+ * it reads. False: the clock is the hour a person set, and a new zone keeps
+ * that hour.
+ *
+ * @return What kdrv_clocks_wall_auto_set() said last; false before it.
+ */
+bool kdrv_clocks_wall_auto(void);
+
+/**
  * @brief Put back a clock the chip lost with its supply. Once, at boot,
  *        before anything reads the hour.
  *

@@ -765,3 +765,58 @@ TEST_CASE("a mark the store refused waits for the next period",
     (void)kdrv_clocks_wall_keep(false);
     TEST_ASSERT_EQUAL_UINT8(0U, kept_approx());
 }
+
+/* ---- Whose time it is ------------------------------------------------------
+ * A clock a time server sets is the true time, and a new zone moves the hour
+ * it reads. A clock a person set is the hour they meant, and a new zone keeps
+ * it (AO_Boot). AO_Net says which, since it owns the time client; the readers
+ * that are not AO_Net ask the clock.
+ */
+
+/** @brief How many times the clock's hook ran. */
+static unsigned s_moved_hooks;
+
+/** @brief The hook: count. */
+static void count_moved(void)
+{
+    s_moved_hooks += 1U;
+}
+
+TEST_CASE("the clock says whether a time server sets it", "[kdrv_clocks_wall]")
+{
+    kdrv_clocks_wall_auto_set(true);
+    TEST_ASSERT_TRUE(kdrv_clocks_wall_auto());
+    kdrv_clocks_wall_auto_set(false);
+    TEST_ASSERT_FALSE(kdrv_clocks_wall_auto());
+}
+
+TEST_CASE("a move with a new zone keeps the source, tells the hook and is kept "
+          "at once", "[kdrv_clocks_wall]")
+{
+    wall_boot(0U);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_nvs_set_u64("kclock", "wall", T0_S));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_clocks_wall_restore());
+    TEST_ASSERT_TRUE(kdrv_clocks_wall_approx());
+    s_moved_hooks = 0U;
+    kdrv_clocks_wall_on_set(&count_moved);
+
+    /* The zone moved an hour east: the same local hour is an hour earlier. */
+    khal_time_wall_set((T0_S - 3600U) * 1000000ULL);
+    kdrv_clocks_wall_note_moved();
+
+    TEST_ASSERT_EQUAL_UINT(1U, s_moved_hooks);
+    TEST_ASSERT_EQUAL(KDRV_CLOCKS_WALL_SAVED, kdrv_clocks_wall_source());
+    TEST_ASSERT_TRUE(kdrv_clocks_wall_approx());
+    TEST_ASSERT_TRUE(kept_wall() == (T0_S - 3600U));
+    TEST_ASSERT_EQUAL_UINT8(1U, kept_approx());
+
+    /* A person's time stays a person's. */
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_clocks_wall_set_iso("2026-09-21T13:00:00Z"));
+    khal_time_wall_set(khal_time_wall_us() + (3600ULL * 1000000ULL));
+    kdrv_clocks_wall_note_moved();
+    TEST_ASSERT_EQUAL(KDRV_CLOCKS_WALL_SET, kdrv_clocks_wall_source());
+    TEST_ASSERT_EQUAL_UINT8(0U, kept_approx());
+    TEST_ASSERT_EQUAL_UINT(3U, s_moved_hooks);
+
+    kdrv_clocks_wall_on_set(NULL);
+}
