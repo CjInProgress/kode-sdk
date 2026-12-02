@@ -123,16 +123,17 @@ TEST_CASE("a frame the C5 says nothing of is a timeout", "[kdrv_ir]")
     TEST_ASSERT_EQUAL_HEX32(KIR_MSG_REQ, fake_peer_last_msg_id());
 }
 
-TEST_CASE("a carrier outside 20000 to 500000 Hz is refused and nothing goes out", "[kdrv_ir]")
+TEST_CASE("a carrier outside 20000 to 2000000 Hz is refused and nothing goes out", "[kdrv_ir]")
 {
     expect_refused(560U, 560U, 38U);
     expect_refused(560U, 560U, KDRV_IR_CARRIER_MIN_HZ - 1U);
     expect_refused(560U, 560U, KDRV_IR_CARRIER_MAX_HZ + 1U);
     expect_sent(560U, 560U, KDRV_IR_CARRIER_MIN_HZ);
     expect_sent(560U, 560U, 38000U);
+    expect_sent(560U, 560U, 1250000U);
     expect_sent(560U, 560U, KDRV_IR_CARRIER_MAX_HZ);
     TEST_ASSERT_EQUAL_UINT32(20000U, KDRV_IR_CARRIER_MIN_HZ);
-    TEST_ASSERT_EQUAL_UINT32(500000U, KDRV_IR_CARRIER_MAX_HZ);
+    TEST_ASSERT_EQUAL_UINT32(2000000U, KDRV_IR_CARRIER_MAX_HZ);
 }
 
 TEST_CASE("a mark or a space over 32767 us is refused and nothing goes out", "[kdrv_ir]")

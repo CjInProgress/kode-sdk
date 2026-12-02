@@ -2518,7 +2518,7 @@ bool kode_uart_end(void);
 #define KODE_IR_RAW_MAX      512U   /**< Durations in one raw frame: 256 marks and spaces. */
 #define KODE_IR_BUSY_MS      5000U  /**< How long a call waits for the infrared path.  */
 #define KODE_IR_CARRIER_MIN_HZ  20000U   /**< The lowest carrier a raw send takes, Hz: below every remote's.      */
-#define KODE_IR_CARRIER_MAX_HZ  500000U  /**< The highest carrier a raw send takes, Hz: above every remote's.     */
+#define KODE_IR_CARRIER_MAX_HZ  2000000U /**< The highest carrier a raw send takes, Hz: past every remote's, 1.25 MHz included. */
 #define KODE_IR_DURATION_MAX_US 32767U   /**< The longest mark or space a raw send takes, us: the C5's RMT's.     */
 #define KODE_IR_FRAME_MAX_MS    1500U    /**< The longest frame a raw send takes, ms, a final or zero space counted as KODE_IR_DURATION_MAX_US. */
 

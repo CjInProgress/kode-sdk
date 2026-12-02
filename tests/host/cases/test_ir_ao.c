@@ -2746,8 +2746,8 @@ TEST_CASE("kode_sys_ir_send_raw sends the lent frame and answers the asking AO o
 TEST_CASE("kode_sys_ir_send_raw refuses a carrier or a duration out of range and takes the limits",
           "[ir_ao][ask]")
 {
-    static const uint32_t refused_hz[] = { 38U, 19999U, 500001U };
-    static const uint32_t taken_hz[]   = { 20000U, 38000U, 500000U };
+    static const uint32_t refused_hz[] = { 38U, 19999U, 2000001U };
+    static const uint32_t taken_hz[]   = { 20000U, 38000U, 1250000U, 2000000U };
     kode_sys_ir_symbol_t  sym[RAW_N];
 
     ask_up(KODE_OK);

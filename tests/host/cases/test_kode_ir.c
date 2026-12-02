@@ -973,8 +973,8 @@ TEST_CASE("kode_block_ir_send_raw refuses a bad argument and posts nothing", "[k
 TEST_CASE("kode_block_ir_send_raw refuses a carrier or a duration out of range and takes the limits",
           "[kode_ir]")
 {
-    static const uint32_t refused_hz[] = { 38U, 19999U, 500001U };
-    static const uint32_t taken_hz[]   = { 20000U, 38000U, 500000U };
+    static const uint32_t refused_hz[] = { 38U, 19999U, 2000001U };
+    static const uint32_t taken_hz[]   = { 20000U, 38000U, 1250000U, 2000000U };
     kode_sys_ir_symbol_t  sym[RAW_N] = { { 9000U, 4500U }, { 560U, 560U }, { 560U, 0U } };
 
     ir_fresh();
