@@ -24,6 +24,7 @@
  * khal_task_slot_set_owned() below. Up here with what fake_system_reset()
  * clears. */
 static atomic_uint           s_slot_owned;           /**< Slots given an owner since the reset. */
+static atomic_uint           s_slot_reads;           /**< khal_task_slot_get() calls since the reset. */
 static _Atomic(void *)       s_slot_watched;         /**< The pointer fake_task_slot_watch() follows. */
 static atomic_uint           s_slot_watch_frees;     /**< khal_free() calls with it. */
 static SemaphoreHandle_t     s_slot_ended;           /**< Given once its owner has run. */
@@ -31,6 +32,7 @@ static SemaphoreHandle_t     s_slot_ended;           /**< Given once its owner h
 static jmp_buf  s_landing;
 static bool     s_armed;
 static unsigned s_restarts;
+static unsigned s_hard_restarts;
 static unsigned s_panics;
 
 /* The entropy source, made repeatable. A case about the infrared row asserts
@@ -53,9 +55,24 @@ static unsigned s_psram_refusals;
  * start: 0 unless a case asked for a refusal partway through. */
 static unsigned s_psram_grants;
 
+/* How many of the next khal_task_start() calls find no memory. */
+static unsigned s_task_refusals;
+
 /* What khal_task_stack_in_psram() answers: a host stack is never in PSRAM
  * unless a case says so. */
 static bool s_stack_in_psram;
+
+/* What khal_in_isr() answers: a host caller is never in an interrupt unless
+ * a case says so. */
+static bool s_in_isr;
+
+/* What khal_scheduler_started() answers: a host caller always finds the
+ * scheduler running unless a case says so. */
+static bool s_scheduler_started = true;
+
+/* How many tasks khal_task_list() says the scheduler runs: none unless a
+ * case says so, which reads as a build that cannot ask. */
+static size_t s_tasks;
 
 /* What khal_heap_alloc_failures() answers: the refusals a board would have
  * counted, which a host with gigabytes to give never produces. */
@@ -95,18 +112,24 @@ void fake_system_reset(void)
 {
     s_armed                = false;
     s_restarts             = 0U;
+    s_hard_restarts        = 0U;
     s_panics               = 0U;
     s_rng                  = RNG_SEED;
     s_image_verify_result  = ESP_OK;
     s_psram_refusals       = 0U;
+    s_task_refusals        = 0U;
     s_psram_grants         = 0U;
     s_stack_in_psram       = false;
+    s_in_isr               = false;
+    s_scheduler_started    = true;
+    s_tasks                = 0U;
     s_alloc_failures       = 0U;
     s_internal_low         = HEAP_LOW_DEFAULT;
     s_psram_free           = PSRAM_FREE_DEFAULT;
     s_psram_held           = 0U;
     s_psram_largest        = PSRAM_LARGEST_DEFAULT;
     atomic_store(&s_slot_owned, 0U);
+    atomic_store(&s_slot_reads, 0U);
     fake_task_slot_watch(NULL);
 }
 
@@ -184,6 +207,23 @@ void khal_restart(void)
      * the process is the honest answer: a case that reaches a restart it did
      * not expect has already stopped testing what it thought it was. */
     (void)fprintf(stderr, "khal_restart() with no landing point armed\n");
+    exit(99);
+}
+
+unsigned fake_system_hard_restarts(void)
+{
+    return s_hard_restarts;
+}
+
+void khal_restart_hard(void)
+{
+    ++s_hard_restarts;
+    if ( s_armed )
+    {
+        s_armed = false;
+        longjmp(s_landing, 1);
+    }
+    (void)fprintf(stderr, "khal_restart_hard() with no landing point armed\n");
     exit(99);
 }
 
@@ -270,6 +310,26 @@ bool khal_task_stack_in_psram(void)
     return s_stack_in_psram;
 }
 
+void fake_isr_set(bool on)
+{
+    s_in_isr = on;
+}
+
+bool khal_in_isr(void)
+{
+    return s_in_isr;
+}
+
+void fake_scheduler_started_set(bool on)
+{
+    s_scheduler_started = on;
+}
+
+bool khal_scheduler_started(void)
+{
+    return s_scheduler_started;
+}
+
 void fake_heap_set_internal_low(size_t bytes)
 {
     s_internal_low = bytes;
@@ -315,15 +375,28 @@ void khal_keep_init(void)
     /* The host has no PSRAM to keep. */
 }
 
+void fake_task_list_set(size_t n)
+{
+    s_tasks = n;
+}
+
 size_t khal_task_list(khal_task_info_t *out, size_t max, size_t *total)
 {
-    (void)out;
-    (void)max;
+    size_t kept = 0U;
+
     if ( NULL != total )
     {
-        *total = 0U;
+        *total = s_tasks;
     }
-    return 0U;
+    while ( (NULL != out) && (kept < max) && (kept < s_tasks) )
+    {
+        (void)snprintf(out[kept].name, sizeof(out[kept].name),
+                       FAKE_TASK_NAME_FMT, (unsigned)kept);
+        out[kept].prio       = (uint8_t)(kept % FAKE_TASK_PRIOS);
+        out[kept].stack_free = FAKE_TASK_STACK_FREE + (uint32_t)kept;
+        ++kept;
+    }
+    return kept;
 }
 
 const char *khal_task_name(void)
@@ -366,6 +439,11 @@ typedef struct {
 
 static void fake_slot_ends(void);
 
+void fake_task_refuse(unsigned n)
+{
+    s_task_refusals = n;
+}
+
 /** @brief Body of every started task: take the context, run the function, end. */
 static void fake_task_main(void *ctx_ptr)
 {
@@ -385,6 +463,11 @@ kode_status_t khal_task_start(khal_task_fn_t fn, const char *name,
     if ( (NULL == fn) || (NULL == name) || (0U == stack_bytes) )
     {
         return KODE_DENIED;
+    }
+    if ( 0U < s_task_refusals )
+    {
+        --s_task_refusals;
+        return KODE_NO_RESOURCES;
     }
     fake_task_ctx_t *const ctx = malloc(sizeof(*ctx));
     if ( NULL == ctx )
@@ -407,8 +490,14 @@ void *khal_task_self(void)
     return (void *)xTaskGetCurrentTaskHandle();
 }
 
+uint32_t fake_task_slot_reads(void)
+{
+    return (uint32_t)atomic_load(&s_slot_reads);
+}
+
 void *khal_task_slot_get(void)
 {
+    (void)atomic_fetch_add(&s_slot_reads, 1U);
     return pvTaskGetThreadLocalStoragePointer(NULL, (BaseType_t)KHAL_TASK_SLOT_INDEX);
 }
 

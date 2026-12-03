@@ -40,6 +40,8 @@ set(srcs
     "haptic/src/haptic_ao.c"
     "power/src/power_ao.c"
     "display/src/display_ao.c"
+    # A blocking request of AO_Display: its tag, its wait and its answer.
+    "display/src/display_ask.c"
     "display/src/display_sleep.c"
     "touch/src/touch_ao.c"
     # The touch test's record, which the console writes with: its own file,
@@ -97,6 +99,13 @@ if(CONFIG_KODE_COMPOSE)
 else()
     # The call exists either way, so a renderer's source links; it refuses.
     list(APPEND srcs "display/src/display_compose_none.c")
+endif()
+if(CONFIG_KODE_JPEG)
+    # The JPEG codec behind AO_Display: the requests, their answers and a decode's rows.
+    list(APPEND srcs "display/src/display_jpeg.c")
+else()
+    # The calls exist either way, so a caller's source links; they refuse.
+    list(APPEND srcs "display/src/display_jpeg_none.c")
 endif()
 if(CONFIG_KODE_SCHEDULER)
     # AO_Scheduler: the table of cron entries and the lines it runs.
@@ -179,6 +188,10 @@ if(CONFIG_KODEOS_RADIO)
             # sent, the verdict on an error and the back-off. Pure, so the
             # host suite compiles it on its own.
             list(APPEND srcs "net/src/net_channel.c")
+            # The mirror over HTTP's decisions, pure as well.
+            if(CONFIG_KODEOS_MIRROR_HTTP)
+                list(APPEND srcs "net/src/net_mirror.c")
+            endif()
             if(CONFIG_KODEOS_CONSOLE)
                 list(APPEND srcs "net/src/net_verbs.c")
             endif()

@@ -14,6 +14,7 @@
 #include "kode_entry.h"
 #include "kode_standard_ao.h"
 #include "kode_sys.h"
+#include "kode_sys_internal.h"
 
 _Static_assert(KODE_MQTT_URI_LIMIT == (KODE_MQTT_URI_MAX - 1U),
                "the address limit is what the request event carries, less its NUL");
@@ -21,6 +22,8 @@ _Static_assert(KODE_MQTT_TOPIC_LIMIT == (KODE_MQTT_TOPIC_MAX - 1U),
                "the topic limit is what the request events carry, less their NUL");
 _Static_assert(KODE_MQTT_TEXT_LIMIT == KODE_MQTT_PAYLOAD_MAX,
                "the text limit is what a request event carries");
+_Static_assert(KODE_MQTT_SUBS_LIMIT == KODE_MQTT_SUBS_MAX,
+               "the subscription limit is the topics AO_Net keeps");
 
 _Static_assert(KODE_MQTT_WAIT_MS > KODE_MQTT_CONNECT_MS,
                "AO_Net's own timeout answer arrives inside the call that asked");
@@ -33,6 +36,9 @@ _Static_assert(KODE_MQTT_WAIT_MS > KODE_MQTT_CONNECT_MS,
 
 /** @brief What the error text shows for an address that is NULL. */
 #define MQTT_NULL_SHOWN "(null)"
+
+/** @brief How long a connect waits for AO_Net to take in an address the board holds, in ms. */
+#define MQTT_NET_MS 2000U
 
 /** @brief Why a call is refused while the Kode channel holds the client. */
 #define MQTT_CHANNEL_USING "the Kode channel is using MQTT (set CONFIG_KODEOS_CHANNEL=n in the app)"
@@ -428,6 +434,24 @@ static bool mqtt_wait_up(const char *uri, uint32_t answers)
 }
 
 /**
+ * @brief Whether the board holds an address, by the driver's word.
+ * @return true when it does.
+ */
+static bool mqtt_has_address(void)
+{
+    kode_sys_wifi_status_t st = { 0U, 0U, "" };
+
+    return (kode_sys_wifi_status(&st) == KODE_OK) && (KODE_SYS_WIFI_STATE_GOT_IP == st.state);
+}
+
+/** @brief One look: true once AO_Net is online, or when the board holds no address for it to take in. */
+static bool mqtt_net_heard(void *ctx)
+{
+    (void)ctx;
+    return kode_sys_net_online() || !mqtt_has_address();
+}
+
+/**
  * @brief The connect itself, under the MQTT lock.
  * @param uri The broker.
  * @return true when the client is up on it.
@@ -449,6 +473,8 @@ static bool mqtt_open(const char *uri)
     {
         mqtt_post_t p = { MQTT_OP_CONNECT, uri, NULL, 0U, KODE_ERROR, st.answers };
 
+        /* AO_Net goes online on the state AO_Radio publishes, a moment after the driver has the address. */
+        (void)kode_retry(&mqtt_net_heard, NULL, MQTT_NET_MS);
         ok = mqtt_post(&p) && mqtt_wait_up(uri, p.answers);
     }
     else

@@ -12,6 +12,7 @@
 
 #include "kbsp.h"
 #include "kdrv_c5.h"
+#include "kdrv_c5img.h"
 #include "khal_gpio.h"
 #include "khal_time.h"
 #if CONFIG_KODEOS_WIFI
@@ -29,6 +30,7 @@
 
 #include "esp_event.h"
 #include "esp_hosted.h"
+#include "esp_ota_ops.h"   /* ESP_ERR_OTA_VALIDATE_FAILED */
 #include "esp_system.h"
 #include "soc/lp_system_reg.h"
 #include "soc/soc.h"
@@ -821,6 +823,102 @@ static kode_status_t radio_do_ota_write(const uint8_t *data, uint32_t len)
     return KODE_OK;
 }
 
+/**
+ * @brief Give the C5 a small image that nobody signed, in a session of its own.
+ *
+ * At its end a closed C5 says the image is not valid, and an open one that it
+ * is. The session is not activated, so the C5's boot slot is the one it had.
+ */
+static kdrv_c5img_says_t radio_c5_probe(const uint8_t *probe)
+{
+    kdrv_c5img_says_t says = KDRV_C5IMG_SILENT;
+    esp_err_t         err  = esp_hosted_slave_ota_begin();
+
+    if ( ESP_OK == err )
+    {
+        /* cppcheck-suppress misra-c2012-11.8 ; the vendor's call takes the bytes as its own and only reads them */
+        err = esp_hosted_slave_ota_write((uint8_t *)probe, KDRV_C5IMG_PROBE_LEN);
+        /* The session ends whatever the write said. */
+        esp_err_t const end = esp_hosted_slave_ota_end();
+
+        if ( ESP_OK == err )
+        {
+            err = end;
+        }
+    }
+    if ( ESP_OK == err )
+    {
+        says = KDRV_C5IMG_TAKEN;
+    }
+    else if ( ESP_ERR_OTA_VALIDATE_FAILED == err )
+    {
+        says = KDRV_C5IMG_REFUSED;
+    }
+    else
+    {
+        KLOG_E(TAG, "the C5 did not say whether it is closed: %s", esp_err_to_name(err));
+    }
+    return says;
+}
+
+/**
+ * @brief Is the C5 at the other end closed, for an image built closed to go to it?
+ * @param img The image, which the probe is made of.
+ * @param len Its length.
+ * @return KODE_OK when it is; KODE_DENIED when it is open; KODE_ERROR when it cannot be told.
+ */
+static kode_status_t radio_c5_is_closed(const uint8_t *img, uint32_t len)
+{
+    uint8_t       probe[KDRV_C5IMG_PROBE_LEN];
+    kode_status_t rc = KODE_ERROR;
+
+    if ( !kdrv_c5img_probe(img, len, probe) )
+    {
+        KLOG_E(TAG, "that image is too short to ask the C5 with");
+    }
+    else
+    {
+        switch ( kdrv_c5img_ask(&radio_c5_probe, probe) )
+        {
+            case KDRV_C5IMG_REFUSED:
+                rc = KODE_OK;
+                break;
+            case KDRV_C5IMG_TAKEN:
+                /* The probe is whole and runs nothing: a session with no image
+                 * takes it out, so the C5 never falls back on it. */
+                (void)esp_hosted_slave_ota_begin();
+                (void)esp_hosted_slave_ota_end();
+                rc = KODE_DENIED;
+                break;
+            default:
+                break;   /* said by radio_c5_probe() */
+        }
+    }
+    return rc;
+}
+
+/** Open a session for the whole image at @p img; see KDRV_RADIO_JOB_C5_BEGIN. */
+static kode_status_t radio_do_ota_begin(const uint8_t *img, uint32_t len)
+{
+    kode_status_t rc = KODE_OK;
+
+    if ( KDRV_C5IMG_CLOSED == kdrv_c5img_judge(img, len) )
+    {
+        rc = radio_c5_is_closed(img, len);
+    }
+    if ( KODE_OK == rc )
+    {
+        esp_err_t const err = esp_hosted_slave_ota_begin();
+
+        if ( ESP_OK != err )
+        {
+            KLOG_E(TAG, "slave OTA begin: %s", esp_err_to_name(err));
+            rc = KODE_ERROR;
+        }
+    }
+    return rc;
+}
+
 /** Close the session and hand the C5 over to the image just written. */
 static kode_status_t radio_do_ota_finish(void)
 {
@@ -956,7 +1054,7 @@ static bool radio_run_wifi(const kdrv_radio_req_t *req, kode_status_t *rc)
             *rc = radio_answer(kdrv_wifi_await(req->ssid, KDRV_RADIO_JOIN_MS));
             break;
         case KDRV_RADIO_JOB_WIFI_ADOPT:
-            *rc = radio_answer(kdrv_wifi_adopt(KDRV_RADIO_JOIN_MS));
+            *rc = radio_answer(kdrv_wifi_adopt());
             break;
         case KDRV_RADIO_JOB_WIFI_LEAVE:
             *rc = radio_answer(kdrv_wifi_disconnect());
@@ -1113,20 +1211,9 @@ kode_status_t kdrv_radio_run(const kdrv_radio_req_t *req)
         case KDRV_RADIO_JOB_AMP:
             rc = radio_answer(kdrv_c5_amp(req->on));
             break;
-        case KDRV_RADIO_JOB_C5_BEGIN: {
-            esp_err_t const err = esp_hosted_slave_ota_begin();
-
-            if ( ESP_OK != err )
-            {
-                KLOG_E(TAG, "slave OTA begin: %s", esp_err_to_name(err));
-                rc = KODE_ERROR;
-            }
-            else
-            {
-                rc = KODE_OK;
-            }
+        case KDRV_RADIO_JOB_C5_BEGIN:
+            rc = radio_do_ota_begin(req->data, req->len);
             break;
-        }
         case KDRV_RADIO_JOB_C5_WRITE:
             rc = radio_do_ota_write(req->data, req->len);
             break;
@@ -1175,20 +1262,36 @@ _Static_assert(KAPP_IMAGE_CHIP_OFF == offsetof(esp_image_header_t, chip_id),
 _Static_assert(KAPP_IMAGE_MAGIC == ESP_IMAGE_HEADER_MAGIC,
                "kapp_image_chip() looks for the wrong magic");
 
-bool kdrv_radio_image_header_ok(const uint8_t *head, uint32_t len)
+bool kdrv_radio_image_ok(const uint8_t *img, uint32_t len)
 {
     uint16_t chip = 0U;
+    bool     ok   = false;
 
-    if ( kapp_image_chip(head, (size_t)len, &chip) != KODE_OK )
+    if ( kapp_image_chip(img, (size_t)len, &chip) != KODE_OK )
     {
-        return false;
+        KLOG_E(TAG, "that is not an ESP firmware image");
     }
-    if ( (uint16_t)ESP_CHIP_ID_ESP32C5 != chip )
+    else if ( (uint16_t)ESP_CHIP_ID_ESP32C5 != chip )
     {
         KLOG_E(TAG, "that image was built for chip id 0x%04x, not the "
                     "ESP32-C5 (0x%04x)", (unsigned)chip,
                (unsigned)ESP_CHIP_ID_ESP32C5);
-        return false;
     }
-    return true;
+    else
+    {
+        switch ( kdrv_c5img_judge(img, len) )
+        {
+            case KDRV_C5IMG_TABLE:
+                KLOG_E(TAG, "that image reads its partition table from another place: "
+                            "no Kode Dot's C5 boots it");
+                break;
+            case KDRV_C5IMG_NO_MARK:
+                KLOG_E(TAG, "that image does not say which C5 it is for (kode_wire.h's mark)");
+                break;
+            default:
+                ok = true;
+                break;
+        }
+    }
+    return ok;
 }

@@ -25,6 +25,7 @@
 #include "esp_task_wdt.h"
 #include "esp_attr.h"
 #include "esp_private/esp_clk.h"
+#include "hal/wdt_hal.h"
 #include "soc/lp_system_reg.h"
 #include "soc/rtc.h"
 #include "soc/soc.h"
@@ -38,9 +39,30 @@
 #error "this project does not carry the Kode Dot's memory policy: read sdk/components/kbsp/sdkconfig.board before your own sdkconfig defaults (CONFIG_SPIRAM_USE_MALLOC=y, CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0)"
 #endif
 
+/** @brief Milliseconds in a second: the task watchdog's Kconfig seconds, the RTC watchdog's ticks. */
+#define SYS_MS_PER_S 1000U
+
 void khal_restart(void)
 {
     esp_restart();
+}
+
+void khal_restart_hard(void)
+{
+    wdt_hal_context_t wdt   = RWDT_HAL_CONTEXT_DEFAULT();
+    uint32_t const    ticks = (uint32_t)(((uint64_t)KHAL_RESTART_HARD_MS
+                                          * (uint64_t)rtc_clk_slow_freq_get_hz())
+                                         / (uint64_t)SYS_MS_PER_S);
+
+    wdt_hal_init(&wdt, WDT_RWDT, 0U, false);
+    wdt_hal_write_protect_disable(&wdt);
+    wdt_hal_config_stage(&wdt, WDT_STAGE0, ticks, WDT_STAGE_ACTION_RESET_SYSTEM);
+    wdt_hal_enable(&wdt);
+    wdt_hal_write_protect_enable(&wdt);
+    for ( ;; )
+    {
+        /* Until it fires. */
+    }
 }
 
 void khal_panic(const char *why)
@@ -103,8 +125,8 @@ size_t khal_heap_internal_low(void)
 /** @brief How many refusals print a line; every one is counted. */
 #define SYS_HEAP_WATCH_LINES 4U
 
-/** @brief Tasks one khal_task_list() snapshot holds; more and it holds none. */
-#define SYS_TASKS_MAX 32U
+/** @brief Alignment of khal_task_list()'s snapshot in PSRAM: its entries hold pointers and words. */
+#define SYS_TASK_LIST_ALIGN 8U
 
 /** @brief Refusals since khal_heap_watch(). Written from any context. */
 static uint32_t s_alloc_failures;
@@ -161,21 +183,28 @@ size_t khal_task_list(khal_task_info_t *out, size_t max, size_t *total)
         *total = 0U;
     }
 #if CONFIG_FREERTOS_USE_TRACE_FACILITY
+    UBaseType_t const count = uxTaskGetNumberOfTasks();
+
+    if ( NULL != total )
+    {
+        *total = (size_t)count;
+    }
     if ( (NULL == out) || (0U == max) )
     {
         return 0U;
     }
 
-    /* On the stack, not the heap. A too-small array gets no snapshot, so
-     * total comes from the scheduler apart. */
-    TaskStatus_t status[SYS_TASKS_MAX];
-
-    if ( NULL != total )
+    /* In PSRAM and sized from the count, because the scheduler fills nothing
+     * when it has less room than the tasks running. */
+    UBaseType_t const room = count + (UBaseType_t)KHAL_TASK_LIST_SPARE;
+    /* cppcheck-suppress misra-c2012-11.5 ; the allocator returns void *; the block is the snapshot */
+    TaskStatus_t *const status = khal_alloc_psram(SYS_TASK_LIST_ALIGN,
+                                                  (size_t)room * sizeof(TaskStatus_t));
+    if ( NULL == status )
     {
-        *total = (size_t)uxTaskGetNumberOfTasks();
+        return 0U;
     }
-    UBaseType_t const n = uxTaskGetSystemState(status, (UBaseType_t)SYS_TASKS_MAX,
-                                               NULL);
+    UBaseType_t const n = uxTaskGetSystemState(status, room, NULL);
     size_t kept = 0U;
     for ( UBaseType_t i = 0U; (i < n) && (kept < max); ++i )
     {
@@ -189,6 +218,7 @@ size_t khal_task_list(khal_task_info_t *out, size_t max, size_t *total)
         out[kept].stack_free = (uint32_t)status[i].usStackHighWaterMark;
         ++kept;
     }
+    khal_free(status);
     return kept;
 #else
     (void)out;
@@ -221,6 +251,16 @@ bool khal_task_stack_in_psram(void)
     int32_t probe = 0;
 
     return esp_ptr_external_ram(&probe);
+}
+
+bool khal_in_isr(void)
+{
+    return xPortInIsrContext() != pdFALSE;
+}
+
+bool khal_scheduler_started(void)
+{
+    return xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED;
 }
 
 const char *khal_task_name(void)
@@ -350,9 +390,6 @@ void khal_task_slot_set_owned(void *p, khal_task_slot_free_t free_fn)
 
 /** @brief Alignment of the supervisor's stack, in bytes (the RISC-V ABI's). */
 #define SYS_WATCH_STACK_ALIGN 16U
-
-/** @brief Milliseconds in a second, to turn the task watchdog's Kconfig seconds. */
-#define SYS_MS_PER_S 1000U
 
 /** @brief Name of the supervisor task, as `tasks` and the watchdog print it. */
 #define SYS_WATCH_TASK_NAME "kqp.watch"
@@ -753,14 +790,22 @@ static void core1_release_task(void *arg)
     vTaskDelete(NULL);
 }
 
+/** @brief ESP-IDF's own: create the main task and start the scheduler. Never returns. */
+void __real_esp_startup_start_app(void);
+
 /**
- * @brief Hold core 1 still while core 0 starts the scheduler.
+ * @brief Start the app on core 0 with core 1 held still.
  *
- * ESP-IDF's weak hook, on core 0 before vTaskStartScheduler(). Core 1's wait
- * loop otherwise races the new stacks' fills into a store fault on core 0.
+ * start_cpu0() calls it (`--wrap`). Core 1 waits for the scheduler in a loop
+ * of two instructions that loads one word over and over; its loads race the
+ * stack fill of any task core 0 creates meanwhile, the main task's first,
+ * into a store fault or a hang on core 0. core1_release_task() lifts the
+ * stall; without it core 1 is let go at once, as ESP-IDF leaves it.
+ *
+ * MISRA C:2012 Rule 21.2 deviation: the linker's --wrap fixes both names.
  */
-void port_start_app_hook(void);
-void port_start_app_hook(void)
+void __wrap_esp_startup_start_app(void);
+void __wrap_esp_startup_start_app(void)
 {
     esp_cpu_stall(SYS_CORE_APP);
     if ( xTaskCreatePinnedToCore(core1_release_task, "core1_go", SYS_CORE1_RELEASE_STACK, NULL,
@@ -768,5 +813,6 @@ void port_start_app_hook(void)
     {
         esp_cpu_unstall(SYS_CORE_APP);
     }
+    __real_esp_startup_start_app();
 }
 #endif /* !CONFIG_FREERTOS_UNICORE */

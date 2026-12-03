@@ -1,0 +1,99 @@
+menu.DebugLevel=Core Debug Level
+
+# Kode Dot (ESP32-P4) running kodeOS, with the Kode SDK in its libraries.
+# Upload writes the sketch, and nothing else, into kodeOS's mailbox at
+# 0x1A00000; kodeOS installs it as an app and runs it in place. Upload Using
+# Programmer does the same, and Tools -> Burn Bootloader reads the board's MAC
+# and writes nothing (the two esptool lines after the debug settings).
+kodedot.name=Kode Dot
+
+kodedot.bootloader.tool=esptool_py
+kodedot.bootloader.tool.default=esptool_py
+
+kodedot.upload.tool=esptool_py_app_only
+kodedot.upload.tool.default=esptool_py_app_only
+
+kodedot.upload.maximum_size=6287360
+kodedot.upload.maximum_data_size=327680
+kodedot.upload.flags=
+kodedot.upload.extra_flags=
+kodedot.upload.erase_cmd=
+kodedot.upload.use_1200bps_touch=false
+kodedot.upload.wait_for_upload_port=false
+kodedot.upload.speed=921600
+
+kodedot.serial.disableDTR=false
+kodedot.serial.disableRTS=false
+
+kodedot.build.tarch=riscv32
+kodedot.build.target=esp
+kodedot.build.mcu=esp32p4
+kodedot.build.core=esp32
+kodedot.build.variant=kodedot
+kodedot.build.chip_variant=esp32p4
+kodedot.build.board=KODE_DOT
+kodedot.build.bootloader_addr=0x2000
+
+kodedot.build.usb_mode=1
+kodedot.build.cdc_on_boot=1
+kodedot.build.msc_on_boot=0
+kodedot.build.dfu_on_boot=0
+
+kodedot.build.f_cpu=400000000L
+kodedot.build.flash_offset=0x1A00000
+kodedot.build.flash_size=32MB
+kodedot.build.flash_freq=80m
+kodedot.build.img_freq=80m
+kodedot.build.flash_mode=dio
+kodedot.build.boot=dio
+kodedot.build.partitions=default
+# The last word hands the compiler the spec file that chooses the instruction
+# set (-march, -mabi, -mtune), on every compile line. The libraries' c_flags
+# and cpp_flags leave those options to it: the editor's language server reads
+# the compile line with a clang that does not know the ESP32-P4's and, with
+# them on the line, completes no call of a sketch.
+kodedot.build.defines=-DBOARD_HAS_PSRAM -DKODE_SKETCH_NAME="{build.project_name}" "-specs={compiler.sdk.path}/flags/arch.specs"
+
+kodedot.recipe.hooks.objcopy.postobjcopy.3.pattern=
+kodedot.recipe.hooks.objcopy.postobjcopy.3.pattern_args=
+
+# Debug settings; see variants/kodedot/kodedot-debug.cfg.
+kodedot.debug_config.kodedot.cortex-debug.custom.name=Arduino on Kode Dot
+kodedot.debug_config.kodedot.cortex-debug.custom.serverArgs.0=-c
+kodedot.debug_config.kodedot.cortex-debug.custom.serverArgs.1=set ::kodedot_bin {{build.path}/{build.project_name}.bin}
+kodedot.debug_config.kodedot.cortex-debug.custom.overrideAttachCommands.0=set remote hardware-watchpoint-limit 2
+kodedot.debug_config.kodedot.cortex-debug.custom.overrideAttachCommands.1=eval "monitor kodedot_check 0x%x", &esp_app_desc
+kodedot.debug_config.kodedot.cortex-debug.custom.overrideAttachCommands.2=monitor reset halt
+kodedot.debug_config.kodedot.cortex-debug.custom.overrideAttachCommands.3=monitor gdb sync
+kodedot.debug_config.kodedot.cortex-debug.custom.overrideAttachCommands.4=thb setup
+kodedot.debug_config.kodedot.cortex-debug.custom.overrideAttachCommands.5=c
+kodedot.debug_config.kodedot.cortex-debug.custom.overrideRestartCommands.0=monitor reset halt
+kodedot.debug_config.kodedot.cortex-debug.custom.overrideRestartCommands.1=monitor gdb sync
+kodedot.debug_config.kodedot.cortex-debug.custom.overrideRestartCommands.2=thb setup
+kodedot.debug_config.kodedot.cortex-debug.custom.overrideRestartCommands.3=c
+kodedot.debug.additional_config=debug_config.kodedot
+kodedot.debug.server.openocd.scripts.1={build.variant.path}/kodedot-debug.cfg
+# No ESP32-P4 SVD ships with the core: an empty path keeps the IDE from reporting it missing.
+kodedot.debug.svd_file=
+
+# The platform's own esptool recipes erase the whole chip (Burn Bootloader)
+# and write the sketch at 0x10000 (Upload Using Programmer), over kodeOS's
+# NVS, otadata and rescue slot. A board's tools.* lines take the
+# place of the platform's: here Burn Bootloader reads the MAC and changes
+# nothing, and Upload Using Programmer writes the sketch into the mailbox at
+# {build.flash_offset}, as Upload does.
+kodedot.tools.esptool_py.erase.pattern_args=--chip {build.mcu} --port "{serial.port}" --baud {upload.speed} --before default-reset --after hard-reset read-mac
+kodedot.tools.esptool_py.program.pattern_args=--chip {build.mcu} --port "{serial.port}" --baud {upload.speed} {upload.flags} --before default-reset --after hard-reset write-flash --flash-mode {build.flash_mode} --flash-freq {build.flash_freq} --flash-size {build.flash_size} {build.flash_offset} "{build.path}/{build.project_name}.bin"
+
+kodedot.menu.DebugLevel.none=None
+kodedot.menu.DebugLevel.none.build.code_debug=0
+kodedot.menu.DebugLevel.error=Error
+kodedot.menu.DebugLevel.error.build.code_debug=1
+kodedot.menu.DebugLevel.warn=Warn
+kodedot.menu.DebugLevel.warn.build.code_debug=2
+kodedot.menu.DebugLevel.info=Info
+kodedot.menu.DebugLevel.info.build.code_debug=3
+kodedot.menu.DebugLevel.debug=Debug
+kodedot.menu.DebugLevel.debug.build.code_debug=4
+kodedot.menu.DebugLevel.verbose=Verbose
+kodedot.menu.DebugLevel.verbose.build.code_debug=5

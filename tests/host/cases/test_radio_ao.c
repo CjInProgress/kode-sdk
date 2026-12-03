@@ -37,6 +37,7 @@
 #include "kdrv_ble_hid_table.h"
 #include "kdrv_ble_app.h"
 #include "kdrv_c5.h"
+#include "kdrv_c5img.h"
 #include "kdrv_c5svc.h"
 #include "khal_identity.h"
 #include "kode_wire.h"
@@ -520,7 +521,7 @@ TEST_CASE("a join that arrives while a job is in flight is made when the job end
 }
 
 /* The Wi-Fi page asks for a sweep every few seconds it is open, and a sweep
- * is about 38 s: a join waiting behind a whole one is what made joining from
+ * runs for many seconds: a join waiting behind a whole one is what made joining from
  * the page slow. The join cuts it; here the cut is in before the fake worker
  * starts the sweep, so not one step runs. The sweep's end withdraws the cut:
  * the next sweep runs whole. */
@@ -585,7 +586,7 @@ TEST_CASE("a join that arrives with the link off brings the link up and is made"
     wifi_owed_cleanup();
 }
 
-TEST_CASE("a leave that arrives while a join is owed clears the join",
+TEST_CASE("a leave that arrives while a join is owed takes the join's place",
           "[radio_ao][owed]")
 {
     radio_fresh();
@@ -594,11 +595,16 @@ TEST_CASE("a leave that arrives while a join is owed clears the join",
     pump();
     TEST_ASSERT_TRUE(wifi_join_request("net", "pw12345678", false));
     pump();
+    TEST_ASSERT_FALSE(kode_sys_wifi_left());
     TEST_ASSERT_TRUE(wifi_leave_request());
     pump();
+    TEST_ASSERT_FALSE_MESSAGE(kode_sys_wifi_left(), "said left before the leave was made");
 
     finish(KDRV_RADIO_JOB_WIFI_SCAN, KODE_ERROR);
-    TEST_ASSERT_FALSE(job_held());
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_WIFI_LEAVE, running_job(), "the leave was lost");
+    finish(KDRV_RADIO_JOB_WIFI_LEAVE, KODE_OK);
+    TEST_ASSERT_FALSE_MESSAGE(job_held(), "the join was made after the leave");
+    TEST_ASSERT_TRUE_MESSAGE(kode_sys_wifi_left(), "kode_wifi_disconnect() would still be waiting");
     wifi_owed_cleanup();
 }
 
@@ -675,6 +681,394 @@ TEST_CASE("a join's state says it is still out until it has ended, and why it "
     wifi_owed_cleanup();
 }
 
+/* ---- The state that ends a join, by its generation ------------------------------ */
+
+/**
+ * @brief Read the spy to its end: how many Wi-Fi states end the join @p gen.
+ * @param gen The join's generation.
+ * @param out The last of them, when there is one; NULL when not wanted.
+ * @return How many states carried @p gen.
+ */
+static unsigned join_ends(uint8_t gen, WifiStateEvt *out)
+{
+    unsigned n = 0U;
+
+    for ( const QEvt *e = ao_spy_take(); NULL != e; e = ao_spy_take() )
+    {
+        if ( ((QSignal)WIFI_STATE_SIG == e->sig)
+            && (((const WifiStateEvt *)e)->join_gen == gen) )
+        {
+            if ( NULL != out )
+            {
+                *out = *(const WifiStateEvt *)e;
+            }
+            ++n;
+        }
+    }
+    return n;
+}
+
+/**
+ * @brief Ask for a join that carries a generation, and run what it sets going.
+ * @param ssid The network.
+ * @param pass Its password; "" for a saved one.
+ * @return The join's generation.
+ */
+static uint8_t join_gen_ask(const char *ssid, const char *pass)
+{
+    uint8_t gen = (uint8_t)KQP_SCAN_GEN_NONE;
+
+    TEST_ASSERT_TRUE(wifi_join_request_gen(ssid, pass, false, &gen));
+    TEST_ASSERT_NOT_EQUAL((int)KQP_SCAN_GEN_NONE, (int)gen);
+    pump();
+    return gen;
+}
+
+/** @brief Up, with a sweep in the worker for a join to wait behind. */
+static void up_with_a_sweep(void)
+{
+    radio_fresh();
+    go_up();
+    (void)wifi_scan_request(NULL);
+    pump();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_SCAN, running_job());
+    ao_spy_drain();
+}
+
+/* The Wi-Fi page asks for the strength every couple of seconds; with the
+ * radio busy AO_Radio answers it with where Wi-Fi stands. That state, and
+ * every other before the join's end, carries no generation. */
+TEST_CASE("a join that waits is answered once, by its own end, and the states "
+          "before it carry no generation", "[radio_ao][join_gen]")
+{
+    WifiStateEvt                  w;
+    wifi_event_sta_disconnected_t ev;
+
+    up_with_a_sweep();
+    /* On a network already, as after a join that worked. */
+    fake_wifi_events_deliver(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                             &(ip_event_got_ip_t){ 0 });
+    ao_spy_drain();
+
+    uint8_t const gen = join_gen_ask("net", "wrong-pass");
+    dispatch(WIFI_RSSI_REQ_SIG);
+    pump();
+    TEST_ASSERT_TRUE_MESSAGE(wifi_state_last(&w), "the busy refresh published nothing");
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KQP_SCAN_GEN_NONE, w.join_gen);
+    TEST_ASSERT_TRUE(w.joining);
+    TEST_ASSERT_EQUAL_UINT((unsigned)KDRV_WIFI_GOT_IP, (unsigned)w.state);
+
+    finish(KDRV_RADIO_JOB_WIFI_SCAN, KODE_ERROR);
+    TEST_ASSERT_TRUE(joining("net"));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, join_ends(gen, NULL), "a state ended the join before it had");
+
+    (void)memset(&ev, 0, sizeof(ev));
+    ev.reason = (uint16_t)WIFI_REASON_AUTH_FAIL;
+    fake_wifi_events_deliver(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &ev);
+    finish(KDRV_RADIO_JOB_WIFI_JOIN, KODE_DENIED);
+
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_FALSE(w.join_dropped);
+    TEST_ASSERT_FALSE(w.joining);
+    TEST_ASSERT_EQUAL_UINT((unsigned)KDRV_WIFI_DISCONNECTED, (unsigned)w.state);
+    TEST_ASSERT_EQUAL_UINT((unsigned)KDRV_WIFI_FAIL_PASSWORD, (unsigned)w.fail);
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a join that gets on is answered once, with its generation",
+          "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    radio_fresh();
+    go_up();
+    uint8_t const gen = join_gen_ask("net", "pw12345678");
+    TEST_ASSERT_TRUE(joining("net"));
+    TEST_ASSERT_EQUAL_UINT(0U, join_ends(gen, NULL));
+
+    finish(KDRV_RADIO_JOB_WIFI_JOIN, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_FALSE(w.join_dropped);
+    wifi_owed_cleanup();
+    TEST_ASSERT_EQUAL_UINT(0U, join_ends(gen, NULL));
+}
+
+TEST_CASE("a join of a saved network is answered once, at the end of the C5's join",
+          "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    radio_fresh();
+    go_up();
+    vault_has("home");
+    uint8_t const gen = join_gen_ask("home", "");
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_PREPARE, running_job());
+    vault_joins("home");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, join_ends(gen, NULL), "a step of the join answered it");
+
+    finish(KDRV_RADIO_JOB_WIFI_JOIN, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_FALSE(w.join_dropped);
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a join of a saved network the vault refuses, or never answers, is "
+          "answered once", "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    radio_fresh();
+    go_up();
+    vault_has("home");
+
+    uint8_t gen = join_gen_ask("home", "");
+    finish(KDRV_RADIO_JOB_WIFI_PREPARE, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT8(KODE_VAULT_JOIN,
+                            ((const kode_hdr_t *)fake_peer_last_sent(NULL))->op);
+    kode_answer(KODE_ST_NOT_FOUND, NULL, 0U);
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_FALSE(w.join_dropped);
+
+    gen = join_gen_ask("home", "");
+    finish(KDRV_RADIO_JOB_WIFI_PREPARE, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT8(KODE_VAULT_JOIN,
+                            ((const kode_hdr_t *)fake_peer_last_sent(NULL))->op);
+    tick(QF_SUPPORT_STEPS(3000U) + 2U);
+    pump();
+    TEST_ASSERT_TRUE(logged("KODE service 1 did not answer"));
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_FALSE(w.join_dropped);
+
+    gen = join_gen_ask("home", "");
+    finish(KDRV_RADIO_JOB_WIFI_PREPARE, KODE_ERROR);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, join_ends(gen, &w), "a readying that failed was not the answer");
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a join the worker will not take is answered once, at once",
+          "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    radio_fresh();
+    go_up();
+    fake_khal_worker_refuse_for(RADIO_WORKER, true);
+    uint8_t const gen = join_gen_ask("net", "pw12345678");
+    fake_khal_worker_refuse_for(RADIO_WORKER, false);
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_FALSE(w.join_dropped);
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a join whose job outlives its guard is answered once, and its late "
+          "return answers nobody", "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    radio_fresh();
+    go_up();
+    uint8_t const gen = join_gen_ask("net", "pw12345678");
+    TEST_ASSERT_TRUE(joining("net"));
+
+    tick(QF_SUPPORT_STEPS(KODE_RADIO_GUARD_MS) + 4U);
+    TEST_ASSERT_TRUE(logged("did not answer job"));
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_FALSE(w.join_dropped);
+
+    finish(KDRV_RADIO_JOB_WIFI_JOIN, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT(0U, join_ends(gen, NULL));
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a join the link is lost under is answered once", "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    radio_fresh();
+    go_up();
+    uint8_t const gen = join_gen_ask("net", "pw12345678");
+    TEST_ASSERT_TRUE(joining("net"));
+
+    finish_lost(KODE_ERROR);
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_FALSE(w.join_dropped);
+    wifi_owed_cleanup();
+    TEST_ASSERT_EQUAL_UINT(0U, join_ends(gen, NULL));
+}
+
+TEST_CASE("a join that waits when the link is lost is answered once, dropped",
+          "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    up_with_a_sweep();
+    uint8_t const gen = join_gen_ask("net", "pw12345678");
+
+    finish_lost(KODE_ERROR);
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_TRUE(w.join_dropped);
+    wifi_owed_cleanup();
+    TEST_ASSERT_EQUAL_UINT(0U, join_ends(gen, NULL));
+}
+
+TEST_CASE("a join that waits is answered once, dropped, by wifi_down and by "
+          "wifi_leave", "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    up_with_a_sweep();
+    uint8_t gen = join_gen_ask("net", "pw12345678");
+    dispatch(WIFI_STOP_REQ_SIG);
+    pump();
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_TRUE(w.join_dropped);
+
+    gen = join_gen_ask("net", "pw12345678");
+    TEST_ASSERT_TRUE(wifi_leave_request());
+    pump();
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_TRUE(w.join_dropped);
+
+    finish(KDRV_RADIO_JOB_WIFI_SCAN, KODE_ERROR);
+    TEST_ASSERT_FALSE_MESSAGE(joining("net"), "a dropped join ran");
+    TEST_ASSERT_EQUAL_UINT(0U, join_ends(gen, NULL));
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a join that waits is answered once, dropped, when a newer join takes "
+          "its place, and the newer one by its own end", "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    up_with_a_sweep();
+    uint8_t const first  = join_gen_ask("first", "pw-first-1");
+    uint8_t const second = join_gen_ask("second", "pw-second");
+    TEST_ASSERT_NOT_EQUAL((int)first, (int)second);
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(first, &w));
+    TEST_ASSERT_TRUE(w.join_dropped);
+    TEST_ASSERT_TRUE_MESSAGE(w.joining, "the newer join is still out");
+
+    finish(KDRV_RADIO_JOB_WIFI_SCAN, KODE_ERROR);
+    TEST_ASSERT_TRUE(joining("second"));
+    finish(KDRV_RADIO_JOB_WIFI_JOIN, KODE_ERROR);
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(second, &w));
+    TEST_ASSERT_FALSE(w.join_dropped);
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a join that waits is answered once, dropped, when a join with no "
+          "generation takes its place", "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    up_with_a_sweep();
+    uint8_t const first = join_gen_ask("first", "pw-first-1");
+    TEST_ASSERT_TRUE(wifi_join_request("second", "pw-second", false));   /* no generation */
+    pump();
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(first, &w));
+    TEST_ASSERT_TRUE(w.join_dropped);
+    TEST_ASSERT_TRUE_MESSAGE(w.joining, "the newer join is still out");
+
+    finish(KDRV_RADIO_JOB_WIFI_SCAN, KODE_ERROR);
+    TEST_ASSERT_TRUE(joining("second"));
+    finish(KDRV_RADIO_JOB_WIFI_JOIN, KODE_ERROR);
+    TEST_ASSERT_EQUAL_UINT(0U, join_ends(first, NULL));
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a join that waits is answered once, dropped, when the automatic round "
+          "takes its place, and the round's own state carries no generation",
+          "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    up_with_a_sweep();
+    uint8_t const gen = join_gen_ask("net", "pw12345678");
+    TEST_ASSERT_TRUE(wifi_auto_request());
+    pump();
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_TRUE(w.join_dropped);
+
+    finish(KDRV_RADIO_JOB_WIFI_SCAN, KODE_ERROR);
+    TEST_ASSERT_FALSE_MESSAGE(joining("net"), "a dropped join ran");
+    wifi_owed_cleanup();
+    TEST_ASSERT_EQUAL_UINT(0U, join_ends(gen, NULL));
+}
+
+TEST_CASE("a join with the link off is answered once, dropped, when the worker "
+          "will not take the connect", "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    radio_fresh();
+    fake_khal_worker_refuse_for(RADIO_WORKER, true);
+    uint8_t const gen = join_gen_ask("net", "pw12345678");
+    fake_khal_worker_refuse_for(RADIO_WORKER, false);
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_TRUE(w.join_dropped);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
+}
+
+TEST_CASE("a join with the link off that brings it up is answered by its own end",
+          "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    radio_fresh();
+    uint8_t const gen = join_gen_ask("net", "pw12345678");
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    TEST_ASSERT_TRUE(joining("net"));
+    TEST_ASSERT_EQUAL_UINT(0U, join_ends(gen, NULL));
+    finish(KDRV_RADIO_JOB_WIFI_JOIN, KODE_ERROR);
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_FALSE(w.join_dropped);
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a join asked while the link comes down is answered once, dropped",
+          "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    radio_fresh();
+    go_up();
+    dispatch(RADIO_DOWN_REQ_SIG);
+    pump();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_DISCONNECT, running_job());
+    uint8_t const gen = join_gen_ask("net", "pw12345678");
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_TRUE(w.join_dropped);
+    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT(0U, join_ends(gen, NULL));
+}
+
+/* A join with no generation, as the facade and kodeOS's own screens ask for
+ * it, runs as it always did, and its end carries none. */
+TEST_CASE("a join with no generation runs, and its end carries none",
+          "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+
+    radio_fresh();
+    go_up();
+    TEST_ASSERT_EQUAL_INT((int)KODE_OK, (int)kode_sys_wifi_connect("net", "pw12345678"));
+    pump();
+    TEST_ASSERT_TRUE(joining("net"));
+    finish(KDRV_RADIO_JOB_WIFI_JOIN, KODE_OK);
+    TEST_ASSERT_TRUE(wifi_state_last(&w));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KQP_SCAN_GEN_NONE, w.join_gen);
+    TEST_ASSERT_FALSE(w.join_dropped);
+
+    TEST_ASSERT_TRUE(wifi_join_request("other", "pw12345678", false));
+    pump();
+    TEST_ASSERT_TRUE(joining("other"));
+    finish(KDRV_RADIO_JOB_WIFI_JOIN, KODE_ERROR);
+    TEST_ASSERT_TRUE(wifi_state_last(&w));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KQP_SCAN_GEN_NONE, w.join_gen);
+    wifi_owed_cleanup();
+}
+
 TEST_CASE("an autojoin that arrives with the link off brings the link up and runs",
           "[radio_ao][owed]")
 {
@@ -726,148 +1120,18 @@ TEST_CASE("the c5 row on a link that is off brings the link up without touching 
     TEST_ASSERT_EQUAL_UINT(nvs_before, fake_nvs_count());
 }
 
-TEST_CASE("the c5 row walks the card around the link: unmount before the connect, mount after",
+TEST_CASE("the c5 row brings the link up without asking anything of the card",
           "[radio_ao]")
 {
     radio_fresh();
 
     ask_row();
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
     TEST_ASSERT_EQUAL_INT(-1, next_storage_op());
 
     finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_MOUNT, next_storage_op());
+    TEST_ASSERT_EQUAL_INT(-1, next_storage_op());
     TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_C5_INFO, running_job());
-}
-
-/* The unmount is a call on AO_Storage's worker, so it has not run when the
- * request is posted: the C5 is reset only after AO_Storage has said it has. */
-TEST_CASE("the connect waits for the card's unmount to be answered",
-          "[radio_ao]")
-{
-    unsigned before;
-
-    radio_fresh();
-    s_gate_auto = false;
-    before = job_submits();
-
-    dispatch(RADIO_UP_REQ_SIG);
-
-    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, running_job(),
-                                  "the C5 was reset before the card let go");
-    TEST_ASSERT_FALSE(job_queued());
-    TEST_ASSERT_EQUAL_UINT(before, job_submits());
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_STARTING, link_now());
-
-    kdrv_storage_unmount(KDRV_MEDIUM_SD);
-    dispatch(STORAGE_CMD_RSP_SIG);
-    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
-    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
-}
-
-/* A refused unmount is asked again: the radio's own window, as it names it. */
-#define UNMOUNT_RETRY_MS  500U     /**< Between one ask and the next.            */
-#define UNMOUNT_WAIT_MS   10000U   /**< Asks go on this long, then give up.      */
-
-/** @brief AO_Storage's answer to an unmount it refused: the card stays mounted. */
-static void unmount_refused(void)
-{
-    static const QEvt rsp = QEVT_INITIALIZER(STORAGE_CMD_RSP_SIG);
-
-    QASM_DISPATCH(AO_Radio, &rsp, 0U);
-    (void)radio_settle();
-}
-
-/**
- * @brief Let the radio ask again after a refusal, @p asks times, and refuse each.
- *
- * Each round is one retry period: the expiry makes the radio ask the card to
- * let go again (read off the storage queue), and the card refuses once more.
- * The first ask is not consumed here.
- *
- * @param asks How many times the radio is asked again and refuses.
- */
-static void refuse_again(unsigned asks)
-{
-    for ( unsigned i = 0U; i < asks; ++i )
-    {
-        tick(QF_SUPPORT_STEPS(UNMOUNT_RETRY_MS));
-        TEST_ASSERT_EQUAL_INT_MESSAGE((int)STORAGE_OP_UNMOUNT, next_storage_op(),
-            "the refused unmount was not asked again");
-        unmount_refused();
-    }
-}
-
-/* The answer comes back when the unmount was refused (a transfer in flight),
- * when the worker is not up, or when the call overran: the card is then still
- * mounted, and the reset would glitch its supply under a live volume. It is
- * asked again every half second for ten before the bring-up gives up. */
-TEST_CASE("a card that is still mounted at the answer stops the bring-up "
-          "with the C5 untouched", "[radio_ao]")
-{
-    unsigned before;
-
-    radio_fresh();
-    s_gate_auto = false;
-    before = job_submits();
-    TEST_ASSERT_NOT_NULL(kdrv_storage_mount(KDRV_MEDIUM_SD));
-
-    ask_row();
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
-    unmount_refused();
-
-    /* Refused once is not the end: the radio waits and asks again. */
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_STARTING, link_now());
-    TEST_ASSERT_FALSE(logged("stayed busy"));
-    refuse_again((UNMOUNT_WAIT_MS / UNMOUNT_RETRY_MS) - 1U);
-    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KRADIO_STARTING, link_now(),
-                                  "the bring-up gave up before the window");
-    TEST_ASSERT_FALSE(logged("stayed busy"));
-    tick(QF_SUPPORT_STEPS(UNMOUNT_RETRY_MS));
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
-    unmount_refused();
-
-    TEST_ASSERT_EQUAL_INT(-1, running_job());
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(before, job_submits(),
-                                   "the connect went out over a mounted card");
-    TEST_ASSERT_FALSE(take_verdict());
-    TEST_ASSERT_TRUE(logged("the SD card stayed busy for 10 s; link not started"));
-    TEST_ASSERT_TRUE(logged("test c5: FAIL - the card is still mounted"));
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_FAILED, link_now());
-    /* and the card goes back onto the plain path */
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_MOUNT, next_storage_op());
-}
-
-TEST_CASE("a refused unmount is asked again, and the link comes up once the "
-          "card lets go", "[radio_ao]")
-{
-    radio_fresh();
-    s_gate_auto = false;
-    TEST_ASSERT_NOT_NULL(kdrv_storage_mount(KDRV_MEDIUM_SD));
-
-    dispatch(RADIO_UP_REQ_SIG);
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
-    unmount_refused();
-    refuse_again(2U);
-    TEST_ASSERT_EQUAL_INT(-1, running_job());
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_STARTING, link_now());
-
-    /* The transfer is over: the next ask is honoured. */
-    tick(QF_SUPPORT_STEPS(UNMOUNT_RETRY_MS));
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
-    kdrv_storage_unmount(KDRV_MEDIUM_SD);
-    dispatch(STORAGE_CMD_RSP_SIG);
-    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
-    TEST_ASSERT_FALSE(logged("stayed busy"));
-    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
-
-    /* No expiry is left over to ask a settled card again. */
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_MOUNT, next_storage_op());
-    tick(QF_SUPPORT_STEPS(UNMOUNT_RETRY_MS) * 2U);
-    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, next_storage_op(),
-                                  "the card was asked again after it let go");
 }
 
 TEST_CASE("the c5 row on a link that is up submits the info job and never a connect",
@@ -909,9 +1173,7 @@ TEST_CASE("the c5 row ends with a verdict when the worker will not take the conn
     TEST_ASSERT_FALSE(take_verdict());
     TEST_ASSERT_TRUE(logged("test c5: FAIL - the worker refused the connect job"));
     TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
-    /* and the card went back where it was */
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_MOUNT, next_storage_op());
+    TEST_ASSERT_EQUAL_INT(-1, next_storage_op());
 }
 
 TEST_CASE("the c5 row fails when the C5 never answers CP_INIT", "[radio_ao]")
@@ -965,7 +1227,7 @@ TEST_CASE("a link lost mid-row fails the row and tears down as usual", "[radio_a
 
     TEST_ASSERT_FALSE(take_verdict());
     TEST_ASSERT_TRUE(logged("test c5: FAIL - the link dropped"));
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
+    TEST_ASSERT_EQUAL_INT(-1, next_storage_op());
     TEST_ASSERT_EQUAL_INT((int)KRADIO_FAILED, link_now());
 
     /* The row's info job is still inside the worker, using its storage: the
@@ -1705,7 +1967,6 @@ TEST_CASE("an asked scan owed with no job in flight is refused when a C5 update 
      * no job holds the channel, and the scan is still owed. */
     fake_radio_effects(KDRV_RADIO_JOB_CONNECT, KODE_OK);
     deliver_held(KODE_OK);
-    dispatch(STORAGE_CMD_RSP_SIG);
     TEST_ASSERT_EQUAL_INT_MESSAGE(-1, running_job(), "a job holds the channel");
     TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, scan_take_spy().ends, "the owed scan was answered already");
     storage_drain();
@@ -1815,9 +2076,9 @@ TEST_CASE("a task's scan is written into its waiter, strongest kept, and tagged 
     ao_spy_drain();
 }
 
-/* ---- The card comes back before anything is asked of the C5 ------------------------ */
+/* ---- The link is up once the connect is done ------------------------------------ */
 
-TEST_CASE("the link is not up, and no service starts, until the card's remount has run",
+TEST_CASE("the link is up, and its services start, once the connect is done",
           "[radio_ao]")
 {
     radio_fresh();
@@ -1825,24 +2086,9 @@ TEST_CASE("the link is not up, and no service starts, until the card's remount h
     TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
     storage_drain();
 
-    finish_only(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
 
-    /* The remount is asked for, with an answer owed to this AO - and until
-     * it comes the link is still on its way and the C5 is asked nothing. */
-    const QEvt *e = NULL;
-    TEST_ASSERT_EQUAL_INT(pdTRUE, xQueueReceive(AO_Storage->eQueue, &e, 0U));
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_CMD_SIG, (int)e->sig);
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_MOUNT,
-                          (int)((const StorageCmdEvt *)e)->op);
-    TEST_ASSERT_EQUAL_PTR(AO_Radio, ((const StorageCmdEvt *)e)->who);
-    QF_gc(e);
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_STARTING, link_now());
-    pump();
-    TEST_ASSERT_EQUAL_INT(-1, running_job());
-
-    dispatch(STORAGE_CMD_RSP_SIG);
-    pump();
-
+    TEST_ASSERT_EQUAL_INT(-1, next_storage_op());
     TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
     TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_SCAN, running_job());
     TEST_ASSERT_TRUE(logged("looking for a network we know"));
@@ -1850,21 +2096,6 @@ TEST_CASE("the link is not up, and no service starts, until the card's remount h
     finish_whatever_runs();
     dispatch(WIFI_STOP_REQ_SIG);
     pump();
-}
-
-TEST_CASE("an answer from the card that nobody is waiting for changes nothing",
-          "[radio_ao]")
-{
-    radio_fresh();
-    dispatch(STORAGE_CMD_RSP_SIG);
-    pump();
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
-
-    go_up();
-    dispatch(STORAGE_CMD_RSP_SIG);
-    pump();
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
-    TEST_ASSERT_EQUAL_INT(-1, running_job());
 }
 
 /* ---- A C5 that stops answering ----------------------------------------------------- */
@@ -2906,7 +3137,20 @@ TEST_CASE("a pairing record left over from before the link went down is "
 /** @brief A synthetic image: header, chip id, and IDF's descriptor at 0x20. */
 static uint8_t s_img[0x140];
 
-/** @brief Lay an image for @p chip that says it is @p project @p version. */
+/** @brief Give s_img its mark: built closed or not, and where it reads the partition table. */
+static void mark_image(uint8_t flags, uint32_t table_off)
+{
+    kode_mark_t m;
+
+    (void)memset(&m, 0, sizeof(m));
+    m.magic     = KODE_MARK_MAGIC;
+    m.version   = KODE_MARK_VERSION;
+    m.flags     = flags;
+    m.table_off = table_off;
+    (void)memcpy(&s_img[KODE_MARK_OFF], &m, sizeof(m));
+}
+
+/** @brief Lay an open image for @p chip that says it is @p project @p version. */
 static void make_image(uint16_t chip, const char *project, const char *version)
 {
     esp_app_desc_t d;
@@ -2931,6 +3175,7 @@ static void make_image(uint16_t chip, const char *project, const char *version)
     (void)snprintf(d.project_name, sizeof(d.project_name), "%s", project);
     (void)snprintf(d.version, sizeof(d.version), "%s", version);
     (void)memcpy(&s_img[0x20], &d, sizeof(d));
+    mark_image(0U, KDRV_C5IMG_TABLE_OFF);
 }
 
 /** @brief The CRC the host would promise for the whole of s_img. */
@@ -3150,8 +3395,8 @@ TEST_CASE("install dst=c5 on a link that is up arms the console, says ready "
     TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, ack, "a single partial chunk earns no ack");
     TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, done, "no result before the activate");
     TEST_ASSERT_EQUAL_UINT(0U, fail);
-    TEST_ASSERT_EQUAL_INT_MESSAGE((int)STORAGE_OP_UNMOUNT, next_storage_op(),
-        "the card is let go of before the C5 is asked to reboot");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, next_storage_op(),
+        "nothing is asked of the card before the C5 is asked to reboot");
 
     inst_push_to_end();
 
@@ -3161,8 +3406,8 @@ TEST_CASE("install dst=c5 on a link that is up arms the console, says ready "
     TEST_ASSERT_TRUE(logged("is written and activated"));
     TEST_ASSERT_TRUE_MESSAGE(logged("the board restarts by itself"),
         "the log says the board restarts to see what the C5 now runs");
-    TEST_ASSERT_EQUAL_INT_MESSAGE((int)STORAGE_OP_MOUNT, next_storage_op(),
-        "the card goes back on the plain path, as after radio_down");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, next_storage_op(),
+        "nothing is asked of the card after the update");
     TEST_ASSERT_EQUAL_INT_MESSAGE((int)KRADIO_OFF, link_now(),
         "an update ends with the link off, as radio_down does - not failed");
     inst_restart();
@@ -3289,6 +3534,146 @@ TEST_CASE("an image built for another chip is refused before the C5 is touched",
     TEST_ASSERT_TRUE(logged("the C5 was not touched"));
 }
 
+/** @brief Deliver s_img as it stands; it must be refused with the C5 not touched. */
+static void inst_refused(void)
+{
+    unsigned ready, ack, done, fail, stall;
+    unsigned submits;
+
+    radio_fresh();
+    go_up();
+    recv_spy();
+    submits = job_submits();   /* the connect above is not the point */
+
+    inst_request((uint32_t)sizeof(s_img), image_crc(sizeof(s_img)));
+    inst_armed(true);
+    inst_feed(s_img, (uint16_t)sizeof(s_img));
+
+    inst_answers(&ready, &ack, &done, &fail, &stall);
+    TEST_ASSERT_EQUAL_UINT(1U, ready);
+    TEST_ASSERT_EQUAL_UINT(0U, done);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, fail, "refused, and said so");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(submits, job_submits(),
+        "no job reached the worker");
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
+    TEST_ASSERT_TRUE(logged("the C5 was not touched"));
+}
+
+TEST_CASE("an image that reads its partition table elsewhere is refused before "
+          "the C5 is touched", "[radio_ao][c5img]")
+{
+    make_image(0x0017U, "kode_c5", "9.9.9");
+    mark_image(0U, 0x8000U);
+    inst_refused();
+}
+
+TEST_CASE("an image that does not say which C5 it is for is refused before the "
+          "C5 is touched", "[radio_ao][c5img]")
+{
+    make_image(0x0017U, "kode_c5", "9.9.9");
+    (void)memset(&s_img[KODE_MARK_OFF], 0, sizeof(kode_mark_t));
+    inst_refused();
+}
+
+TEST_CASE("the job that opens the C5's session carries the whole image",
+          "[radio_ao][c5img]")
+{
+    radio_fresh();
+    go_up();
+    recv_spy();
+
+    inst_deliver();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_C5_BEGIN, running_job());
+    TEST_ASSERT_EQUAL_UINT32(sizeof(s_img), held_req()->len);
+    TEST_ASSERT_EQUAL_MEMORY(s_img, held_req()->data, sizeof(s_img));
+    inst_complete();
+    inst_restart();
+}
+
+TEST_CASE("an open C5 is not given an image for a closed one, and the install says why",
+          "[radio_ao][c5img]")
+{
+    unsigned ready, ack, done, fail, stall;
+
+    radio_fresh();
+    go_up();
+    recv_spy();
+
+    inst_deliver();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_C5_BEGIN, running_job());
+    finish(KDRV_RADIO_JOB_C5_BEGIN, KODE_DENIED);
+
+    inst_answers(&ready, &ack, &done, &fail, &stall);
+    TEST_ASSERT_EQUAL_UINT(0U, done);
+    TEST_ASSERT_EQUAL_UINT(1U, fail);
+    TEST_ASSERT_TRUE(logged("the image is for a closed C5, and this one is open"));
+    TEST_ASSERT_TRUE_MESSAGE((int)KDRV_RADIO_JOB_C5_WRITE != running_job(), "a byte went to the C5");
+    TEST_ASSERT_TRUE_MESSAGE((int)KDRV_RADIO_JOB_C5_FINISH != running_job(), "the session was activated");
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
+}
+
+/** @brief Lose the link, or let the guard go, under a job that reads the image. */
+static void inst_image_outlives(kdrv_radio_job_t job, bool guard)
+{
+    radio_fresh();
+    go_up();
+    recv_spy();
+
+    inst_deliver();
+    if ( KDRV_RADIO_JOB_C5_WRITE == job )
+    {
+        finish(KDRV_RADIO_JOB_C5_BEGIN, KODE_OK);
+    }
+    TEST_ASSERT_EQUAL_INT((int)job, running_job());
+    const uint8_t * const img = held_req()->data;
+    TEST_ASSERT_EQUAL_MEMORY(s_img, img, sizeof(s_img));
+    fake_task_slot_watch((void *)(uintptr_t)img);
+
+    if ( guard )
+    {
+        tick(QF_SUPPORT_STEPS(KODE_RADIO_GUARD_MS) + 4U);
+    }
+    else
+    {
+        fake_radio_lose_link(KODE_ERROR);
+    }
+    (void)radio_settle();
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, fake_task_slot_watch_frees(),
+        "the image was given back while the worker still read it");
+
+    deliver_held(KODE_ERROR);
+    pump();
+    unsigned const frees = fake_task_slot_watch_frees();
+
+    fake_task_slot_watch(NULL);
+    if ( !guard )
+    {
+        finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
+    }
+    ao_spy_drain();
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, frees,
+        "the image was not given back once, when the job was");
+}
+
+TEST_CASE("a link lost while the C5's session opens leaves the image to the job",
+          "[radio_ao][c5img][worker]")
+{
+    inst_image_outlives(KDRV_RADIO_JOB_C5_BEGIN, false);
+}
+
+TEST_CASE("a link lost under a write leaves the image to the job",
+          "[radio_ao][c5img][worker]")
+{
+    inst_image_outlives(KDRV_RADIO_JOB_C5_WRITE, false);
+}
+
+TEST_CASE("a write whose guard fires leaves the image to the job",
+          "[radio_ao][c5img][worker]")
+{
+    inst_image_outlives(KDRV_RADIO_JOB_C5_WRITE, true);
+}
+
+
 TEST_CASE("a wire that betrays its CRC fails the install and touches no job",
           "[radio_ao]")
 {
@@ -3339,6 +3724,68 @@ TEST_CASE("install dst=c5 while a job holds the channel waits, and pushes the "
     TEST_ASSERT_EQUAL_UINT(1U, ready);
     TEST_ASSERT_EQUAL_UINT(0U, fail);
     inst_complete();
+    inst_restart();
+}
+
+/* An update ends with the link off, so a join owed behind it never runs, and
+ * one asked during it is turned away. Each asker is told, once. */
+TEST_CASE("a join owed behind a C5 update, or asked during it, is answered once, dropped",
+          "[radio_ao][join_gen]")
+{
+    WifiStateEvt w;
+    unsigned     done = 0U;
+    unsigned     owed = 0U;
+    unsigned     late = 0U;
+
+    radio_fresh();
+    go_up();
+    recv_spy();
+
+    dispatch(WIFI_SCAN_REQ_SIG);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_SCAN, running_job());
+    inst_deliver();
+    uint8_t const gen = join_gen_ask("net", "pw12345678");
+    finish(KDRV_RADIO_JOB_WIFI_SCAN, KODE_ERROR);
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_C5_BEGIN, running_job(),
+                                  "the update goes first");
+    TEST_ASSERT_EQUAL_UINT(0U, join_ends(gen, NULL));
+
+    uint8_t const during = join_gen_ask("other", "pw12345678");
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(during, &w));
+    TEST_ASSERT_TRUE(w.join_dropped);
+
+    inst_push_to_end();   /* the update ends the link */
+    (void)memset(&w, 0, sizeof(w));
+    for ( const QEvt *e = ao_spy_take(); NULL != e; e = ao_spy_take() )
+    {
+        if ( (QSignal)RECV_DONE_SIG == e->sig )
+        {
+            done += 1U;
+        }
+        else if ( ((QSignal)WIFI_STATE_SIG == e->sig)
+                 && (((const WifiStateEvt *)e)->join_gen == gen) )
+        {
+            w     = *(const WifiStateEvt *)e;
+            owed += 1U;
+        }
+        else if ( ((QSignal)WIFI_STATE_SIG == e->sig)
+                 && (((const WifiStateEvt *)e)->join_gen == during) )
+        {
+            late += 1U;
+        }
+        else
+        {
+            /* not this case's */
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(1U, done);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, owed, "the join that will not run left its asker waiting");
+    TEST_ASSERT_TRUE(w.join_dropped);
+    TEST_ASSERT_EQUAL_UINT(0U, late);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
+
+    dispatch(WIFI_STOP_REQ_SIG);
+    pump();
     inst_restart();
 }
 
@@ -3641,13 +4088,16 @@ TEST_CASE("an install dst=c5 refused before its ready leaves the glass alone",
  *
  * The one thing the rest of this file never does, because the AO is brought
  * up once per binary. It is safe here for test_imu_ao.c's reason: the AO is
- * walked to `off` first and ticked, so no one-shot is armed when the
- * constructor runs over it.
+ * walked to `off` first and ticked, and every time event it still has armed
+ * (a KODE service's guard, a job's) is disarmed and reaped, so none is linked
+ * when the constructor runs over it.
  */
 static void radio_reboot(void)
 {
     tick(QF_SUPPORT_STEPS(KODE_C5_BOOT_MS) + 8U);
     fake_radio_power_cycle();
+    qf_support_disarm_timers(AO_Radio);
+    qf_support_reap_timers();
     Radio_ctor();
     qf_support_give_queue(AO_Radio);
     AO_Radio->prio  = KODE_PRIO_RADIO;
@@ -4007,6 +4457,37 @@ TEST_CASE("a join that worked is saved in the vault, password and all, once", "[
     }
 }
 
+TEST_CASE("a join that worked is no longer told empty once its REMEMBER is sent", "[radio][vault]")
+{
+    kode_vault_list_t l;
+
+    radio_fresh();
+    go_up();
+    (void)memset(&l, 0, sizeof(l));
+    kode_answer(KODE_ST_OK, &l, (uint16_t)sizeof(l));
+    TEST_ASSERT_TRUE(wifi_none_remembered());
+
+    wifi_join_request("home", "secret99", true);
+    pump();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_JOIN, running_job());
+    finish(KDRV_RADIO_JOB_WIFI_JOIN, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT8(KODE_VAULT_REMEMBER, kode_sent()->op);
+    TEST_ASSERT_FALSE_MESSAGE(wifi_none_remembered(), "the vault was told empty while it saves a network");
+
+    kode_answer(KODE_ST_OK, NULL, 0U);
+    TEST_ASSERT_EQUAL_UINT8(KODE_VAULT_LIST, kode_sent()->op);
+    l.count = 1U;
+    (void)snprintf(l.ssid[0], sizeof(l.ssid[0]), "%s", "home");
+    kode_answer(KODE_ST_OK, &l, (uint16_t)sizeof(l));
+    TEST_ASSERT_FALSE(wifi_none_remembered());
+    dispatch(WIFI_STOP_REQ_SIG);
+    pump();
+    while ( job_held() )
+    {
+        finish_whatever_runs();
+    }
+}
+
 TEST_CASE("a join asked not to be remembered leaves the vault alone", "[radio][vault]")
 {
     radio_fresh();
@@ -4351,6 +4832,281 @@ TEST_CASE("wifi_list lists what the vault keeps, names only", "[radio][vault]")
     }
     TEST_ASSERT_EQUAL_UINT(2U, entries);
     TEST_ASSERT_TRUE(end);
+}
+
+TEST_CASE("a vault known to keep nothing is told, and a vault not heard from on this link is not",
+          "[radio][vault]")
+{
+    kode_vault_list_t l;
+
+    radio_fresh();
+    go_up();
+    TEST_ASSERT_FALSE_MESSAGE(wifi_none_remembered(), "a LIST still in flight was told empty");
+
+    (void)memset(&l, 0, sizeof(l));
+    kode_answer(KODE_ST_OK, &l, (uint16_t)sizeof(l));
+    TEST_ASSERT_TRUE_MESSAGE(wifi_none_remembered(), "an empty LIST was not told");
+
+    /* A LIST the vault refuses changes nothing: its last answer stands. */
+    wifi_list_request();
+    pump();
+    kode_answer(KODE_ST_REFUSED, NULL, 0U);
+    TEST_ASSERT_TRUE(wifi_none_remembered());
+
+    wifi_list_request();
+    pump();
+    l.count = 1U;
+    (void)snprintf(l.ssid[0], sizeof(l.ssid[0]), "%s", "home");
+    kode_answer(KODE_ST_OK, &l, (uint16_t)sizeof(l));
+    TEST_ASSERT_FALSE_MESSAGE(wifi_none_remembered(), "a network the vault keeps was missed");
+
+    wifi_list_request();
+    pump();
+    (void)memset(&l, 0, sizeof(l));
+    kode_answer(KODE_ST_OK, &l, (uint16_t)sizeof(l));
+    TEST_ASSERT_TRUE(wifi_none_remembered());
+
+    /* With the link down the vault is heard from again on the next one. */
+    radio_fresh();
+    TEST_ASSERT_FALSE_MESSAGE(wifi_none_remembered(), "an empty vault outlived its link");
+    ao_spy_drain();
+}
+
+/**
+ * @brief Drain the spy: the saved listing it holds, and the answer to a forget.
+ * @param name   A network to look for in the listing.
+ * @param listed Set when @p name was among the entries.
+ * @param end    Set when the listing's end came.
+ * @param forget Filled with the WIFI_FORGET_SIG that came, if one did.
+ * @return true when a WIFI_FORGET_SIG came.
+ */
+static bool saved_drain(const char *name, bool *listed, bool *end, WifiForgetEvt *forget)
+{
+    bool answered = false;
+
+    *listed = false;
+    *end    = false;
+    while ( ao_spy_count() > 0U )
+    {
+        const QEvt *const e = ao_spy_take();
+        if ( (enum_t)WIFI_SAVED_ENTRY_SIG == e->sig )
+        {
+            if ( 0 == strcmp(name, ((const WifiSavedEvt *)e)->ssid) )
+            {
+                *listed = true;
+            }
+        }
+        else if ( (enum_t)WIFI_SAVED_END_SIG == e->sig )
+        {
+            *end = true;
+        }
+        else if ( (enum_t)WIFI_FORGET_SIG == e->sig )
+        {
+            (void)memcpy(forget, e, sizeof(*forget));
+            answered = true;
+        }
+        else
+        {
+            /* other traffic */
+        }
+        ao_spy_release();
+    }
+    return answered;
+}
+
+/** @brief AO_Radio up, the vault keeping "home" and "work", the spy on the saved listing and the forget. */
+static void forget_ready(void)
+{
+    radio_fresh();
+    go_up();
+    vault_has("home");
+    ao_spy_subscribe(WIFI_SAVED_ENTRY_SIG);
+    ao_spy_subscribe(WIFI_SAVED_END_SIG);
+    ao_spy_subscribe(WIFI_FORGET_SIG);
+    ao_spy_drain();
+}
+
+/** @brief The vault answers the LIST in flight with @p n names from "home", "work". */
+static void vault_lists(uint8_t n)
+{
+    static const char *const NAMES[] = { "home", "work" };
+    size_t const all = sizeof(NAMES) / sizeof(NAMES[0]);
+    kode_vault_list_t l;
+
+    TEST_ASSERT_EQUAL_UINT8(KODE_VAULT_LIST, kode_sent()->op);
+    (void)memset(&l, 0, sizeof(l));
+    l.count = n;
+    for ( uint8_t i = 0U; i < n; ++i )
+    {
+        (void)snprintf(l.ssid[i], sizeof(l.ssid[i]), "%s", NAMES[(all - n) + i]);
+    }
+    kode_answer(KODE_ST_OK, &l, (uint16_t)sizeof(l));
+}
+
+/**
+ * @brief Drain the spy, counting the answers to a forget.
+ * @param last Filled with the last WIFI_FORGET_SIG that came, if one did.
+ * @return How many WIFI_FORGET_SIG came.
+ */
+static unsigned forget_ends(WifiForgetEvt *last)
+{
+    unsigned n = 0U;
+
+    while ( ao_spy_count() > 0U )
+    {
+        const QEvt *const e = ao_spy_take();
+        if ( (enum_t)WIFI_FORGET_SIG == e->sig )
+        {
+            (void)memcpy(last, e, sizeof(*last));
+            ++n;
+        }
+        ao_spy_release();
+    }
+    return n;
+}
+
+/** @brief A forget of "home" the vault takes: in flight, and not answered yet. */
+static void forget_in_flight(void)
+{
+    WifiForgetEvt f;
+
+    forget_ready();
+    TEST_ASSERT_TRUE(wifi_forget_request("home"));
+    pump();
+    TEST_ASSERT_EQUAL_UINT8(KODE_VAULT_FORGET, kode_sent()->op);
+    TEST_ASSERT_EQUAL_STRING("home", (const char *)&kode_sent()[1]);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, forget_ends(&f), "answered before the vault did");
+}
+
+TEST_CASE("a forget the vault is too busy for is answered busy, and the network "
+          "stays listed", "[radio][vault]")
+{
+    WifiForgetEvt f;
+    bool          listed = false;
+    bool          end    = false;
+
+    forget_ready();
+    TEST_ASSERT_TRUE(wifi_list_request());
+    pump();
+    TEST_ASSERT_EQUAL_UINT8(KODE_VAULT_LIST, kode_sent()->op);   /* the vault is busy */
+
+    (void)memset(&f, 0, sizeof(f));
+    TEST_ASSERT_TRUE(wifi_forget_request("home"));
+    pump();
+    TEST_ASSERT_TRUE_MESSAGE(saved_drain("home", &listed, &end, &f), "the forget was not answered");
+    TEST_ASSERT_EQUAL_STRING("home", f.ssid);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)WIFI_FORGET_RES_BUSY, f.result);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(KODE_VAULT_LIST, kode_sent()->op, "a FORGET went to a busy vault");
+
+    vault_lists(2U);
+    (void)saved_drain("home", &listed, &end, &f);
+    TEST_ASSERT_TRUE(end);
+    TEST_ASSERT_TRUE_MESSAGE(listed, "the network is gone");
+}
+
+TEST_CASE("a forget the vault answers ok is answered once, then, and the network is "
+          "gone from the list", "[radio][vault]")
+{
+    WifiForgetEvt f;
+    bool          listed = true;
+    bool          end    = false;
+
+    forget_in_flight();
+    kode_answer(KODE_ST_OK, NULL, 0U);
+    TEST_ASSERT_EQUAL_UINT(1U, forget_ends(&f));
+    TEST_ASSERT_EQUAL_STRING("home", f.ssid);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)WIFI_FORGET_RES_DONE, f.result);
+
+    vault_lists(1U);                      /* the names read again after the forget */
+    TEST_ASSERT_TRUE(wifi_list_request());
+    pump();
+    vault_lists(1U);
+    TEST_ASSERT_FALSE_MESSAGE(saved_drain("home", &listed, &end, &f), "the forget was answered twice");
+    TEST_ASSERT_TRUE(end);
+    TEST_ASSERT_FALSE_MESSAGE(listed, "the network is still listed");
+}
+
+TEST_CASE("a forget the vault answers failed is answered once as refused",
+          "[radio][vault]")
+{
+    WifiForgetEvt f;
+
+    forget_in_flight();
+    kode_answer(KODE_ST_NOT_FOUND, NULL, 0U);
+    TEST_ASSERT_EQUAL_UINT(1U, forget_ends(&f));
+    TEST_ASSERT_EQUAL_STRING("home", f.ssid);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)WIFI_FORGET_RES_REFUSED, f.result);
+    vault_lists(2U);
+    TEST_ASSERT_EQUAL_UINT(0U, forget_ends(&f));
+}
+
+TEST_CASE("a forget the vault never answers is answered once as refused",
+          "[radio][vault]")
+{
+    WifiForgetEvt f;
+
+    forget_in_flight();
+    tick(QF_SUPPORT_STEPS(3000U) + 2U);
+    pump();
+    TEST_ASSERT_TRUE(logged("KODE service 1 did not answer"));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, forget_ends(&f), "the silence answered nobody");
+    TEST_ASSERT_EQUAL_STRING("home", f.ssid);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)WIFI_FORGET_RES_REFUSED, f.result);
+    kode_answer(KODE_ST_OK, NULL, 0U);    /* late: nobody waits on it */
+    TEST_ASSERT_EQUAL_UINT(0U, forget_ends(&f));
+}
+
+TEST_CASE("a forget whose send the link refuses is answered once as refused",
+          "[radio][vault]")
+{
+    WifiForgetEvt f;
+
+    forget_ready();
+    fake_radio_set_link(false);   /* down under the AO, whose drop it has not heard */
+    TEST_ASSERT_TRUE(wifi_forget_request("home"));
+    pump();
+    TEST_ASSERT_TRUE(logged("the request could not be sent"));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, forget_ends(&f), "the refusal answered nobody");
+    TEST_ASSERT_EQUAL_STRING("home", f.ssid);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)WIFI_FORGET_RES_REFUSED, f.result);
+    fake_radio_set_link(true);
+    tick(QF_SUPPORT_STEPS(3000U) + 2U);
+    pump();
+    TEST_ASSERT_EQUAL_UINT(0U, forget_ends(&f));
+}
+
+TEST_CASE("a forget whose link goes before the vault answers is answered once as "
+          "no link", "[radio][vault]")
+{
+    WifiForgetEvt f;
+
+    forget_in_flight();
+    storage_drain();
+    finish_lost(KODE_ERROR);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, forget_ends(&f), "the lost link answered nobody");
+    TEST_ASSERT_EQUAL_STRING("home", f.ssid);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)WIFI_FORGET_RES_NO_LINK, f.result);
+    tick(QF_SUPPORT_STEPS(3000U) + 2U);
+    pump();
+    TEST_ASSERT_EQUAL_UINT(0U, forget_ends(&f));
+    radio_fresh();
+}
+
+TEST_CASE("a forget with no link to the C5 is answered as one the vault never saw",
+          "[radio][vault]")
+{
+    WifiForgetEvt f;
+    bool          listed = false;
+    bool          end    = false;
+
+    radio_fresh();
+    ao_spy_subscribe(WIFI_FORGET_SIG);
+    ao_spy_drain();
+    (void)memset(&f, 0, sizeof(f));
+    TEST_ASSERT_TRUE(wifi_forget_request("home"));
+    pump();
+    TEST_ASSERT_TRUE_MESSAGE(saved_drain("home", &listed, &end, &f), "the forget was not answered");
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)WIFI_FORGET_RES_NO_LINK, f.result);
 }
 
 /* ---- The unit's identity, held by the C5 ------------------------------------ */
@@ -5578,45 +6334,6 @@ TEST_CASE("an on asked while the link comes up is said once the connect has driv
     exp_listen_end();
 }
 
-TEST_CASE("an on asked during the card's remount waits for it, then one job drives it and says it",
-          "[radio_ao][exp_power]")
-{
-    uint32_t submits;
-
-    radio_fresh();
-    exp_ask(false);
-    exp_listen();
-
-    dispatch(RADIO_UP_REQ_SIG);
-    (void)exp_heard();
-    finish_only(KDRV_RADIO_JOB_CONNECT, KODE_OK);
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_STARTING, link_now());
-    TEST_ASSERT_FALSE(fake_radio_exp_pin());
-    submits = job_submits();
-
-    /* The connect has read the wish and driven the pin off; the answer of
-     * the card's remount has not come. */
-    exp_ask(true);
-    pump();
-    TEST_ASSERT_FALSE_MESSAGE(job_held(), "a job ran during the card's remount");
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, exp_heard().n, "said before the pin was driven");
-    TEST_ASSERT_FALSE(fake_radio_exp_pin());
-
-    dispatch(STORAGE_CMD_RSP_SIG);
-    pump();
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
-    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_EXP_POWER, running_job(),
-                                  "no job drove the wish asked during the remount");
-    TEST_ASSERT_TRUE(held_req()->on);
-    TEST_ASSERT_EQUAL_UINT(0U, exp_heard().n);
-    finish(KDRV_RADIO_JOB_EXP_POWER, KODE_OK);
-    TEST_ASSERT_TRUE(fake_radio_exp_pin());
-    TEST_ASSERT_FALSE(job_held());
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(submits + 1U, job_submits(), "more than one job drove the wish");
-    exp_heard_one(true, KODE_OK);
-    exp_listen_end();
-}
-
 TEST_CASE("a switch the C5 refused leaves the wish at the rail, and the next connect drives that",
           "[radio_ao][exp_power]")
 {
@@ -5718,6 +6435,8 @@ static void radio_reboot_unheld(void)
 {
     tick(QF_SUPPORT_STEPS(KODE_C5_BOOT_MS) + 8U);
     fake_radio_power_cycle();
+    qf_support_disarm_timers(AO_Radio);
+    qf_support_reap_timers();
     /* Held by nobody the AO knows of: Radio_off's entry holds only a C5
      * that is not held already. */
     fake_radio_set_c5_held(true);
@@ -7174,289 +7893,6 @@ TEST_CASE("a lost link with a scan and a KODE send inside tears down once, after
     teardown_after_both(false);
 }
 
-/* ---- The teardown waits for the card's unmount ---------------------------- */
-
-/* The unmount is a call on AO_Storage's worker and may sit behind another for
- * seconds. esp-hosted's teardown gives up the SDMMC host a mounted card is on,
- * and the C5 held in reset switches the card's supply off: neither may come
- * before AO_Storage has said the card let go. These cases withhold the answer
- * and then give it by hand. */
-
-/** @brief AO_Storage's answer to the radio's unmount, given by hand. */
-static void unmount_answered(void)
-{
-    static const QEvt rsp = QEVT_INITIALIZER(STORAGE_CMD_RSP_SIG);
-
-    kdrv_storage_unmount(KDRV_MEDIUM_SD);
-    QASM_DISPATCH(AO_Radio, &rsp, 0U);
-    (void)radio_settle();
-}
-
-TEST_CASE("a lost link does not tear down before the card's unmount is answered",
-          "[radio_ao][worker]")
-{
-    radio_fresh();
-    go_up();
-    s_gate_auto = false;
-    unsigned const before = job_submits();
-
-    fake_radio_drop_link();
-    (void)radio_settle();
-
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, fake_khal_worker_pending_for(RADIO_WORKER),
-        "esp-hosted was torn down with the card's unmount unanswered");
-    TEST_ASSERT_EQUAL_INT(-1, running_job());
-    TEST_ASSERT_TRUE(logged("the teardown waits for the card"));
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
-
-    unmount_answered();
-    (void)pull_jobs();
-    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_DISCONNECT, running_job());
-    TEST_ASSERT_EQUAL_UINT(before + 1U, job_submits());
-    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(before + 1U, job_submits(),
-                                   "a second teardown was submitted");
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_FAILED, link_now());
-    c5_case_end();
-}
-
-TEST_CASE("radio_down holds the C5 only after the card's unmount is answered",
-          "[radio_ao][worker]")
-{
-    radio_fresh();
-    go_up();
-    s_gate_auto = false;
-
-    QEvt down = QEVT_INITIALIZER(RADIO_DOWN_REQ_SIG);
-    QASM_DISPATCH(AO_Radio, &down, 0U);
-    (void)radio_settle();
-
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, fake_khal_worker_pending_for(RADIO_WORKER),
-        "the teardown went with the card's unmount unanswered");
-    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KRADIO_STOPPING, link_now(),
-        "the C5 is held in reset only when the teardown has run");
-
-    unmount_answered();
-    (void)pull_jobs();
-    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_DISCONNECT, running_job());
-    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
-    c5_case_end();
-}
-
-TEST_CASE("a card that stays mounted does not stop the link coming down, "
-          "after a window of asking", "[radio_ao][worker]")
-{
-    radio_fresh();
-    go_up();
-    s_gate_auto = false;
-    TEST_ASSERT_NOT_NULL(kdrv_storage_mount(KDRV_MEDIUM_SD));
-    storage_drain();
-
-    QEvt down = QEVT_INITIALIZER(RADIO_DOWN_REQ_SIG);
-    QASM_DISPATCH(AO_Radio, &down, 0U);
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
-    unmount_refused();                   /* refused: the card is mounted still */
-    (void)pull_jobs();
-
-    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, running_job(),
-        "the link came down while the card was still being asked");
-    refuse_again((UNMOUNT_WAIT_MS / UNMOUNT_RETRY_MS) - 1U);
-    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, running_job(),
-        "the link came down before the window was spent");
-    tick(QF_SUPPORT_STEPS(UNMOUNT_RETRY_MS));
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
-    unmount_refused();
-    (void)pull_jobs();
-
-    TEST_ASSERT_TRUE(logged("the SD card stayed busy for 10 s; the link comes "
-                            "down anyway"));
-    TEST_ASSERT_TRUE(logged("the card is still mounted; the link comes down"));
-    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_DISCONNECT, running_job());
-    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
-    c5_case_end();
-}
-
-TEST_CASE("a refused unmount before a teardown is asked again, and the link "
-          "comes down on the first that is honoured", "[radio_ao][worker]")
-{
-    radio_fresh();
-    go_up();
-    s_gate_auto = false;
-    TEST_ASSERT_NOT_NULL(kdrv_storage_mount(KDRV_MEDIUM_SD));
-    storage_drain();
-
-    QEvt down = QEVT_INITIALIZER(RADIO_DOWN_REQ_SIG);
-    QASM_DISPATCH(AO_Radio, &down, 0U);
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
-    unmount_refused();
-    refuse_again(1U);
-
-    tick(QF_SUPPORT_STEPS(UNMOUNT_RETRY_MS));
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
-    unmount_answered();
-    (void)pull_jobs();
-
-    TEST_ASSERT_FALSE(logged("stayed busy"));
-    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_DISCONNECT, running_job());
-    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
-    c5_case_end();
-}
-
-/**
- * @brief The link is lost with a KODE send inside the service worker AND the
- *        card's unmount unanswered: the teardown is owed twice, goes once, and
- *        only when both are back.
- *
- * @param answer_first true: the card answers, then the send returns; false:
- *                     the other way round.
- */
-static void teardown_after_card_and_send(bool answer_first)
-{
-    radio_fresh();
-    go_up();
-    vault_has("home");
-    ao_spy_drain();
-    s_gate_auto = false;
-
-    TEST_ASSERT_TRUE(id_sign_request(ao_spy(), "abc"));
-    (void)radio_settle();
-    TEST_ASSERT_EQUAL_UINT(1U, fake_khal_worker_pending_for(RADIO_SVC_WORKER));
-    unsigned const before = job_submits();
-
-    fake_radio_drop_link();
-    (void)radio_settle();
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, fake_khal_worker_pending_for(RADIO_WORKER),
-        "the teardown went with a send and the card's unmount outstanding");
-
-    if ( answer_first )
-    {
-        unmount_answered();
-        TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, fake_khal_worker_pending_for(RADIO_WORKER),
-            "the teardown went with the send still inside");
-        TEST_ASSERT_TRUE(fake_khal_worker_run_next_for(RADIO_SVC_WORKER));
-        (void)radio_settle();
-    }
-    else
-    {
-        TEST_ASSERT_TRUE(fake_khal_worker_run_next_for(RADIO_SVC_WORKER));
-        (void)radio_settle();
-        TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, fake_khal_worker_pending_for(RADIO_WORKER),
-            "the teardown went with the card's unmount unanswered");
-        unmount_answered();
-    }
-
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, fake_khal_worker_pending_for(RADIO_WORKER),
-        "the teardown was not released by the last one back");
-    (void)pull_jobs();
-    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_DISCONNECT, running_job());
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(before + 1U, job_submits(),
-                                   "more than one job followed the lost link");
-    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(before + 1U, job_submits(),
-                                   "a second teardown was submitted");
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_FAILED, link_now());
-    c5_case_end();
-}
-
-TEST_CASE("a lost link tears down once, after the card's answer and the send, the card first",
-          "[radio_ao][worker]")
-{
-    teardown_after_card_and_send(true);
-}
-
-TEST_CASE("a lost link tears down once, after the card's answer and the send, the send first",
-          "[radio_ao][worker]")
-{
-    teardown_after_card_and_send(false);
-}
-
-TEST_CASE("a C5 update opens its session only after the card's unmount is answered",
-          "[radio_ao]")
-{
-    radio_fresh();
-    go_up();
-    recv_spy();
-    s_gate_auto = false;
-
-    inst_deliver();
-    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, running_job(),
-        "the session opened with the card's unmount unanswered");
-    TEST_ASSERT_FALSE(job_queued());
-
-    unmount_answered();
-    (void)pull_jobs();
-    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_C5_BEGIN, running_job());
-    s_gate_auto = true;
-    inst_push_to_end();
-    inst_restart();
-}
-
-TEST_CASE("a C5 update is refused while the card is still mounted, after a "
-          "window of asking", "[radio_ao]")
-{
-    unsigned ready, ack, done, fail, stall;
-
-    radio_fresh();
-    go_up();
-    recv_spy();
-    s_gate_auto = false;
-    storage_drain();
-
-    inst_deliver();
-    TEST_ASSERT_NOT_NULL(kdrv_storage_mount(KDRV_MEDIUM_SD));
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
-    unmount_refused();
-    refuse_again((UNMOUNT_WAIT_MS / UNMOUNT_RETRY_MS) - 1U);
-    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, running_job(),
-        "the C5 was opened over a mounted card");
-    inst_answers(&ready, &ack, &done, &fail, &stall);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, fail, "the update gave up early");
-
-    tick(QF_SUPPORT_STEPS(UNMOUNT_RETRY_MS));
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
-    unmount_refused();
-    (void)pull_jobs();
-
-    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, running_job(),
-        "the C5 was opened over a mounted card");
-    inst_answers(&ready, &ack, &done, &fail, &stall);
-    TEST_ASSERT_EQUAL_UINT(1U, fail);
-    TEST_ASSERT_TRUE(logged("the SD card stayed busy for 10 s; C5 update not "
-                            "started"));
-    TEST_ASSERT_TRUE(logged("the card is still mounted; the C5 was not touched"));
-    TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
-}
-
-TEST_CASE("a C5 update waits out a refused unmount and opens its session when "
-          "the card lets go", "[radio_ao]")
-{
-    radio_fresh();
-    go_up();
-    recv_spy();
-    s_gate_auto = false;
-    storage_drain();
-
-    inst_deliver();
-    TEST_ASSERT_NOT_NULL(kdrv_storage_mount(KDRV_MEDIUM_SD));
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
-    unmount_refused();
-    refuse_again(3U);
-    TEST_ASSERT_EQUAL_INT(-1, running_job());
-
-    tick(QF_SUPPORT_STEPS(UNMOUNT_RETRY_MS));
-    TEST_ASSERT_EQUAL_INT((int)STORAGE_OP_UNMOUNT, next_storage_op());
-    unmount_answered();
-    (void)pull_jobs();
-    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_C5_BEGIN, running_job());
-    TEST_ASSERT_FALSE(logged("stayed busy"));
-    s_gate_auto = true;
-    inst_push_to_end();
-    inst_restart();
-}
-
 /* The C5's update has no rollback, so a link that drops under it is the case
  * to keep honest: the install fails once, the teardown is owed and goes once,
  * after the job that was inside has come back, and nothing else is sent to a
@@ -8103,6 +8539,8 @@ TEST_CASE("a boot that kept the C5 adopts instead of scanning",
 
     /* It worked: BLE is next if it is wanted, and no scan ever is. */
     finish(KDRV_RADIO_JOB_WIFI_ADOPT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_AWAIT, running_job());
+    finish(KDRV_RADIO_JOB_WIFI_AWAIT, KODE_OK);
     TEST_ASSERT_TRUE(logged("Wi-Fi adopted from the parked C5"));
     for ( unsigned guard = 0U; (8U > guard) && job_held(); ++guard )
     {
@@ -8140,6 +8578,46 @@ TEST_CASE("a failed adoption falls back to the autojoin round",
     boot_wanting_nothing();
 }
 
+TEST_CASE("an autojoin asked while the link came up is paid by the adoption",
+          "[radio_ao][park]")
+{
+    boot_wanting_wifi();
+    fake_radio_set_adopted(true);
+    TEST_ASSERT_TRUE(wifi_auto_request());
+    pump();
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_ADOPT, running_job());
+    finish(KDRV_RADIO_JOB_WIFI_ADOPT, KODE_OK);
+    finish(KDRV_RADIO_JOB_WIFI_AWAIT, KODE_OK);
+    TEST_ASSERT_TRUE(logged("Wi-Fi adopted from the parked C5"));
+
+    /* The board is on a network: no round steps off it to look for one. */
+    for ( unsigned guard = 0U; (8U > guard) && job_held(); ++guard )
+    {
+        TEST_ASSERT_NOT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_SCAN, running_job());
+        TEST_ASSERT_NOT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_PREPARE, running_job());
+        finish_whatever_runs();
+    }
+    TEST_ASSERT_FALSE(logged("looking for a network we know"));
+    boot_wanting_nothing();
+}
+
+TEST_CASE("an autojoin asked while the link came up runs when the adoption fails",
+          "[radio_ao][park]")
+{
+    boot_wanting_wifi();
+    fake_radio_set_adopted(true);
+    TEST_ASSERT_TRUE(wifi_auto_request());
+    pump();
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_ADOPT, running_job());
+
+    finish(KDRV_RADIO_JOB_WIFI_ADOPT, KODE_TIMEOUT);
+    TEST_ASSERT_TRUE_MESSAGE(drive_until(KDRV_RADIO_JOB_WIFI_SCAN),
+                             "the autojoin that waited for the link was lost");
+    boot_wanting_nothing();
+}
+
 TEST_CASE("an adopted station gets the power save this side believes in",
           "[radio_ao][park]")
 {
@@ -8151,6 +8629,8 @@ TEST_CASE("an adopted station gets the power save this side believes in",
     finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
     TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_ADOPT, running_job());
     finish(KDRV_RADIO_JOB_WIFI_ADOPT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_AWAIT, running_job());
+    finish(KDRV_RADIO_JOB_WIFI_AWAIT, KODE_OK);
 
     /* The C5 may hold the mode the last firmware left it in: the default
      * this side believes in is applied the way a join applies it. */
@@ -8163,6 +8643,155 @@ TEST_CASE("an adopted station gets the power save this side believes in",
     wifi_station_gone();
     fake_nvs_reset();
     boot_wanting_nothing();
+}
+
+/* ---- J3's supply during the adoption ---------------------------------------
+ * The adoption is two jobs: the station up with the connect asked, then the
+ * wait for the lease. A switch of J3's supply goes between them, or ahead of
+ * both when the link-up owes it: never behind the wait it was asked before.
+ */
+
+/** @brief Boot with Wi-Fi wanted and a C5 that kept its station, the link
+ *         up: the adoption's connect is with the worker. */
+static void boot_adopting(void)
+{
+    boot_wanting_wifi();
+    fake_radio_set_adopted(true);
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    fake_klog_reset();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_ADOPT, running_job());
+}
+
+/** @brief The adoption's wait for the lease is with the worker, with no
+ *         name: the station says which network it holds. */
+static void adopt_wait_running(const char *what)
+{
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_WIFI_AWAIT, running_job(), what);
+    TEST_ASSERT_EQUAL_STRING("", held_req()->ssid);
+}
+
+/** @brief The wish off and the AO booted again with nothing wanted. */
+static void adopt_case_end(void)
+{
+    exp_ask(false);
+    boot_wanting_nothing();
+}
+
+TEST_CASE("J3's switch asked during the adoption's connect goes before the wait for the lease",
+          "[radio_ao][exp_power][park]")
+{
+    boot_adopting();
+    exp_ask(true);
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_WIFI_ADOPT, running_job(),
+                                  "the job in flight was cut");
+
+    finish(KDRV_RADIO_JOB_WIFI_ADOPT, KODE_OK);
+    TEST_ASSERT_FALSE_MESSAGE(logged("Wi-Fi adopted"),
+                              "the lease was waited for inside the connect");
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_EXP_POWER, running_job(),
+                                  "the switch waited behind the lease");
+    TEST_ASSERT_TRUE(held_req()->on);
+    finish(KDRV_RADIO_JOB_EXP_POWER, KODE_OK);
+    TEST_ASSERT_TRUE(fake_radio_exp_pin());
+
+    adopt_wait_running("the adoption did not go on after the switch");
+    finish(KDRV_RADIO_JOB_WIFI_AWAIT, KODE_OK);
+    TEST_ASSERT_TRUE(logged("Wi-Fi adopted from the parked C5"));
+    adopt_case_end();
+}
+
+TEST_CASE("J3's switch asked during the wait for the lease goes when the wait ends",
+          "[radio_ao][exp_power][park]")
+{
+    boot_adopting();
+    finish(KDRV_RADIO_JOB_WIFI_ADOPT, KODE_OK);
+    adopt_wait_running("the lease was waited for inside the connect");
+
+    exp_ask(true);
+    adopt_wait_running("the job in flight was cut");
+    finish(KDRV_RADIO_JOB_WIFI_AWAIT, KODE_OK);
+    TEST_ASSERT_TRUE(logged("Wi-Fi adopted from the parked C5"));
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_EXP_POWER, running_job(),
+                                  "the switch was not the next job");
+    TEST_ASSERT_TRUE(held_req()->on);
+    finish(KDRV_RADIO_JOB_EXP_POWER, KODE_OK);
+    TEST_ASSERT_TRUE(fake_radio_exp_pin());
+    adopt_case_end();
+}
+
+TEST_CASE("J3's switch owed at the link-up goes before the adoption",
+          "[radio_ao][exp_power][park]")
+{
+    boot_wanting_wifi();
+    fake_radio_set_adopted(true);
+    fake_radio_connect_read();   /* the connect drove the wish it read: off */
+    exp_ask(true);
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_EXP_POWER, running_job(),
+                                  "the adoption went ahead of the switch");
+    TEST_ASSERT_TRUE(held_req()->on);
+    finish(KDRV_RADIO_JOB_EXP_POWER, KODE_OK);
+    TEST_ASSERT_TRUE(fake_radio_exp_pin());
+
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_WIFI_ADOPT, running_job(),
+                                  "the adoption did not follow the switch");
+    finish(KDRV_RADIO_JOB_WIFI_ADOPT, KODE_OK);
+    adopt_wait_running("the adoption stopped after its connect");
+    finish(KDRV_RADIO_JOB_WIFI_AWAIT, KODE_OK);
+    TEST_ASSERT_TRUE(logged("Wi-Fi adopted from the parked C5"));
+    adopt_case_end();
+}
+
+TEST_CASE("J3's switch asked off then on during the adoption is paid once, with the last wish",
+          "[radio_ao][exp_power][park]")
+{
+    boot_adopting();
+    exp_ask(true);
+    exp_ask(false);
+    exp_ask(true);
+
+    finish(KDRV_RADIO_JOB_WIFI_ADOPT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_EXP_POWER, running_job());
+    TEST_ASSERT_TRUE(held_req()->on);
+    finish(KDRV_RADIO_JOB_EXP_POWER, KODE_OK);
+    adopt_wait_running("a second switch was paid");
+    finish(KDRV_RADIO_JOB_WIFI_AWAIT, KODE_OK);
+    TEST_ASSERT_TRUE(fake_radio_exp_pin());
+    adopt_case_end();
+}
+
+TEST_CASE("J3's switch asked once the adoption is over goes at once",
+          "[radio_ao][exp_power][park]")
+{
+    boot_adopting();
+    finish(KDRV_RADIO_JOB_WIFI_ADOPT, KODE_OK);
+    adopt_wait_running("the lease was waited for inside the connect");
+    finish(KDRV_RADIO_JOB_WIFI_AWAIT, KODE_OK);
+    for ( unsigned guard = 0U; (8U > guard) && job_held(); ++guard )
+    {
+        finish_whatever_runs();
+    }
+    TEST_ASSERT_FALSE(job_held());
+
+    exp_ask(true);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_EXP_POWER, running_job());
+    finish(KDRV_RADIO_JOB_EXP_POWER, KODE_OK);
+    TEST_ASSERT_TRUE(fake_radio_exp_pin());
+    adopt_case_end();
+}
+
+TEST_CASE("a lease that does not come falls back to the autojoin round",
+          "[radio_ao][park]")
+{
+    boot_adopting();
+    finish(KDRV_RADIO_JOB_WIFI_ADOPT, KODE_OK);
+    adopt_wait_running("the lease was waited for inside the connect");
+    finish(KDRV_RADIO_JOB_WIFI_AWAIT, KODE_TIMEOUT);
+    TEST_ASSERT_TRUE(logged("adoption failed (timed out)"));
+    TEST_ASSERT_TRUE_MESSAGE(drive_until(KDRV_RADIO_JOB_WIFI_SCAN),
+                             "the failed adoption left Wi-Fi unjoined");
+    adopt_case_end();
 }
 
 /* ---- What a scan entry carries past the name ------------------------------ */
@@ -9486,6 +10115,377 @@ TEST_CASE("a step off the network the person asked for is not tried again",
     TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_SCAN, running_job());
     finish(KDRV_RADIO_JOB_WIFI_SCAN, KODE_ERROR);
     TEST_ASSERT_TRUE(wifi_state_now().reconnecting);
+    wifi_owed_cleanup();
+}
+
+/**
+ * @brief What kode_wifi_disconnect() waits for holds, and keeps holding: the
+ *        leave made, no wait for a next round, and no round begun by itself.
+ */
+static void leave_holds(void)
+{
+    TEST_ASSERT_TRUE_MESSAGE(kode_sys_wifi_left(), "kode_wifi_disconnect() would still be waiting");
+    TEST_ASSERT_FALSE_MESSAGE(wifi_state_now().reconnecting, "the waits go on");
+    retry_wait(700000U);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, running_job(), "a round ran after the leave");
+    TEST_ASSERT_TRUE(kode_sys_wifi_left());
+}
+
+/** @brief End the jobs the boot runs until @p job, which must come before the round's sweep. */
+static void leave_boot_until(kdrv_radio_job_t job)
+{
+    unsigned guard = 0U;
+
+    while ( job_held() && (running_job() != (int)job) && (8U > guard) )
+    {
+        TEST_ASSERT_NOT_EQUAL_MESSAGE((int)KDRV_RADIO_JOB_WIFI_SCAN, running_job(),
+                                      "the boot's round ran");
+        finish_whatever_runs();
+        ++guard;
+    }
+    TEST_ASSERT_EQUAL_INT((int)job, running_job());
+}
+
+TEST_CASE("a leave during a join with the worker is made once the join lands, and "
+          "nothing is tried again", "[radio_ao][leave]")
+{
+    retry_ready();
+    TEST_ASSERT_TRUE(wifi_join_request("net", "pw12345678", false));
+    pump();
+    TEST_ASSERT_TRUE(joining("net"));
+    TEST_ASSERT_FALSE(kode_sys_wifi_left());
+
+    TEST_ASSERT_TRUE(wifi_leave_request());
+    pump();
+    TEST_ASSERT_TRUE_MESSAGE(joining("net"), "the join was cut");
+    TEST_ASSERT_FALSE_MESSAGE(kode_sys_wifi_left(), "said left with the join still out");
+
+    wifi_station_up();
+    finish(KDRV_RADIO_JOB_WIFI_JOIN, KODE_OK);
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_WIFI_LEAVE, running_job(), "the leave was lost");
+    TEST_ASSERT_FALSE(kode_sys_wifi_left());
+    finish(KDRV_RADIO_JOB_WIFI_LEAVE, KODE_OK);
+    fake_wifi_events_deliver(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
+    pump();
+    TEST_ASSERT_NOT_EQUAL_MESSAGE((int)KDRV_WIFI_GOT_IP, (int)kdrv_wifi_state(NULL),
+                                  "the board kept an address");
+    leave_holds();
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a leave during the boot's round ends the round, and nothing is tried again",
+          "[radio_ao][leave]")
+{
+    radio_fresh();
+    dispatch(WIFI_START_REQ_SIG);
+    pump();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    pump();
+    while ( job_held() && (running_job() != (int)KDRV_RADIO_JOB_WIFI_SCAN) )
+    {
+        finish_whatever_runs();
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_WIFI_SCAN, running_job(), "the round never started");
+
+    TEST_ASSERT_TRUE(wifi_leave_request());
+    pump();
+    finish(KDRV_RADIO_JOB_WIFI_SCAN, KODE_DENIED);
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_WIFI_LEAVE, running_job(),
+                                  "the round went on, or the leave was lost");
+    finish(KDRV_RADIO_JOB_WIFI_LEAVE, KODE_OK);
+    leave_holds();
+    wifi_owed_cleanup();
+}
+
+/* An app that wants no network asks for the leave right after kode_init(),
+ * with the link still coming up: the round that link-up would begin is the
+ * leave instead. */
+TEST_CASE("a leave while the link comes up takes the place of the boot's round",
+          "[radio_ao][leave]")
+{
+    radio_fresh();
+    dispatch(WIFI_START_REQ_SIG);
+    pump();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
+    TEST_ASSERT_TRUE(wifi_leave_request());
+    pump();
+    TEST_ASSERT_FALSE_MESSAGE(kode_sys_wifi_left(), "said left before the link was up");
+
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    pump();
+    leave_boot_until(KDRV_RADIO_JOB_WIFI_LEAVE);
+    finish(KDRV_RADIO_JOB_WIFI_LEAVE, KODE_OK);
+    leave_holds();
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a leave during a wait between rounds, or during the round a wait began, "
+          "ends the waits", "[radio_ao][leave]")
+{
+    retry_ready();
+    TEST_ASSERT_TRUE(wifi_state_now().reconnecting);
+    TEST_ASSERT_FALSE(kode_sys_wifi_left());
+    TEST_ASSERT_TRUE(wifi_leave_request());
+    pump();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_LEAVE, running_job());
+    finish(KDRV_RADIO_JOB_WIFI_LEAVE, KODE_OK);
+    leave_holds();
+    wifi_owed_cleanup();
+
+    retry_ready();
+    retry_wait(31000U);
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_WIFI_SCAN, running_job(), "the wait began no round");
+    TEST_ASSERT_TRUE(wifi_leave_request());
+    pump();
+    finish(KDRV_RADIO_JOB_WIFI_SCAN, KODE_DENIED);
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_WIFI_LEAVE, running_job(),
+                                  "the round went on, or the leave was lost");
+    finish(KDRV_RADIO_JOB_WIFI_LEAVE, KODE_OK);
+    leave_holds();
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a tagged join that waits, then a leave: the join is told once it never "
+          "ran, the leave is made and nothing is tried again", "[radio_ao][leave][join_gen]")
+{
+    WifiStateEvt w;
+
+    retry_ready();
+    (void)wifi_scan_request(NULL);
+    pump();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_SCAN, running_job());
+    ao_spy_drain();
+    uint8_t const gen = join_gen_ask("net", "pw12345678");
+    TEST_ASSERT_EQUAL_UINT(0U, join_ends(gen, NULL));
+
+    TEST_ASSERT_TRUE(wifi_leave_request());
+    pump();
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_TRUE(w.join_dropped);
+
+    finish(KDRV_RADIO_JOB_WIFI_SCAN, KODE_ERROR);
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_WIFI_LEAVE, running_job(),
+                                  "the dropped join ran, or the leave was lost");
+    finish(KDRV_RADIO_JOB_WIFI_LEAVE, KODE_OK);
+    retry_wait(700000U);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, running_job(), "a round ran after the leave");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, join_ends(gen, NULL), "the join was answered twice");
+    leave_holds();
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a tagged join with the worker, then a leave: the join is answered with "
+          "its outcome, then the network is left", "[radio_ao][leave][join_gen]")
+{
+    WifiStateEvt w;
+
+    retry_ready();
+    ao_spy_drain();
+    uint8_t const gen = join_gen_ask("net", "pw12345678");
+    TEST_ASSERT_TRUE(joining("net"));
+
+    TEST_ASSERT_TRUE(wifi_leave_request());
+    pump();
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, join_ends(gen, NULL), "the join was answered before it ended");
+
+    wifi_station_up();
+    finish(KDRV_RADIO_JOB_WIFI_JOIN, KODE_OK);
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_FALSE(w.join_dropped);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE((unsigned)KDRV_WIFI_GOT_IP, (unsigned)w.state,
+                                   "the answer is not the join's own outcome");
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_WIFI_LEAVE, running_job(), "the leave was lost");
+
+    finish(KDRV_RADIO_JOB_WIFI_LEAVE, KODE_OK);
+    fake_wifi_events_deliver(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
+    pump();
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, join_ends(gen, NULL), "the join was answered twice");
+    TEST_ASSERT_NOT_EQUAL((int)KDRV_WIFI_GOT_IP, (int)kdrv_wifi_state(NULL));
+    leave_holds();
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a leave while the link goes down is made by the next link, and no round "
+          "runs", "[radio_ao][leave]")
+{
+    retry_ready();
+    dispatch(RADIO_DOWN_REQ_SIG);
+    pump();
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_STOPPING, link_now());
+    TEST_ASSERT_TRUE(wifi_leave_request());
+    pump();
+    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
+
+    dispatch(RADIO_UP_REQ_SIG);
+    pump();
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    pump();
+    leave_boot_until(KDRV_RADIO_JOB_WIFI_LEAVE);
+    finish(KDRV_RADIO_JOB_WIFI_LEAVE, KODE_OK);
+    leave_holds();
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a leave with the link off survives a bring-up that fails, and the next "
+          "link makes it", "[radio_ao][leave]")
+{
+    retry_ready();
+    dispatch(RADIO_DOWN_REQ_SIG);
+    pump();
+    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
+    TEST_ASSERT_TRUE(wifi_leave_request());
+    pump();
+    TEST_ASSERT_TRUE(kode_sys_wifi_left());
+
+    dispatch(RADIO_UP_REQ_SIG);
+    pump();
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_ERROR);
+    storage_drain();
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_FAILED, link_now());
+
+    retry_wait(31000U);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    pump();
+    leave_boot_until(KDRV_RADIO_JOB_WIFI_LEAVE);
+    finish(KDRV_RADIO_JOB_WIFI_LEAVE, KODE_OK);
+    leave_holds();
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a leave owed to a busy link survives the link being lost, and the link "
+          "built again makes it", "[radio_ao][leave]")
+{
+    retry_ready();
+    (void)wifi_scan_request(NULL);
+    pump();
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_WIFI_SCAN, running_job());
+    TEST_ASSERT_TRUE(wifi_leave_request());
+    pump();
+
+    storage_drain();
+    finish_lost(KODE_ERROR);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_DISCONNECT, running_job());
+    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    pump();
+    leave_boot_until(KDRV_RADIO_JOB_WIFI_LEAVE);
+    finish(KDRV_RADIO_JOB_WIFI_LEAVE, KODE_OK);
+    leave_holds();
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a Wi-Fi start asked after a leave with no link ends the leave: the link "
+          "begins a round", "[radio_ao][leave]")
+{
+    radio_fresh();
+    TEST_ASSERT_TRUE(wifi_leave_request());
+    pump();
+    TEST_ASSERT_TRUE(kode_sys_wifi_left());
+
+    TEST_ASSERT_TRUE(wifi_start_request());
+    pump();
+    TEST_ASSERT_FALSE_MESSAGE(kode_sys_wifi_left(), "still said left after the start");
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    pump();
+    while ( job_held() && (running_job() != (int)KDRV_RADIO_JOB_WIFI_SCAN) )
+    {
+        TEST_ASSERT_NOT_EQUAL_MESSAGE((int)KDRV_RADIO_JOB_WIFI_LEAVE, running_job(),
+                                      "the leave outlived the start");
+        finish_whatever_runs();
+    }
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_WIFI_SCAN, running_job(), "no round began");
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a leave kept with no link survives the c5 row bringing the link up, and "
+          "is made once the row ends", "[radio_ao][leave]")
+{
+    retry_ready();
+    dispatch(RADIO_DOWN_REQ_SIG);
+    pump();
+    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
+    TEST_ASSERT_TRUE(wifi_leave_request());
+    pump();
+    TEST_ASSERT_TRUE(kode_sys_wifi_left());
+
+    ask_row();
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    TEST_ASSERT_TRUE_MESSAGE(kode_sys_wifi_left(), "a round began over the leave");
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_C5_INFO, running_job(),
+                                  "the row did not get the channel");
+    finish_info();
+    finish_rest();
+    TEST_ASSERT_TRUE(take_verdict());
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_WIFI_LEAVE, running_job(),
+                                  "the row ended and the leave was not made");
+    finish(KDRV_RADIO_JOB_WIFI_LEAVE, KODE_OK);
+    leave_holds();
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a join waiting for the link the c5 row rides is made once the row ends, "
+          "and answered once", "[radio_ao][owed][join_gen]")
+{
+    WifiStateEvt w;
+
+    radio_fresh();
+    ao_spy_drain();
+    uint8_t const gen = join_gen_ask("net", "pw12345678");
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
+    ask_row();
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_C5_INFO, running_job(),
+                                  "the row did not get the channel");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, join_ends(gen, NULL), "the join was ended for a round");
+    finish_info();
+    finish_rest();
+    TEST_ASSERT_TRUE_MESSAGE(joining("net"), "the row ended and the join was not made");
+    finish(KDRV_RADIO_JOB_WIFI_JOIN, KODE_ERROR);
+    TEST_ASSERT_EQUAL_UINT(1U, join_ends(gen, &w));
+    TEST_ASSERT_FALSE(w.join_dropped);
+    wifi_owed_cleanup();
+}
+
+TEST_CASE("a leave owed to a join whose link is lost and not built again counts as "
+          "made, and the next link still makes it", "[radio_ao][leave]")
+{
+    retry_ready();
+    TEST_ASSERT_TRUE(wifi_join_request("net", "pw12345678", false));
+    pump();
+    TEST_ASSERT_TRUE(joining("net"));
+    TEST_ASSERT_TRUE(wifi_leave_request());
+    pump();
+    TEST_ASSERT_FALSE(kode_sys_wifi_left());
+
+    storage_drain();
+    finish_lost(KODE_ERROR);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_DISCONNECT, running_job());
+    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_ERROR);
+    storage_drain();
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_FAILED, link_now());
+    TEST_ASSERT_TRUE_MESSAGE(kode_sys_wifi_left(),
+                             "no link and none coming, and the board is not said out");
+    dispatch(RADIO_DOWN_REQ_SIG);
+    pump();
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
+    TEST_ASSERT_TRUE(kode_sys_wifi_left());
+
+    dispatch(RADIO_UP_REQ_SIG);
+    pump();
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    pump();
+    leave_boot_until(KDRV_RADIO_JOB_WIFI_LEAVE);
+    finish(KDRV_RADIO_JOB_WIFI_LEAVE, KODE_OK);
+    leave_holds();
     wifi_owed_cleanup();
 }
 
@@ -10916,7 +11916,7 @@ TEST_CASE("a link lost while an OFF round waits for AO_Net does not refuse it",
     lp_expect_silence();
     finish_lost(KODE_ERROR);
     lp_expect_silence();                      /* AO_Net has not left yet */
-    finish_only(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
+    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
     lp_net_left();
     lp_expect_answer(false, NULL);
     lp_expect_no_more();
@@ -10981,7 +11981,7 @@ TEST_CASE("an OFF abandoned after the answer finds the link as it was",
     lp_radio_awake();                         /* it repeats */
     TEST_ASSERT_EQUAL_UINT_MESSAGE(subs, job_submits(), "nothing to bring back");
     TEST_ASSERT_EQUAL_INT(-1, running_job());
-    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, next_storage_op(), "no remount, no unmount");
+    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, next_storage_op(), "nothing asked of the card");
     TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
 }
 
@@ -11209,6 +12209,7 @@ static void ble_adv_case_end(void)
     }
     fake_ble_set_bonds(0U);
     fake_ble_secure(false);
+    fake_ble_turned_away(false);
 }
 
 /** @brief The advert the worker holds: its interval, its time, hidden or not. */
@@ -11376,6 +12377,173 @@ TEST_CASE("a phone that encrypted and left gets a fast advert, and a stranger "
     fake_ble_central(false);
     pump();
     expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+    ble_adv_case_end();
+}
+
+/** @brief A host bonded with the board's mouse or keyboard comes and is hung up on. */
+static void hid_host_turned_away(void)
+{
+    fake_ble_secure(true);
+    fake_ble_turned_away(true);
+    fake_ble_central(true);
+    pump();
+    fake_ble_central(false);
+    pump();
+}
+
+/** @brief The time passes by @p ms on both clocks, as the QP ticks it. */
+static void ble_wait(uint32_t ms)
+{
+    fake_time_advance_ms(ms);
+    tick(QF_SUPPORT_STEPS(ms));
+    pump();
+}
+
+TEST_CASE("a HID host that is turned away finds no advert for a while, longer each "
+          "time, and then the slow one", "[radio_ao]")
+{
+    static uint32_t const WAITS_MS[] = { 2000U, 5000U, 10000U, 10000U };
+
+    radio_fresh();
+    fake_ble_reset();
+    fake_ble_set_bonds(1U);
+    go_up();
+
+    dispatch(BLE_START_REQ_SIG);
+    pump();
+    finish_ble_start();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+    ble_wait(30000U);
+
+    for ( size_t i = 0U; i < (sizeof(WAITS_MS) / sizeof(WAITS_MS[0])); i++ )
+    {
+        hid_host_turned_away();
+        TEST_ASSERT_FALSE_MESSAGE(job_held(), "the advert came back at once");
+        ble_wait(WAITS_MS[i] - 500U);
+        TEST_ASSERT_FALSE_MESSAGE(job_held(), "the advert came back before its time");
+        ble_wait(1000U);
+        expect_adv((uint16_t)KDRV_BLE_ITVL_SLOW, 0U, true);
+    }
+    ble_adv_case_end();
+}
+
+TEST_CASE("a phone that stays begins the waits again, and gets its fast advert",
+          "[radio_ao]")
+{
+    radio_fresh();
+    fake_ble_reset();
+    fake_ble_set_bonds(2U);
+    go_up();
+
+    dispatch(BLE_START_REQ_SIG);
+    pump();
+    finish_ble_start();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+    ble_wait(30000U);
+
+    hid_host_turned_away();
+    ble_wait(2500U);
+    expect_adv((uint16_t)KDRV_BLE_ITVL_SLOW, 0U, true);
+    hid_host_turned_away();
+    ble_wait(5500U);
+    expect_adv((uint16_t)KDRV_BLE_ITVL_SLOW, 0U, true);
+
+    fake_ble_turned_away(false);
+    fake_ble_central(true);
+    pump();
+    fake_ble_central(false);
+    pump();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+    ble_wait(30000U);
+
+    hid_host_turned_away();
+    TEST_ASSERT_FALSE(job_held());
+    ble_wait(2500U);
+    expect_adv((uint16_t)KDRV_BLE_ITVL_SLOW, 0U, true);
+    ble_adv_case_end();
+}
+
+TEST_CASE("Pair new device and switching Bluetooth on end the wait of a HID host "
+          "turned away", "[radio_ao]")
+{
+    radio_fresh();
+    fake_ble_reset();
+    fake_ble_set_bonds(1U);
+    go_up();
+
+    dispatch(BLE_START_REQ_SIG);
+    pump();
+    finish_ble_start();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+    ble_wait(30000U);
+
+    hid_host_turned_away();
+    TEST_ASSERT_FALSE(job_held());
+    dispatch(BLE_START_REQ_SIG);
+    pump();
+    finish_ble_start();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+    ble_wait(30000U);
+
+    hid_host_turned_away();
+    TEST_ASSERT_FALSE(job_held());
+    dispatch(BLE_PAIR_OPEN_REQ_SIG);
+    pump();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, false);
+    /* AO_Radio outlives the case: the time to pair runs out here. */
+    ble_wait(300000U);
+    fake_ble_adv_end();
+    pump();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_SLOW, 0U, true);
+    ble_adv_case_end();
+}
+
+TEST_CASE("a HID host's wait whose end was lost with the link is over by the clock",
+          "[radio_ao]")
+{
+    radio_fresh();
+    fake_ble_reset();
+    fake_ble_set_bonds(1U);
+    go_up();
+
+    dispatch(BLE_START_REQ_SIG);
+    pump();
+    finish_ble_start();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+    ble_wait(30000U);
+
+    hid_host_turned_away();
+    TEST_ASSERT_FALSE(job_held());
+    fake_time_advance_ms(5000U);
+    dispatch(BLE_LINK_SIG);
+    pump();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_SLOW, 0U, true);
+    ble_adv_case_end();
+}
+
+TEST_CASE("a HID host turned away with Bluetooth switched off meanwhile brings no "
+          "advert back", "[radio_ao]")
+{
+    radio_fresh();
+    fake_ble_reset();
+    fake_ble_set_bonds(1U);
+    go_up();
+
+    dispatch(BLE_START_REQ_SIG);
+    pump();
+    finish_ble_start();
+    expect_adv((uint16_t)KDRV_BLE_ITVL_FAST, 30000U, true);
+
+    hid_host_turned_away();
+    TEST_ASSERT_FALSE(job_held());
+    dispatch(BLE_STOP_REQ_SIG);
+    pump();
+    while ( job_held() )
+    {
+        finish_whatever_runs();
+    }
+    ble_wait(5000U);
+    TEST_ASSERT_FALSE_MESSAGE(job_held(), "an advert went out with Bluetooth off");
     ble_adv_case_end();
 }
 
@@ -14020,6 +15188,344 @@ TEST_CASE("a link lost under an update's teardown and owed behind its end leaves
     TEST_ASSERT_EQUAL_UINT32_MESSAGE((uint32_t)ASK_CHILD_RETURNED,
                                      (uint32_t)ask_support_fork_run(&lost_behind_teardown_body, NULL),
                                      "see the child's line above");
+}
+
+/* ---- The C5's release against the oldest this firmware works with -------- */
+
+/** @brief The C5's fit as the link's state says it now. */
+static int c5_fit_now(void)
+{
+    ao_spy_drain();
+    dispatch(RADIO_STATE_REQ_SIG);
+    for ( const QEvt *e = ao_spy_take(); NULL != e; e = ao_spy_take() )
+    {
+        if ( (QSignal)RADIO_STATE_SIG == e->sig )
+        {
+            return (int)((const RadioStateEvt *)e)->c5_fit;
+        }
+    }
+    TEST_FAIL_MESSAGE("no link state");
+    return -1;
+}
+
+/**
+ * @brief Bring the link up to a slave whose descriptor says @p version.
+ * @param version The image's version; NULL keeps the fake's own, a kode_c5
+ *                that stamped esp-hosted's version.
+ */
+static void up_to_release(const char *version)
+{
+    radio_fresh();
+    if ( NULL != version )
+    {
+        fake_hosted_set_app_strings(version, "v6.1", "Nov 20 2026", "10:00:00");
+    }
+    dispatch(RADIO_UP_REQ_SIG);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
+    /* The worker takes the snapshot inside the bring-up; the fake has none. */
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_c5_refresh());
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
+}
+
+TEST_CASE("a kode_c5 older than the minimum reads old in the link's state, "
+          "and the link-up says so", "[radio_ao]")
+{
+    up_to_release("0.0.9");
+
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_C5_FIT_OLD, c5_fit_now());
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_C5_FIT_OLD, (int)radio_c5_fit());
+    TEST_ASSERT_TRUE(logged("the C5's kode_c5 is older than " KDRV_C5_RELEASE_MIN
+                            ", the oldest this firmware works with"));
+}
+
+/* The infrared capture with pauses up to 32 ms and the count of the frames
+ * the link loses come with kode_c5 0.1.4: an older C5 is to be updated. */
+TEST_CASE("a kode_c5 0.1.3, or one with no release of its own, reads old",
+          "[radio_ao]")
+{
+    up_to_release("0.1.3");
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_C5_FIT_OLD, c5_fit_now());
+
+    up_to_release(NULL);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_C5_FIT_OLD, c5_fit_now());
+
+    up_to_release("0.1.4");
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_C5_FIT_YES, c5_fit_now());
+}
+
+TEST_CASE("a kode_c5 at the minimum or newer reads yes, and nothing is said",
+          "[radio_ao]")
+{
+    up_to_release(KDRV_C5_RELEASE_MIN);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_C5_FIT_YES, c5_fit_now());
+    TEST_ASSERT_FALSE(logged("kode_c5 is older"));
+
+    up_to_release("9999.0.0");
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_C5_FIT_YES, c5_fit_now());
+    TEST_ASSERT_FALSE(logged("kode_c5 is older"));
+}
+
+/* Before its own releases, kode_c5 stamped esp-hosted's version: such an
+ * image counts as the oldest release it could be. */
+TEST_CASE("a kode_c5 with no release of its own counts as the one before "
+          "releases", "[radio_ao]")
+{
+    int32_t order = 0;
+    int     want  = (int)KRADIO_C5_FIT_YES;
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_c5_release_cmp(KDRV_C5_RELEASE_UNSTAMPED,
+                                                       KDRV_C5_RELEASE_MIN, &order));
+    if ( 0 > order )
+    {
+        want = (int)KRADIO_C5_FIT_OLD;
+    }
+
+    up_to_release(NULL);
+
+    TEST_ASSERT_EQUAL_INT(want, c5_fit_now());
+}
+
+TEST_CASE("a stock slave and a version that is not a release say nothing "
+          "either way", "[radio_ao]")
+{
+    radio_fresh();
+    fake_hosted_set_project("network_adapter");
+    fake_hosted_set_app_strings("0.0.1", "v6.1", "Nov 20 2026", "10:00:00");
+    dispatch(RADIO_UP_REQ_SIG);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_c5_refresh());
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_C5_FIT_UNKNOWN, c5_fit_now());
+    TEST_ASSERT_FALSE(logged("kode_c5 is older"));
+
+    up_to_release("0.0.9-dev");
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_C5_FIT_UNKNOWN, c5_fit_now());
+    TEST_ASSERT_FALSE(logged("kode_c5 is older"));
+}
+
+/* The answer is the link's: a snapshot left from a link that is down now
+ * says nothing about the C5 that runs. */
+TEST_CASE("with the link down the C5's fit is unknown", "[radio_ao]")
+{
+    radio_fresh();
+    fake_hosted_set_app_strings("0.0.9", "v6.1", "Nov 20 2026", "10:00:00");
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_c5_refresh());
+
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_C5_FIT_UNKNOWN, c5_fit_now());
+
+    kdrv_c5_forget();
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_C5_FIT_UNKNOWN, (int)radio_c5_fit());
+}
+
+/* ---- The card stays mounted around the link ------------------------------- */
+
+/* The card's slot and the C5's link share one SDMMC controller, each slot on
+ * its own pins, and the card's supply is the P4's: neither the link nor the
+ * C5's reset reaches the card. AO_Radio asks AO_Storage nothing on the way up
+ * or down, and the card a case mounts is still mounted at its end. */
+
+/** @brief Mount the card the way AO_Storage does, and empty its mailbox. */
+static void card_in(void)
+{
+    TEST_ASSERT_NOT_NULL(kdrv_storage_mount(KDRV_MEDIUM_SD));
+    storage_drain();
+}
+
+/** @brief The card is mounted and AO_Storage was asked nothing. */
+static void card_untouched(const char *what)
+{
+    TEST_ASSERT_EQUAL_INT_MESSAGE(-1, next_storage_op(), what);
+    TEST_ASSERT_TRUE_MESSAGE(kdrv_storage_mounted(KDRV_MEDIUM_SD), what);
+}
+
+TEST_CASE("the link comes up over a mounted card with no ask of AO_Storage",
+          "[radio_ao][card]")
+{
+    radio_fresh();
+    card_in();
+
+    dispatch(RADIO_UP_REQ_SIG);
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_CONNECT, running_job(),
+        "the connect goes to the worker at once");
+    card_untouched("nothing is asked of the card before the connect");
+
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
+    card_untouched("nothing is asked of the card after the connect");
+    TEST_ASSERT_FALSE(logged("unmounted"));
+}
+
+TEST_CASE("radio_down over a mounted card sends the disconnect at once and "
+          "leaves the card mounted", "[radio_ao][card]")
+{
+    radio_fresh();
+    go_up();
+    card_in();
+
+    dispatch(RADIO_DOWN_REQ_SIG);
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_DISCONNECT, running_job(),
+        "the teardown waits for nothing");
+    card_untouched("nothing is asked of the card before the teardown");
+
+    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
+    card_untouched("nothing is asked of the card after the teardown");
+}
+
+TEST_CASE("a bring-up that fails leaves the mounted card alone",
+          "[radio_ao][card]")
+{
+    radio_fresh();
+    card_in();
+
+    dispatch(RADIO_UP_REQ_SIG);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_TIMEOUT);
+
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_FAILED, link_now());
+    card_untouched("a failed bring-up asks nothing of the card");
+}
+
+TEST_CASE("a connect the worker refuses leaves the mounted card alone",
+          "[radio_ao][card]")
+{
+    radio_fresh();
+    card_in();
+    fake_khal_worker_refuse_for(RADIO_WORKER, true);
+
+    dispatch(RADIO_UP_REQ_SIG);
+    TEST_ASSERT_TRUE(logged("the worker refused the connect job"));
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
+    card_untouched("a refused connect asks nothing of the card");
+}
+
+TEST_CASE("a lost link is torn down at once over a mounted card",
+          "[radio_ao][card]")
+{
+    radio_fresh();
+    go_up();
+    card_in();
+
+    fake_radio_drop_link();
+    pump();
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_FAILED, link_now());
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_DISCONNECT, running_job(),
+        "the teardown waits for nothing");
+    card_untouched("a lost link asks nothing of the card");
+
+    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
+    card_untouched("the teardown asks nothing of the card");
+}
+
+TEST_CASE("a C5 update opens its session over a mounted card and leaves it "
+          "mounted", "[radio_ao][card]")
+{
+    unsigned ready, ack, done, fail, stall;
+
+    radio_fresh();
+    go_up();
+    card_in();
+    recv_spy();
+
+    inst_deliver();
+    TEST_ASSERT_EQUAL_INT_MESSAGE((int)KDRV_RADIO_JOB_C5_BEGIN, running_job(),
+        "the session opens with the image verified, waiting for nothing");
+    card_untouched("the update asks nothing of the card before the C5 reboots");
+
+    inst_push_to_end();
+    inst_answers(&ready, &ack, &done, &fail, &stall);
+    TEST_ASSERT_EQUAL_UINT(1U, done);
+    TEST_ASSERT_EQUAL_UINT(0U, fail);
+    card_untouched("the update asks nothing of the card after the C5 reboots");
+    inst_restart();
+}
+
+TEST_CASE("the boot's first bring-up leaves the mounted card alone",
+          "[radio_ao][card]")
+{
+    radio_fresh();
+    card_in();
+
+    radio_boot_hold();
+    dispatch(RADIO_UP_REQ_SIG);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
+    card_untouched("the boot's bring-up asks nothing of the card");
+    radio_boot_release();
+
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
+    card_untouched("the boot's link asks nothing of the card once up");
+}
+
+TEST_CASE("a link adopted from a parked C5 leaves the mounted card alone",
+          "[radio_ao][card]")
+{
+    radio_fresh();
+    card_in();
+    fake_radio_set_adopted(true);
+
+    dispatch(RADIO_UP_REQ_SIG);
+    TEST_ASSERT_EQUAL_INT((int)KDRV_RADIO_JOB_CONNECT, running_job());
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
+    card_untouched("an adopted link asks nothing of the card");
+
+    dispatch(RADIO_DOWN_REQ_SIG);
+    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
+    card_untouched("its teardown asks nothing of the card");
+}
+
+/** @brief The bytes the reading case writes and reads back. */
+#define CARD_READ_TEXT   "kept across the link coming up and going down"
+/** @brief How much of it each read takes. */
+#define CARD_READ_STEP   15U
+
+TEST_CASE("a file read off the card goes on across the link coming up and "
+          "going down", "[radio_ao][card]")
+{
+    static const char text[] = CARD_READ_TEXT;
+    char          got[sizeof(text)];
+    size_t        n      = 0U;
+    size_t        part   = 0U;
+    uint32_t      size   = 0U;
+    kdrv_medium_t medium = KDRV_MEDIUM_FS;
+
+    radio_fresh();
+    card_in();
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+        kdrv_storage_create("link.txt", KDRV_MEDIUM_SD, &medium));
+    TEST_ASSERT_EQUAL_INT((int)KDRV_MEDIUM_SD, (int)medium);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_storage_write(text, sizeof(text) - 1U));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_storage_close());
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_storage_open("link.txt", &size, &medium));
+    TEST_ASSERT_EQUAL_INT((int)KDRV_MEDIUM_SD, (int)medium);
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)(sizeof(text) - 1U), size);
+    (void)memset(got, 0, sizeof(got));
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_storage_read(got, CARD_READ_STEP, &part));
+    n += part;
+
+    dispatch(RADIO_UP_REQ_SIG);
+    finish(KDRV_RADIO_JOB_CONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_UP, link_now());
+    card_untouched("the link came up under an open file");
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+        kdrv_storage_read(&got[n], CARD_READ_STEP, &part));
+    n += part;
+
+    dispatch(RADIO_DOWN_REQ_SIG);
+    finish(KDRV_RADIO_JOB_DISCONNECT, KODE_OK);
+    TEST_ASSERT_EQUAL_INT((int)KRADIO_OFF, link_now());
+    card_untouched("the link went down under an open file");
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+        kdrv_storage_read(&got[n], sizeof(got) - 1U - n, &part));
+    n += part;
+
+    TEST_ASSERT_EQUAL_UINT((unsigned)(sizeof(text) - 1U), (unsigned)n);
+    TEST_ASSERT_EQUAL_STRING(text, got);
+    (void)kdrv_storage_close();
 }
 
 /* The next file to run the AO cannot finish a job this one holds. */

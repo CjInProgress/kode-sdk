@@ -81,10 +81,15 @@ uint16_t kode_block_rest_answers(kode_status_t *rc, uint8_t *parts, bool *open, 
  * @brief Send any infrared frame of @p n {mark_us, space_us} symbols on @p carrier_hz.
  * @note Blocks until AO_Ir answers. One call at a time. AO_Ir copies @p sym as
  *       the call starts, so the caller may reuse it on return.
- * @param sym        The symbols, mark first.
+ * @param sym        The symbols, mark first; none over KODE_SYS_IR_DURATION_MAX_US, and
+ *                   KODE_SYS_IR_FRAME_MAX_MS at most in all, a zero space counted as
+ *                   KODE_SYS_IR_DURATION_MAX_US.
  * @param n          How many, 1..KODE_SYS_IR_RAW_MAX_SYMBOLS.
- * @param carrier_hz The carrier; 38000 for most remotes and for this board's receiver.
- * @return KODE_OK when the frame went to the C5. KODE_DENIED for a bad argument,
+ * @param carrier_hz KODE_SYS_IR_CARRIER_MIN_HZ..KODE_SYS_IR_CARRIER_MAX_HZ; 38000 for most
+ *                   remotes and for this board's receiver.
+ * @return KODE_OK when the C5 says the frame went out. KODE_ERROR when it says the
+ *         frame failed. KODE_DENIED for a bad argument (a count, a carrier, a duration
+ *         or the frame's length out of range),
  *         while another raw send is in flight, while a timed-out one is still
  *         unanswered, or when AO_Ir's queue of held requests is full.
  *         KODE_NO_RESOURCES when the event pool was dry, AO_Ir had no memory
@@ -138,35 +143,6 @@ kode_status_t kode_block_ir_last(kdrv_ir_frame_t *out);
  */
 kode_status_t kode_block_audio_info(kdrv_es8311_info_t *out);
 
-/**
- * @brief Record for @p ms and wait until it has finished.
- * @note Blocks. One audio call at a time.
- * @param out Where the frames go.
- * @param cap How many @p out holds.
- * @param n   How many arrived; may be NULL.
- * @param ms  How long to record, up to KODE_SYS_AUDIO_BUF_SECONDS of it.
- * @return KODE_OK when the whole recording arrived. KODE_DENIED for a bad
- *         argument, a length over the ceiling, or a second caller.
- *         KODE_NO_RESOURCES when the buffer could not be allocated. KODE_TIMEOUT
- *         when AO_Audio never answered.
- */
-kode_status_t kode_block_audio_record_samples(int16_t *out, size_t cap, size_t *n,
-                                              uint32_t ms);
-
-/**
- * @brief Record for @p ms straight into a 48 kHz 16-bit mono WAV file and wait until it is written.
- * @note Blocks. One audio call at a time. The frames never pass through the
- *       caller, so KODE_SYS_FILE_READ_MAX does not apply.
- * @param path  Absolute, virtual; the parent directory must exist.
- * @param ms    How long to record, up to KODE_SYS_AUDIO_BUF_SECONDS of it.
- * @param bytes Out: the file's length, header included; may be NULL.
- * @return KODE_OK. KODE_DENIED for a bad argument, a second caller or a codec in
- *         use. KODE_NO_RESOURCES when the buffer could not be allocated.
- *         KODE_TIMEOUT when nothing answered. Otherwise AO_Storage's status.
- */
-kode_status_t kode_block_audio_record_file(const char *path, uint32_t ms,
-                                           uint32_t *bytes);
-
 /* ---- The stream: sound written as it is made; it holds the codec from open to close ---- */
 
 /**
@@ -215,6 +191,58 @@ kode_status_t kode_block_audio_stream_close(void);
  * @return true from the open's KODE_OK until its close or AO_Audio's.
  */
 bool kode_block_audio_stream_is_open(void);
+
+/**
+ * @brief Open the microphone's reader; the codec is this call's until kode_block_audio_mic_close().
+ * @note Blocks until the microphone records. Refused, never queued. While its
+ *       recording runs no other blocking audio call gets in: kode_block_audio_info()
+ *       alone goes through.
+ * @note The recording ends by itself once KODE_SYS_AUDIO_MIC_FRAMES wait to be
+ *       read. The next call that wants the audio path has it then, and what
+ *       was not read stays readable until another reader opens.
+ * @param id Out: the recording's number, never 0; 0 unless KODE_OK.
+ * @return KODE_OK once it records. KODE_DENIED for a NULL @p id or a codec in
+ *         use. KODE_NO_RESOURCES when there is no PSRAM for its ring.
+ *         KODE_TIMEOUT when AO_Audio never answered.
+ */
+kode_status_t kode_block_audio_mic_open(uint32_t *id);
+
+/**
+ * @brief Take frames from a reader.
+ * @note Blocks until @p n have arrived, for at most @p ms in all. One task at a time.
+ * @param id     The number its open answered.
+ * @param frames Where they go: room for @p n mono samples.
+ * @param n      How many frames.
+ * @param ms     The longest to wait; 0 takes what there is and returns.
+ * @param got    Out: how many arrived; may be NULL.
+ * @return KODE_OK when all @p n arrived. Otherwise @p got says how many did:
+ *         KODE_TIMEOUT when @p ms ran out first; KODE_NO_RESOURCES when the
+ *         reader fell KODE_SYS_AUDIO_MIC_FRAMES behind and the recording ended
+ *         there; KODE_IO_ERROR when the codec failed; KODE_ERROR when another
+ *         reader, an Active Object's too, has been opened since; KODE_DENIED
+ *         when it was ended, and for an @p id of 0 or a NULL @p frames.
+ */
+kode_status_t kode_block_audio_mic_read(uint32_t id, int16_t *frames, size_t n,
+                                        uint32_t ms, size_t *got);
+
+/**
+ * @brief Close a reader and wait until the codec is free.
+ * @note Blocks. What was not read stays readable, as after any end.
+ * @param id The number its open answered.
+ * @return KODE_OK once the codec is free, and when its recording had ended
+ *         already. KODE_DENIED for 0. KODE_NO_RESOURCES when there was no event
+ *         to ask with: it is still open, to be closed again. KODE_TIMEOUT when
+ *         AO_Audio never answered.
+ */
+kode_status_t kode_block_audio_mic_close(uint32_t id);
+
+/**
+ * @brief Whether a reader's recording runs.
+ * @note Never blocks.
+ * @param id The number its open answered.
+ * @return true from the open's KODE_OK until its close, or until it ends by itself.
+ */
+bool kode_block_audio_mic_is_open(uint32_t id);
 
 /* ---- Motion: AO_Haptic drives the LRA, AO_Imu reads the QMI8658A and QMC5883P ---- */
 
@@ -291,6 +319,21 @@ kode_status_t kode_block_mag_cal_clear(void);
 kode_status_t kode_block_nfc_read_tag(knfc_tag_t *out, uint32_t ms);
 
 /**
+ * @brief Wait up to @p ms for something to come near the antenna, the field down.
+ * @note Blocks, for one task at a time. It holds the reader from nobody: any other NFC
+ *       request ends the wait.
+ * @param ms How long.
+ * @return KODE_OK when something came near or went away. KODE_TIMEOUT when nothing did.
+ *         KODE_DENIED when another request took the reader, or kode_block_nfc_wait_touch_end()
+ *         ended the wait. KODE_IO_ERROR with no reader, KODE_NO_RESOURCES with no event,
+ *         KODE_ERROR for a zero @p ms or a reader that would not watch.
+ */
+kode_status_t kode_block_nfc_wait_touch(uint32_t ms);
+
+/** @brief End kode_block_nfc_wait_touch()'s wait, from another task. Nothing when there is none. */
+void kode_block_nfc_wait_touch_end(void);
+
+/**
  * @brief Wait for a tag and copy its NDEF message into @p out as text (a URI record as its full URI).
  * @note Blocks (an AO uses kode_sys_nfc_ndef_read()). One NFC call at a time.
  * @param out Out: the message, NUL-terminated. Written only on KODE_OK.
@@ -306,6 +349,18 @@ kode_status_t kode_block_nfc_read_tag(knfc_tag_t *out, uint32_t ms);
  */
 kode_status_t kode_block_nfc_ndef_read(char *out, size_t cap, size_t *n,
                                        bool *uri, uint32_t ms);
+
+/**
+ * @brief Wait for a tag and copy its whole NDEF message into @p out, as it is.
+ * @note Blocks (an AO uses kode_sys_nfc_ndef_read_message()). One NFC call at a time.
+ * @param out Out: the message. Written only on KODE_OK.
+ * @param cap How many bytes @p out holds.
+ * @param n   Out: the message's bytes. Written only on KODE_OK.
+ * @param ms  How long to keep the field up.
+ * @return As kode_block_nfc_ndef_read(); KODE_NO_RESOURCES also with no memory,
+ *         KODE_ERROR also for a NULL @p n.
+ */
+kode_status_t kode_block_nfc_ndef_message(void *out, size_t cap, size_t *n, uint32_t ms);
 
 /**
  * @brief Wait for a tag and write @p uri to it as an NDEF URI record.
@@ -456,36 +511,40 @@ kode_status_t kode_block_file_space(const char *path, kode_sys_file_space_t *out
 
 /**
  * @brief Called once per entry of a directory listing.
- * @param name   The entry's name, one path segment.
- * @param is_dir Whether it is a directory.
- * @param size   Its size in bytes; meaningless for a directory.
- * @param ctx    As given to the listing.
+ * @param name     The entry's name, one path segment.
+ * @param is_dir   Whether it is a directory.
+ * @param size     Its size in bytes; meaningless for a directory.
+ * @param name_cut The name is longer than KODE_STORAGE_NAME_MAX holds and is
+ *                 cut at a whole UTF-8 character: no path opens it.
+ * @param ctx      As given to the listing.
  * @return false to stop the walk early.
  */
 typedef bool (*kode_sys_file_entry_cb)(const char *name, bool is_dir, uint32_t size,
-                                       void *ctx);
+                                       bool name_cut, void *ctx);
 
 /**
  * @brief List one directory's own entries, one level, from the @p skip-th on.
  *
  * More than KODE_SYS_FILE_LIST_MAX entries after the ones left out: the first
- * ones are all offered to @p cb, then KODE_NO_RESOURCES says that was a page,
- * not the whole. A @p skip at or past the last entry offers nothing and is
- * KODE_OK.
+ * ones are all offered to @p cb, then @p more says that was a page, not the
+ * whole. A @p skip at or past the last entry offers nothing and is KODE_OK.
  * @note Blocks. Two round trips (a STAT, then the list); the claim is held
  *       across the callbacks.
  * @param path Absolute, virtual, and a directory.
  * @param skip Entries to leave out: the ones earlier pages offered.
  * @param cb   Called once per entry, in AO_Storage's order.
  * @param ctx  Passed to every call of @p cb.
- * @return KODE_OK once every entry has been offered and there were no more.
- *         KODE_NO_RESOURCES when there were more than fitted. KODE_DENIED for a
- *         malformed path, a path that is not there or is a file, or another file
- *         call waiting. KODE_ERROR when the volume will not mount, or for a NULL
- *         @p path or @p cb. KODE_TIMEOUT when AO_Storage did not answer.
+ * @param more Out: true when the folder held more entries than were offered;
+ *             false otherwise and on any failure. NULL is refused.
+ * @return KODE_OK once every entry that fitted has been offered. KODE_DENIED
+ *         for a malformed path, a path that is not there or is a file, or
+ *         another file call waiting. KODE_ERROR when the volume will not
+ *         mount, or for a NULL @p path, @p cb or @p more. KODE_NO_RESOURCES
+ *         when no memory or no event was there for the request. KODE_TIMEOUT
+ *         when AO_Storage did not answer.
  */
 kode_status_t kode_block_file_list_each(const char *path, uint32_t skip, kode_sys_file_entry_cb cb,
-                                        void *ctx);
+                                        void *ctx, bool *more);
 
 /**
  * @brief Make one directory at @p path.
@@ -525,6 +584,25 @@ kode_status_t kode_block_file_delete(const char *path);
  *         KODE_TIMEOUT when AO_Storage did not answer.
  */
 kode_status_t kode_block_file_rename_path(const char *from, const char *to);
+
+/**
+ * @brief Put @p from on @p to, where a file may already be: AO_Storage's
+ *        STORAGE_PAIR_REPLACE, on the same volume only.
+ *
+ * The file on @p to goes to `<to>.bak`, @p from takes its name and the
+ * backup goes; a step that fails puts the file back and leaves @p from where
+ * it was. A `<to>.bak` already there is removed.
+ * @note Blocks.
+ * @param from Absolute, virtual, a file that is there.
+ * @param to   Absolute, virtual, on the same volume; room for ".bak" after it
+ *             in KODE_PATH_MAX.
+ * @return KODE_OK. KODE_DENIED for a folder on @p to, a @p to with no room
+ *         for its backup's name, a transfer in flight or another file call
+ *         waiting. KODE_ERROR when a step fails, the volume will not mount, or
+ *         @p from or @p to is NULL. KODE_TIMEOUT when AO_Storage did not
+ *         answer.
+ */
+kode_status_t kode_block_file_replace_path(const char *from, const char *to);
 
 /**
  * @brief Read up to @p cap bytes of @p path from @p offset in one round trip, no STAT.
@@ -570,7 +648,24 @@ kode_status_t kode_block_file_read_part(const char *path, uint32_t offset, void 
 kode_status_t kode_block_file_write_buffer(const char *path, const void *data, uint32_t len,
                                            bool append);
 
+/**
+ * @brief Put @p data over the start of @p path, which is there; the rest of it stays.
+ * @note Blocks.
+ * @param path Absolute, virtual.
+ * @param data The bytes.
+ * @param len  How many, 1 to KODE_SYS_FILE_READ_MAX.
+ * @return As kode_block_file_write_buffer(); KODE_ERROR too when there is no such file or @p len is 0.
+ */
+kode_status_t kode_block_file_write_start(const char *path, const void *data, uint32_t len);
+
 /* ---- The network: needs Wi-Fi joined; without CONFIG_KODEOS_NET every call links and answers KODE_DENIED ---- */
+
+/**
+ * @brief Whether AO_Net has taken in the address the join gave: it does a moment after the driver has it.
+ * @note Never waits.
+ * @return true when AO_Net is online; false until then, and without CONFIG_KODEOS_NET.
+ */
+bool kode_sys_net_online(void);
 
 /**
  * @brief Resolve @p host to an IPv4 address.
@@ -594,6 +689,19 @@ kode_status_t kode_block_net_ping(const char *host, uint8_t count,
                                   kode_sys_ping_stats_t *stats);
 
 /**
+ * @brief Will the HTTP calls send @p headers as they are? Does not block: the
+ *        check the HTTP calls make first, for kode.h to say which header fails.
+ * @param headers The caller's own, ended by a NULL name; NULL is a list of none.
+ * @param ranged  The list goes with a ranged GET.
+ * @param bad     Out, may be NULL: the index of the first header refused, or
+ *                KODE_HTTP_HEADERS_MAX when the list is too long; untouched
+ *                when the list is sent.
+ * @return true when every header goes out as written; true without
+ *         CONFIG_KODEOS_NET, where nothing is sent.
+ */
+bool kode_sys_http_headers_ok(const kode_http_header_t *headers, bool ranged, uint32_t *bad);
+
+/**
  * @brief GET @p url into @p buf.
  * @note https:// verifies against the Mozilla certificate bundle.
  *
@@ -603,11 +711,13 @@ kode_status_t kode_block_net_ping(const char *host, uint8_t count,
  * @param url The address.
  * @param buf Out: the first @p cap bytes of the body, raw; may be NULL when only the status is wanted.
  * @param cap How many bytes @p buf holds.
+ * @param headers Headers of the caller's own, ended by a NULL name; NULL sends none.
  * @param out Out: status, lengths, and whether the body was longer than @p cap; required.
- * @return KODE_OK when the transport worked; KODE_ERROR for a NULL @p out;
- *         otherwise the transport's status.
+ * @return KODE_OK when the transport worked; KODE_ERROR for a NULL @p out or
+ *         @p headers kode_sys_http_headers_ok() refuses; otherwise the transport's status.
  */
 kode_status_t kode_block_http_get_buffer(const char *url, void *buf, uint32_t cap,
+                                         const kode_http_header_t *headers,
                                          kode_sys_http_result_t *out);
 
 /**
@@ -619,11 +729,13 @@ kode_status_t kode_block_http_get_buffer(const char *url, void *buf, uint32_t ca
  * @param offset The first byte wanted.
  * @param buf    Where the bytes go.
  * @param cap    Its room, above 0.
+ * @param headers As kode_block_http_get_buffer(); a Range among them is refused.
  * @param out    Out: status, lengths and the total; required.
  * @return KODE_OK, KODE_TIMEOUT or KODE_ERROR; KODE_DENIED without CONFIG_KODEOS_NET.
  */
 kode_status_t kode_block_http_get_range(const char *url, uint64_t offset, void *buf,
-                                        uint32_t cap, kode_sys_http_result_t *out);
+                                        uint32_t cap, const kode_http_header_t *headers,
+                                        kode_sys_http_result_t *out);
 
 /**
  * @brief POST @p body to @p url and read the answer into @p buf.
@@ -634,14 +746,16 @@ kode_status_t kode_block_http_get_range(const char *url, uint64_t offset, void *
  * @param ctype The Content-Type header, or NULL for none.
  * @param buf   Out: the first @p cap bytes of the answer; may be NULL.
  * @param cap   How many bytes @p buf holds.
+ * @param headers As kode_block_http_get_buffer().
  * @param out   Out: status, lengths, and whether the answer was cut; required.
  * @return KODE_OK once the server answered, whatever its status; KODE_TIMEOUT;
- *         KODE_ERROR for a NULL @p url or @p out, or a failed request;
- *         KODE_DENIED without a network.
+ *         KODE_ERROR for a NULL @p url or @p out, refused @p headers, or a
+ *         failed request; KODE_DENIED without a network.
  */
 kode_status_t kode_block_http_post_buffer(const char *url, const void *body,
                                           uint32_t len, const char *ctype, void *buf,
-                                          uint32_t cap, kode_sys_http_result_t *out);
+                                          uint32_t cap, const kode_http_header_t *headers,
+                                          kode_sys_http_result_t *out);
 
 /**
  * @brief Send one UDP datagram to @p host : @p port.
@@ -673,7 +787,7 @@ typedef bool (*kode_sys_wifi_ap_cb)(const kode_sys_wifi_ap_t *ap, void *ctx);
  * an abandoned scan's answer still lands there, and the next call waits that
  * answer out (at most @p ms) before it lends the storage again.
  *
- * @note Blocks for the sweep, about 38 s; never from an AO.
+ * @note Blocks for the sweep, @p ms at most; never from an AO.
  * @param cb   Offered each network the sweep kept, in the driver's order.
  * @param ctx  Handed to @p cb.
  * @param ms   How long to wait for the end.
@@ -750,6 +864,38 @@ kode_status_t kode_block_ble_scan(kode_sys_ble_device_cb cb, void *ctx, uint32_t
  *         claim, room in AO_Radio's queue or the answer did not come in time.
  */
 kode_status_t kode_block_ble_value(const char *chr, uint8_t op, const void *data, size_t len);
+
+/* ---- JPEG: through AO_Display, which owns the codec ---- */
+
+/**
+ * @brief Compress a picture.
+ * @note Blocks; never from an AO. One call at a time, this or
+ *       kode_block_jpeg_decode(): a second task waits for the first.
+ * @param rgb565  The pixels.
+ * @param w       Its width, 1 to KDRV_JPEG_SIDE_MAX.
+ * @param h       Its height, likewise.
+ * @param quality 1 to 100.
+ * @param jpeg    Receives the file.
+ * @param cap     Its room, in bytes.
+ * @param len     Receives the file's bytes; 0 unless KODE_OK.
+ * @return As display_jpeg_encode(); KODE_TIMEOUT also when the lock could not be made.
+ */
+kode_status_t kode_block_jpeg_encode(const uint16_t *rgb565, uint32_t w, uint32_t h, uint32_t quality,
+                                     uint8_t *jpeg, uint32_t cap, uint32_t *len);
+
+/**
+ * @brief Decompress a JPEG.
+ * @note As kode_block_jpeg_encode().
+ * @param jpeg   The file.
+ * @param len    Its bytes.
+ * @param rgb565 Receives the pixels; may be NULL when @p cap is 0.
+ * @param cap    Its room, in pixels.
+ * @param w      Receives the width; 0 when the file was not read as far.
+ * @param h      Receives the height, likewise.
+ * @return As display_jpeg_decode(); KODE_TIMEOUT also when the lock could not be made.
+ */
+kode_status_t kode_block_jpeg_decode(const uint8_t *jpeg, uint32_t len, uint16_t *rgb565, uint32_t cap,
+                                     uint16_t *w, uint16_t *h);
 
 #ifdef __cplusplus
 }

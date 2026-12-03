@@ -51,6 +51,10 @@
 #define KSET_KEY_CHAN_KEEP "chan_keep" /**< blob, a uint32_t in seconds: how long the
                                   *   broker keeps the channel's session while
                                   *   the Kode is away. Owner: AO_Net.  */
+#define KSET_KEY_TIME_AUTO "time_auto" /**< u8 as bool: a time server sets
+                                  *   the clock. Off, the network never
+                                  *   touches it and a new zone keeps the
+                                  *   hour. Absent = on. Owner: AO_Net. */
 #define KSET_KEY_SLEEP_AFTER "sleep_after" /**< u32, seconds: the idle time before
                                   *   ASLEEP. Owner: AO_LowPower.      */
 #define KSET_KEY_OFF_AFTER "off_after" /**< u32, seconds: the time asleep before

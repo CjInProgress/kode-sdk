@@ -5,6 +5,7 @@
  */
 #include "kdrv_es8311.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -155,6 +156,9 @@ _Static_assert((ES_DRAIN_BLOCKS * ES_BLOCK_BYTES) > ES_DMA_RING_BYTES,
  * KODE_AUDIO_TEST_FRESH_MS is this in milliseconds.
  */
 #define ES_FRESH_RX_BLOCKS 36U
+/** @brief Blocks the first recording after an open reads and throws away:
+ *         the settle, then the microphone's start-up step. */
+#define ES_FRESH_REC_BLOCKS (ES_SETTLE_BLOCKS + ES_FRESH_RX_BLOCKS)
 /** @brief Blocks emitted after the window, so a block of slip cannot truncate
  *         the tone the detector was measuring. */
 #define ES_TAIL_BLOCKS      4U
@@ -172,7 +176,7 @@ _Static_assert((ES_DRAIN_BLOCKS * ES_BLOCK_BYTES) > ES_DMA_RING_BYTES,
 
 /* ---- State --------------------------------------------------------------- */
 
-static const audio_codec_ctrl_if_t *s_ctrl;
+static khal_i2c_dev_t               s_i2c;    /**< The chip on the board's bus; NULL until init adds it. */
 static const audio_codec_data_if_t *s_data;
 static const audio_codec_gpio_if_t *s_gpio;
 static const audio_codec_if_t      *s_codec;
@@ -187,6 +191,8 @@ static bool s_present;            /**< The chip answered and identified.    */
 static bool s_open;               /**< The device is open.                  */
 static bool s_fresh;              /**< Opened and nothing emitted since: the
                                    *   amplifier is still starting.          */
+static bool s_rx_fresh;           /**< Opened and nothing read past the
+                                   *   microphone's start-up step since.     */
 static bool s_hold_mute;          /**< The driver is holding the DAC muted
                                    *   because the analog is not up. Its own,
                                    *   never the caller's out_mute.          */
@@ -200,17 +206,17 @@ static int16_t s_txb[KTONE_BLOCK_FRAMES * ES_SLOTS];
 static int16_t s_rxb[KTONE_BLOCK_FRAMES * ES_SLOTS];
 static int16_t s_mono[KTONE_BLOCK_FRAMES];
 
-/* ---- Registers, through the control interface ---------------------------- */
+/* ---- Registers, over the board's bus ------------------------------------- */
 
 kode_status_t kdrv_es8311_reg_read(uint8_t reg, uint8_t *val)
 {
     uint8_t v = 0U;
 
-    if ( (NULL == val) || (NULL == s_ctrl) )
+    if ( (NULL == val) || (NULL == s_i2c) )
     {
         return KODE_DENIED;
     }
-    if ( s_ctrl->read_reg(s_ctrl, (int)reg, 1, &v, 1) != 0 )
+    if ( khal_i2c_read_reg(s_i2c, reg, &v, sizeof(v)) != KODE_OK )
     {
         return KODE_IO_ERROR;
     }
@@ -222,17 +228,88 @@ kode_status_t kdrv_es8311_reg_read(uint8_t reg, uint8_t *val)
 
 kode_status_t kdrv_es8311_reg_write(uint8_t reg, uint8_t val)
 {
-    uint8_t v = val;
-
-    if ( NULL == s_ctrl )
+    if ( NULL == s_i2c )
     {
         return KODE_DENIED;
     }
-    if ( s_ctrl->write_reg(s_ctrl, (int)reg, 1, &v, 1) != 0 )
+    if ( khal_i2c_write_reg(s_i2c, reg, val) != KODE_OK )
     {
         return KODE_IO_ERROR;
     }
     return KODE_OK;
+}
+
+/* The codec component's door to the chip. Not its own I2C layer, whose device
+ * on the bus would start transfers without the lock the others take. */
+
+/** @brief Open the interface: the chip is on the bus already. @return ESP_CODEC_DEV_OK. */
+static int ctrl_open(const audio_codec_ctrl_if_t *ctrl, void *cfg, int cfg_len)
+{
+    (void)ctrl;
+    (void)cfg;
+    (void)cfg_len;
+    return ESP_CODEC_DEV_OK;
+}
+
+/** @brief Whether the chip is on the bus. @return true once kdrv_es8311_init() added it. */
+static bool ctrl_is_open(const audio_codec_ctrl_if_t *ctrl)
+{
+    (void)ctrl;
+    return NULL != s_i2c;
+}
+
+/** @brief Close the interface: there is nothing to give back. @return ESP_CODEC_DEV_OK. */
+static int ctrl_close(const audio_codec_ctrl_if_t *ctrl)
+{
+    (void)ctrl;
+    return ESP_CODEC_DEV_OK;
+}
+
+/**
+ * @brief Read registers for the component.
+ * @param ctrl     The interface.
+ * @param reg      The first register.
+ * @param reg_len  How long its number is: one byte, on this chip.
+ * @param data     Where the bytes go.
+ * @param data_len How many.
+ * @return ESP_CODEC_DEV_OK, or ESP_CODEC_DEV_READ_FAIL when the bus said no.
+ */
+static int ctrl_read(const audio_codec_ctrl_if_t *ctrl, int reg, int reg_len, void *data,
+                     int data_len)
+{
+    int rc = ESP_CODEC_DEV_OK;
+
+    (void)ctrl;
+    (void)reg_len;
+    if ( khal_i2c_read_reg(s_i2c, (uint8_t)reg, data, (size_t)data_len) != KODE_OK )
+    {
+        rc = ESP_CODEC_DEV_READ_FAIL;
+    }
+    return rc;
+}
+
+/**
+ * @brief Write registers for the component.
+ * @param ctrl     The interface.
+ * @param reg      The first register.
+ * @param reg_len  How long its number is: one byte, on this chip.
+ * @param data     The bytes.
+ * @param data_len How many.
+ * @return ESP_CODEC_DEV_OK, or ESP_CODEC_DEV_WRITE_FAIL when the bus said no.
+ */
+/* cppcheck-suppress constParameterCallback ; the signature is the component's */
+static int ctrl_write(const audio_codec_ctrl_if_t *ctrl, int reg, int reg_len, void *data,
+                      int data_len)
+{
+    int rc = ESP_CODEC_DEV_OK;
+
+    (void)ctrl;
+    (void)reg_len;
+    if ( khal_i2c_write_regs(s_i2c, (uint8_t)reg, data, (size_t)data_len) != KODE_OK )
+    {
+        rc = ESP_CODEC_DEV_WRITE_FAIL;
+    }
+    return rc;
 }
 
 /* ---- Bring-up ------------------------------------------------------------ */
@@ -460,13 +537,13 @@ kode_status_t kdrv_es8311_park(void)
 
 kode_status_t kdrv_es8311_init(void)
 {
-    audio_codec_i2c_cfg_t i2c = {
-        .port = 0U,
-        /* The component's I2C layer shifts this right by one, so it wants the
-         * eight-bit form. kbsp keeps the seven-bit one, like every other
-         * address on the bus. Unshifted, it addresses 0x0C, where nothing answers. */
-        .addr = (uint8_t)(KBSP_I2C_ADDR_CODEC << 1U),
-        .bus_handle = NULL,
+    /** @brief The control interface the component is given. */
+    static const audio_codec_ctrl_if_t es_ctrl = {
+        .open      = ctrl_open,
+        .is_open   = ctrl_is_open,
+        .read_reg  = ctrl_read,
+        .write_reg = ctrl_write,
+        .close     = ctrl_close,
     };
 
     if ( s_started )
@@ -480,12 +557,10 @@ kode_status_t kdrv_es8311_init(void)
         KLOG_E(TAG, "no I2C bus; the codec stays down");
         return KODE_ERROR;
     }
-    i2c.bus_handle = (void *)khal_i2c_bus();
-
-    s_ctrl = audio_codec_new_i2c_ctrl(&i2c);
-    if ( NULL == s_ctrl )
+    if ( khal_i2c_add(KBSP_I2C_ADDR_CODEC, &s_i2c) != KODE_OK )
     {
-        KLOG_E(TAG, "no control interface for the codec");
+        s_i2c = NULL;
+        KLOG_E(TAG, "the codec would not go on the bus");
         return KODE_ERROR;
     }
 
@@ -528,7 +603,7 @@ kode_status_t kdrv_es8311_init(void)
     }
 
     es8311_codec_cfg_t cfg = {
-        .ctrl_if     = s_ctrl,
+        .ctrl_if     = &es_ctrl,
         .gpio_if     = s_gpio,
         .codec_mode  = ESP_CODEC_DEV_WORK_MODE_BOTH,
         /* The amplifier's enable is the C5's IO4, driven by the C5's own
@@ -763,6 +838,12 @@ kode_status_t kdrv_es8311_stream_reset(void)
     return KODE_OK;
 }
 
+/** @brief Ticks as milliseconds. */
+static uint32_t ticks_ms(TickType_t ticks)
+{
+    return (uint32_t)pdTICKS_TO_MS(ticks);
+}
+
 kode_status_t kdrv_es8311_stream_write(uint32_t id, const int16_t *frames, size_t n,
                                        uint8_t channels, uint32_t ms,
                                        size_t *taken)
@@ -813,8 +894,7 @@ kode_status_t kdrv_es8311_stream_write(uint32_t id, const int16_t *frames, size_
         }
         /* The ring is full. The job gives this semaphore every time it takes
          * a block, so the wait ends as soon as there is room for one. */
-        (void)khal_sem_wait_timeout(s_stream_room,
-                                    (uint32_t)pdTICKS_TO_MS(limit - spent));
+        (void)khal_sem_wait_timeout(s_stream_room, ticks_ms(limit - spent));
     }
     if ( NULL != taken )
     {
@@ -853,6 +933,147 @@ uint32_t kdrv_es8311_stream_idle_ms(void)
     uint32_t const fed = s_stream_fed_ms;
 
     return khal_time_ms() - fed;
+}
+
+/* ---- The microphone's reader ------------------------------------------------ */
+
+static kring_t     s_mic;           /**< The microphone's frames on their way.     */
+static khal_sem_t  s_mic_data;      /**< Given each time the job puts a block in.  */
+static volatile bool s_mic_on;      /**< The recording runs: reset to end.         */
+/** @brief Why the recording ended, once s_mic_on is off and its ring is empty. */
+static volatile kode_status_t s_mic_why;
+/** @brief The number of the recording last opened; 0 before the first. */
+static atomic_uint s_mic_serial;
+/** @brief Readers between reading s_mic_serial and the end of their take. */
+static atomic_uint s_mic_takers;
+
+kode_status_t kdrv_es8311_mic_reset(void)
+{
+    static int16_t *s_mic_buf;   /* the ring's storage; NULL until first opened */
+    unsigned int    serial;
+
+    if ( NULL == s_mic_buf )
+    {
+        /* cppcheck-suppress misra-c2012-11.5 ; the allocator returns void *; the block is aligned for samples */
+        s_mic_buf = (int16_t *)khal_alloc_psram(
+            64U, (size_t)KDRV_ES8311_MIC_FRAMES * sizeof(int16_t));
+        if ( NULL == s_mic_buf )
+        {
+            KLOG_E(TAG, "no PSRAM for the microphone's ring");
+            return KODE_NO_RESOURCES;
+        }
+    }
+    if ( NULL == s_mic_data )
+    {
+        s_mic_data = khal_sem_create();
+        if ( NULL == s_mic_data )
+        {
+            return KODE_NO_RESOURCES;
+        }
+    }
+    /* The number first, then the takers: a reader of the recording before
+     * that is not counted yet reads the new number and takes nothing. */
+    serial = atomic_load(&s_mic_serial) + 1U;
+    if ( 0U == serial )
+    {
+        serial = 1U;   /* 0 is "no recording" */
+    }
+    atomic_store(&s_mic_serial, serial);
+    if ( 0U != atomic_load(&s_mic_takers) )
+    {
+        return KODE_DENIED;
+    }
+    kring_init(&s_mic, s_mic_buf, (uint32_t)KDRV_ES8311_MIC_FRAMES);
+    s_mic_why    = KODE_DENIED;
+    s_record_end = false;
+    s_mic_on     = true;
+    return KODE_OK;
+}
+
+kode_status_t kdrv_es8311_mic_read(uint32_t id, int16_t *frames, size_t n, uint32_t ms,
+                                   size_t *got)
+{
+    size_t           done  = 0U;
+    kode_status_t    rc    = KODE_DENIED;
+    bool             over  = (NULL == frames) || (0U == id);
+    TickType_t const start = xTaskGetTickCount();
+    TickType_t const limit = pdMS_TO_TICKS(ms);
+
+    while ( !over )
+    {
+        TickType_t spent;
+        kode_status_t why = KODE_DENIED;   /* what ended it, if it has */
+        /* Whether it runs is read before the take: a last block and the end
+         * landing between the two would otherwise lose that block. */
+        bool const on = s_mic_on;
+
+        /* cppcheck-suppress misra-c2012-17.3 ; <stdatomic.h>'s generic, which cppcheck does not see declared */
+        (void)atomic_fetch_add(&s_mic_takers, 1U);
+        if ( atomic_load(&s_mic_serial) != id )
+        {
+            rc   = KODE_ERROR;
+            over = true;
+        }
+        else
+        {
+            done += kring_take(&s_mic, &frames[done], (uint32_t)(n - done));
+            why   = s_mic_why;
+        }
+        /* cppcheck-suppress misra-c2012-17.3 ; <stdatomic.h>'s generic, which cppcheck does not see declared */
+        (void)atomic_fetch_sub(&s_mic_takers, 1U);
+
+        spent = xTaskGetTickCount() - start;
+        if ( over )
+        {
+            /* Another recording has taken its place. */
+        }
+        else if ( done >= n )
+        {
+            rc   = KODE_OK;
+            over = true;
+        }
+        else if ( !on )
+        {
+            rc   = why;
+            over = true;
+        }
+        else if ( spent >= limit )
+        {
+            rc   = KODE_TIMEOUT;
+            over = true;
+        }
+        else
+        {
+            /* The job gives this semaphore every time it puts a block in, and
+             * when the recording ends. */
+            (void)khal_sem_wait_timeout(s_mic_data, ticks_ms(limit - spent));
+        }
+    }
+    if ( NULL != got )
+    {
+        *got = done;
+    }
+    return rc;
+}
+
+void kdrv_es8311_mic_end(void)
+{
+    s_record_end = true;
+    s_mic_on     = false;
+    if ( NULL != s_mic_data )
+    {
+        khal_sem_signal(s_mic_data);
+    }
+}
+
+uint32_t kdrv_es8311_mic_id(void)
+{
+    return (uint32_t)atomic_load(&s_mic_serial);
+}
+
+bool kdrv_es8311_mic_on(uint32_t id)
+{
+    return s_mic_on && (0U != id) && (atomic_load(&s_mic_serial) == id);
 }
 
 /* ---- The jobs, all of which run on the owner's worker --------------------- */
@@ -1005,6 +1226,7 @@ static kode_status_t do_open(void)
     }
     s_open = true;
     s_fresh = true;
+    s_rx_fresh = true;
     /* Muted before anything else the open applies. The amplifier is live
      * throughout and the analog blocks have just come up, so this is the
      * earliest the converter can be silenced - and the first job to write
@@ -1059,6 +1281,7 @@ static kode_status_t do_close(void)
         mclk_idle();
         s_open = false;
         s_fresh = false;
+        s_rx_fresh = false;
     }
     return KODE_OK;
 }
@@ -1240,6 +1463,9 @@ static kode_status_t do_window(bool emit, uint8_t bin, int16_t amp)
     ktone_reset(&s_det);
     (void)memset(&s_result, 0, sizeof(s_result));
     s_result.bin = bin;
+    /* Whichever way it settled, a window reads past the start-up step, so a
+     * recording after it has nothing to throw away. */
+    s_rx_fresh = false;
 
     for ( b = 0U; b < blocks; ++b )
     {
@@ -1430,11 +1656,44 @@ static kode_status_t do_play(const kdrv_es8311_req_t *req)
 }
 
 /**
+ * @brief Read and throw away the microphone's start-up step, once per open.
+ *
+ * The step is the input coming up, not anything the microphone heard. The
+ * blocks are read rather than waited out, so the first block kept is the one
+ * after them. An early end stops the reading and leaves the step owed to the
+ * next recording.
+ *
+ * @return KODE_OK, or KODE_IO_ERROR when the bus refused.
+ */
+static kode_status_t skip_fresh_rx(void)
+{
+    uint32_t b = 0U;
+
+    if ( !s_rx_fresh )
+    {
+        return KODE_OK;
+    }
+    while ( (ES_FRESH_REC_BLOCKS > b) && !s_record_end )
+    {
+        if ( block_exchange() != KODE_OK )
+        {
+            return KODE_IO_ERROR;
+        }
+        ++b;
+    }
+    if ( ES_FRESH_REC_BLOCKS == b )
+    {
+        s_rx_fresh = false;
+    }
+    return KODE_OK;
+}
+
+/**
  * @brief Read up to @p req->frames mono frames into @p req->buf.
  *
- * The first blocks are kept, not discarded: unlike a window, a recording is
- * whatever the microphone heard and trimming its start would be a decision
- * this layer has no business making.
+ * The first recording after an open throws the microphone's start-up step
+ * away first (skip_fresh_rx()); those blocks are not counted in
+ * @p req->frames. A later recording on the same open keeps every block.
  *
  * @param req The job.
  * @return KODE_OK, KODE_DENIED when closed or @c buf is NULL, KODE_IO_ERROR.
@@ -1453,6 +1712,10 @@ static kode_status_t do_record(const kdrv_es8311_req_t *req)
     }
     (void)memset(&s_result, 0, sizeof(s_result));
     tx_silence();
+    if ( skip_fresh_rx() != KODE_OK )
+    {
+        return KODE_IO_ERROR;
+    }
 
     while ( (done < req->frames) && !s_record_end )
     {
@@ -1472,6 +1735,54 @@ static kode_status_t do_record(const kdrv_es8311_req_t *req)
     }
     s_result.frames = done;
     return KODE_OK;
+}
+
+/**
+ * @brief Put what the microphone hears into the reader's ring until it ends.
+ *
+ * One block per pass, as RECORD reads them. A ring with no room for a whole
+ * block ends the recording: what went in before has no hole, and the reader is
+ * told why it stops there. However it ends, the reader is let go.
+ *
+ * @return KODE_OK when it was ended, KODE_NO_RESOURCES when the ring ran full,
+ *         KODE_DENIED when closed, KODE_IO_ERROR when refused.
+ */
+static kode_status_t do_mic(void)
+{
+    uint32_t      moved = 0U;
+    kode_status_t rc    = KODE_DENIED;
+
+    (void)memset(&s_result, 0, sizeof(s_result));
+    if ( s_open )
+    {
+        tx_silence();
+        rc = skip_fresh_rx();
+    }
+    while ( (KODE_OK == rc) && !s_record_end )
+    {
+        rc = block_exchange();
+        if ( KODE_OK == rc )
+        {
+            size_t put;
+
+            rx_left();
+            put    = kring_put(&s_mic, s_mono, (size_t)KTONE_BLOCK_FRAMES, 1U);
+            moved += (uint32_t)put;
+            if ( (size_t)KTONE_BLOCK_FRAMES > put )
+            {
+                rc = KODE_NO_RESOURCES;
+            }
+            khal_sem_signal(s_mic_data);
+        }
+    }
+    s_result.frames = moved;
+    if ( KODE_OK != rc )
+    {
+        s_mic_why = rc;
+    }
+    s_mic_on = false;
+    khal_sem_signal(s_mic_data);
+    return rc;
 }
 
 /**
@@ -1584,6 +1895,9 @@ kode_status_t kdrv_es8311_run(const kdrv_es8311_req_t *req)
             break;
         case KDRV_ES8311_JOB_STREAM:
             rc = do_stream();
+            break;
+        case KDRV_ES8311_JOB_MIC:
+            rc = do_mic();
             break;
         default:
             KLOG_E(TAG, "job %d is not one of ours", (int)req->type);

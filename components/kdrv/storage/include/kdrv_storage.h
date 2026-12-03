@@ -52,10 +52,8 @@ void kdrv_storage_unmount(kdrv_medium_t m);
  *
  * For an app's rest. A card that was mounted is forgotten as tried, so the
  * next kdrv_storage_probe() powers and mounts it again; a slot that had no
- * card stays as it was, and is not probed again. Blocks for
- * KDRV_SD_POWER_OFF_MS after the supply goes, the least a supply cycle keeps
- * the card off, so no mount can follow sooner: a worker's call, not an
- * Active Object's.
+ * card stays as it was, and is not probed again. An unmount writes to the
+ * card: a worker's call, not an Active Object's.
  *
  * @return KODE_OK, or KODE_ERROR when the supply would not switch.
  */
@@ -86,6 +84,12 @@ void kdrv_storage_dump(kdrv_medium_t m);
  * and "/storage/..." - mapped onto whichever volume they actually name.
  * kdrv_storage_stat() is the first path function; every one that follows it
  * shares the same mapping, so this is the contract they all read against.
+ *
+ * A malformed path, refused with KODE_DENIED by every function here before
+ * anything is touched, is one that is not absolute, has an empty component,
+ * a "." or a "..", ends in a separator (the root aside), or holds a name FAT
+ * will not take: a control character, DEL or one of " * : < > ? | \ in it,
+ * or nothing but dots and spaces.
  */
 
 /**
@@ -127,6 +131,17 @@ kode_status_t kdrv_storage_stat(const char *path, kdrv_stat_t *out);
  *         a path naming no volume at all.
  */
 kdrv_medium_t kdrv_storage_medium_of(const char *vpath);
+
+/**
+ * @brief Whether @p vpath has the shape every path function here takes.
+ *
+ * The same check that refuses a malformed path with KODE_DENIED, for a caller
+ * that tells a bad path from a busy volume before it asks.
+ *
+ * @param vpath Absolute virtual path; NULL is malformed.
+ * @return true when @p vpath is not malformed in the sense above.
+ */
+bool kdrv_storage_path_valid(const char *vpath);
 
 /* ---- Listing -------------------------------------------------------------
  * A callback rather than a returned table: the caller is an Active Object
@@ -361,23 +376,33 @@ kode_status_t kdrv_storage_open(const char *name, uint32_t *size,
  * somewhere else.
  *
  * @param path Absolute, normalised, virtual: "/sdcard/..." or "/storage/...".
- * @param size Out: the file's size in bytes. Required.
+ * @param size Out: the file's size in bytes, any up to FAT32's 4 GiB - 1.
+ *             Required.
  * @return KODE_OK; KODE_DENIED for a bad path, a file already open for
  *         READING, or a file that is there and zero length; KODE_ERROR when
- *         the file is not there or its volume will not mount.
+ *         the file is not there, cannot be sized, or its volume will not
+ *         mount.
  */
 kode_status_t kdrv_storage_open_path(const char *path, uint32_t *size);
 
 /**
  * @brief Read the next chunk of the open file.
- * @param[out] got  Bytes actually read; 0 means end of file.
+ *
+ * Reads until @p max bytes, the end of the file, or a failure.
+ *
+ * @param buf       Where the bytes go: @p max bytes of room.
+ * @param max       The most bytes to read.
+ * @param[out] got  Bytes read: fewer than @p max only at the end of the file,
+ *                  0 there; 0 on failure.
+ * @return KODE_OK; KODE_DENIED with no file open or a NULL argument;
+ *         KODE_ERROR when a read fails, even after some bytes arrived.
  */
 kode_status_t kdrv_storage_read(void *buf, size_t max, size_t *got);
 
 /**
  * @brief Move the reader kdrv_storage_open_path() opened.
- * @param offset Byte the next read starts at; past the end is legal and the
- *               next read gets 0 bytes.
+ * @param offset Byte the next read starts at, any up to 4 GiB - 1; past the
+ *               end is legal and the next read gets 0 bytes.
  * @return KODE_OK; KODE_ERROR with no reader open or when the seek fails.
  */
 kode_status_t kdrv_storage_seek(uint32_t offset);
@@ -432,6 +457,18 @@ kode_status_t kdrv_storage_create(const char *name, kdrv_medium_t first,
  *         refused the open.
  */
 kode_status_t kdrv_storage_create_path(const char *path, bool append);
+
+/**
+ * @brief Open exactly @p path, which is there, to write over its start. No fallback.
+ *
+ * What the write that follows does not reach stays as it was: the file is
+ * neither emptied nor added to. kdrv_storage_discard() leaves it in place, as
+ * after an append.
+ *
+ * @param path Absolute, normalised, virtual.
+ * @return As kdrv_storage_create_path(); KODE_ERROR too when there is no such file.
+ */
+kode_status_t kdrv_storage_over_path(const char *path);
 
 /** @brief Append @p len bytes to the file kdrv_storage_create() opened. */
 kode_status_t kdrv_storage_write(const void *buf, size_t len);

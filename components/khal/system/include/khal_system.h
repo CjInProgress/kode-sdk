@@ -20,6 +20,16 @@ extern "C" {
 void khal_restart(void) __attribute__((noreturn));
 
 /**
+ * @brief Reset the chip by its RTC watchdog. Does not return.
+ *
+ * The reset an app's sticky boot request does not outlive (kapps_fmt.h), where
+ * khal_restart() starts the same app again. About KHAL_RESTART_HARD_MS.
+ */
+void khal_restart_hard(void) __attribute__((noreturn));
+
+#define KHAL_RESTART_HARD_MS 100U  /**< Until the watchdog fires: the last log line leaves first. */
+
+/**
  * @brief Stop the chip through the panic handler, leaving a core dump.
  * @param why One line, into the panic log and the core dump.
  */
@@ -87,6 +97,9 @@ void khal_heap_watch(void);
 uint32_t khal_heap_alloc_failures(void);
 
 #define KHAL_TASK_NAME_LEN  16U   /**< Bytes of a task name, NUL included. */
+#define KHAL_TASK_LIST_SPARE 4U   /**< Entries a task snapshot keeps beyond the tasks counted before
+                                   *   it, for tasks started in between: with less room than the
+                                   *   tasks running, the scheduler fills none. */
 
 /** @brief One live task, as the scheduler knows it. */
 typedef struct {
@@ -97,11 +110,19 @@ typedef struct {
 
 /**
  * @brief Snapshot the tasks the scheduler runs.
+ *
+ * The snapshot is taken in PSRAM, room for the tasks running plus
+ * KHAL_TASK_LIST_SPARE, and freed before this returns. It measures every
+ * task's stack with interrupts off on the calling core, so it is for a
+ * listing someone asked for, not for a loop.
+ *
  * @param out   Filled with at most @p max entries, in no particular order.
+ *              NULL with @p max 0 asks for @p total alone, to size @p out.
  * @param max   Room in @p out.
  * @param total If not NULL, receives how many tasks the scheduler runs;
  *              0 when the scheduler was not built to be asked.
- * @return How many entries were written to @p out.
+ * @return How many entries were written to @p out; 0 also when PSRAM could
+ *         not hold the snapshot.
  */
 size_t khal_task_list(khal_task_info_t *out, size_t max, size_t *total);
 
@@ -129,6 +150,23 @@ const char *khal_task_name(void);
  * @return true when it is; false on the host unless a test says otherwise.
  */
 bool khal_task_stack_in_psram(void);
+
+/**
+ * @brief Whether the caller runs in an interrupt. Safe from an ISR.
+ * @return true inside an ISR; false in a task, and on the host unless a test says otherwise.
+ */
+bool khal_in_isr(void);
+
+/**
+ * @brief Whether the scheduler has started. Safe from an ISR.
+ *
+ * Before it starts there is no task: ESP-IDF runs C++ constructors, a
+ * global's initialiser among them, before it creates the main task.
+ *
+ * @return true once the scheduler runs, suspended or not; false before it
+ *         starts; true on the host unless a test says otherwise.
+ */
+bool khal_scheduler_started(void);
 
 /** @brief What a task started by khal_task_start() runs; it may return, and the task then ends. */
 typedef void (*khal_task_fn_t)(void *arg);

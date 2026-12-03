@@ -29,8 +29,8 @@ extern "C" {
 /**
  * @brief Open the I2C bus on @p ctrl, its data on @p sda_gpio and its clock on @p scl_gpio.
  * @param ctrl     The controller kode_sys_exp_ctrl() handed out, in IDF's numbering (I2C1 is 1).
- * @param sda_gpio The GPIO behind the data position.
- * @param scl_gpio The GPIO behind the clock position.
+ * @param sda_gpio The GPIO behind the data pin.
+ * @param scl_gpio The GPIO behind the clock pin.
  * @param hz       The clock, in Hz; the caller has judged it.
  * @return KODE_OK. KODE_DENIED while a bus is open, for the board's own
  *         controller or one the chip does not have, or a zero @p hz.
@@ -61,13 +61,11 @@ kode_status_t kdrv_exp_i2c_xfer(uint8_t addr, const uint8_t *out, size_t out_len
 /**
  * @brief Whether a device answers at @p addr.
  *
- * An address counts only when it answers two probes running: after a NACK,
- * IDF's driver can take the late completion of the transfer before for this
- * one's (espressif/esp-idf#13547). Each probe waits KDRV_EXP_I2C_PROBE_MS.
+ * Asked at the bus's own clock; waits KDRV_EXP_I2C_PROBE_MS for the answer.
  * @param addr The 7-bit address.
  * @return KODE_OK when a device answered. KODE_IO_ERROR when none did.
- *         KODE_TIMEOUT when the bus timed out (SDA or SCL held low, no
- *         pull-ups): a probe, unlike a transfer, tells the two apart.
+ *         KODE_TIMEOUT when SDA or SCL reads low after asking (held low, or
+ *         no pull-ups): a probe, unlike a transfer, tells the two apart.
  *         KODE_DENIED with no bus open or an address over KDRV_EXP_I2C_ADDR_MAX.
  *         KODE_ERROR otherwise.
  */
@@ -83,10 +81,10 @@ kode_status_t kdrv_exp_i2c_close(void);
 /**
  * @brief Open the SPI bus on @p host with one device on @p cs.
  * @param host The host kode_sys_exp_ctrl() handed out, in IDF's numbering (SPI3 is 2).
- * @param sck  The GPIO behind the clock position.
- * @param mosi The GPIO behind the data-out position.
- * @param miso The GPIO behind the data-in position.
- * @param cs   The GPIO behind the chip-select position, low while a transfer runs.
+ * @param sck  The GPIO behind the clock pin.
+ * @param mosi The GPIO behind the data-out pin.
+ * @param miso The GPIO behind the data-in pin.
+ * @param cs   The GPIO behind the chip-select pin, low while a transfer runs.
  * @param hz   The clock, in Hz, KDRV_EXP_SPI_HZ_MIN or more; the caller has
  *             judged the top. From KDRV_EXP_SPI_HZ_MIN up the bus runs at
  *             the nearest clock the controller's dividers make. Below it IDF
@@ -135,8 +133,8 @@ kode_status_t kdrv_exp_spi_close(void);
  * FIFO is full; with it set, IDF takes the ring and the driver's state from
  * internal RAM instead of the default heap.
  * @param port The UART kode_sys_exp_ctrl() handed out, in IDF's numbering.
- * @param tx   The GPIO behind the transmit position.
- * @param rx   The GPIO behind the receive position.
+ * @param tx   The GPIO behind the transmit pin.
+ * @param rx   The GPIO behind the receive pin.
  * @param baud The rate; the caller has judged it.
  * @return KODE_OK. KODE_DENIED while a UART is open, for a port the chip does
  *         not have or the console's, or a zero @p baud. KODE_ERROR when IDF's

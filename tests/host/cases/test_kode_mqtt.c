@@ -78,6 +78,9 @@ static char          s_seam_text[KODE_MQTT_PAYLOAD_MAX + 1U];  /**< The last mes
 static uint16_t      s_seam_len_sent;        /**< Its length.                               */
 static uint32_t      s_seam_ensures;         /**< Times the layer's Active Object was asked for. */
 static bool          s_seam_ensure_ok;       /**< What that answers.                        */
+static uint8_t       s_seam_wifi_state;      /**< What the Wi-Fi status says: a KODE_SYS_WIFI_STATE_x. */
+static uint32_t      s_seam_online_after;    /**< Looks AO_Net answers offline before it is online. */
+static uint32_t      s_seam_online_looks;    /**< Looks at AO_Net's online note so far.     */
 
 static kode_status_t seam_status(kode_sys_mqtt_status_t *out);
 static kode_status_t seam_up(const char *uri, const char *user, const char *pass);
@@ -86,6 +89,8 @@ static kode_status_t seam_pub(const char *topic, const void *data, uint16_t len)
 static kode_status_t seam_sub(const char *topic);
 static kode_status_t seam_unsub(const char *topic);
 static bool          seam_ensure(void);
+static kode_status_t seam_wifi_status(kode_sys_wifi_status_t *out);
+static bool          seam_net_online(void);
 bool seam_mqtt_connect(const char *uri);
 bool seam_mqtt_publish(const char *topic, const char *text);
 bool seam_mqtt_subscribe(const char *topic);
@@ -100,6 +105,8 @@ bool seam_mqtt_disconnect(void);
 #define kode_sys_mqtt_subscribe  seam_sub
 #define kode_sys_mqtt_unsubscribe seam_unsub
 #define kode_standard_ao_ensure    seam_ensure
+#define kode_sys_wifi_status     seam_wifi_status
+#define kode_sys_net_online      seam_net_online
 #define kode_mqtt_connect        seam_mqtt_connect
 #define kode_mqtt_publish        seam_mqtt_publish
 #define kode_mqtt_subscribe      seam_mqtt_subscribe
@@ -114,6 +121,8 @@ bool seam_mqtt_disconnect(void);
 #undef kode_sys_mqtt_subscribe
 #undef kode_sys_mqtt_unsubscribe
 #undef kode_standard_ao_ensure
+#undef kode_sys_wifi_status
+#undef kode_sys_net_online
 #undef kode_mqtt_connect
 #undef kode_mqtt_publish
 #undef kode_mqtt_subscribe
@@ -186,6 +195,19 @@ static kode_status_t seam_unsub(const char *topic)
     return s_seam_door_rc;
 }
 
+static kode_status_t seam_wifi_status(kode_sys_wifi_status_t *out)
+{
+    (void)memset(out, 0, sizeof(*out));
+    out->state = s_seam_wifi_state;
+    return KODE_OK;
+}
+
+static bool seam_net_online(void)
+{
+    s_seam_online_looks++;
+    return s_seam_online_looks > s_seam_online_after;
+}
+
 static bool seam_ensure(void)
 {
     s_seam_ensures++;
@@ -216,6 +238,9 @@ static void seam_script(const seam_step_t *steps, uint32_t n, kode_status_t stat
     s_seam_unsubs     = 0U;
     s_seam_ensures    = 0U;
     s_seam_ensure_ok  = true;
+    s_seam_wifi_state   = KODE_SYS_WIFI_STATE_IDLE;
+    s_seam_online_after = 0U;
+    s_seam_online_looks = 0U;
     s_seam_len_sent   = 0U;
     s_seam_topic[0]   = '\0';
     s_seam_text[0]    = '\0';
@@ -313,6 +338,62 @@ TEST_CASE("connect says there is no network when AO_Net answers so", "[kode_mqtt
     TEST_ASSERT_FALSE(seam_mqtt_connect(URI_A));
     TEST_ASSERT_EQUAL_STRING(NO_NET_TEXT, kode_error());
     TEST_ASSERT_LESS_OR_EQUAL_UINT32(KODE_RETRY_STEP_MS, kode_sys_time_ms());
+}
+
+/** @brief Looks AO_Net answers offline in the waiting case: a join's last steps. */
+#define OFFLINE_LOOKS 4U
+
+TEST_CASE("connect waits for AO_Net to take in the address the board holds, then asks once", "[kode_mqtt]")
+{
+    static const seam_step_t script[] = {
+        { KDRV_MQTT_DOWN, KDRV_MQTT_ERR_NONE, 0U, "", false },
+        { KDRV_MQTT_DOWN, KDRV_MQTT_ERR_NONE, 0U, "", false },
+        { KDRV_MQTT_UP, KDRV_MQTT_ERR_NONE, 1U, URI_A, false },
+    };
+
+    fresh();
+    seam_script(script, 3U, KODE_OK, KODE_OK);
+    s_seam_wifi_state   = KODE_SYS_WIFI_STATE_GOT_IP;
+    s_seam_online_after = OFFLINE_LOOKS;
+    TEST_ASSERT_TRUE(seam_mqtt_connect(URI_A));
+    TEST_ASSERT_EQUAL_UINT32(1U, s_seam_ups);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(OFFLINE_LOOKS * KODE_RETRY_STEP_MS, kode_sys_time_ms());
+}
+
+TEST_CASE("connect does not wait for AO_Net when the board holds no address", "[kode_mqtt]")
+{
+    static const seam_step_t script[] = {
+        { KDRV_MQTT_DOWN, KDRV_MQTT_ERR_NONE, 0U, "", false },
+        { KDRV_MQTT_DOWN, KDRV_MQTT_ERR_NONE, 0U, "", false },
+        { KDRV_MQTT_DOWN, KDRV_MQTT_ERR_NO_NET, 1U, "", false },
+    };
+
+    fresh();
+    seam_script(script, 3U, KODE_OK, KODE_OK);
+    s_seam_online_after = UINT32_MAX;
+    TEST_ASSERT_FALSE(seam_mqtt_connect(URI_A));
+    TEST_ASSERT_EQUAL_STRING(NO_NET_TEXT, kode_error());
+    TEST_ASSERT_EQUAL_UINT32(1U, s_seam_ups);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT32(KODE_RETRY_STEP_MS, kode_sys_time_ms());
+}
+
+TEST_CASE("connect asks once, after its bound, when AO_Net never takes the address in", "[kode_mqtt]")
+{
+    static const seam_step_t script[] = {
+        { KDRV_MQTT_DOWN, KDRV_MQTT_ERR_NONE, 0U, "", false },
+        { KDRV_MQTT_DOWN, KDRV_MQTT_ERR_NONE, 0U, "", false },
+        { KDRV_MQTT_DOWN, KDRV_MQTT_ERR_NO_NET, 1U, "", false },
+    };
+
+    fresh();
+    seam_script(script, 3U, KODE_OK, KODE_OK);
+    s_seam_wifi_state   = KODE_SYS_WIFI_STATE_GOT_IP;
+    s_seam_online_after = UINT32_MAX;
+    TEST_ASSERT_FALSE(seam_mqtt_connect(URI_A));
+    TEST_ASSERT_EQUAL_STRING(NO_NET_TEXT, kode_error());
+    TEST_ASSERT_EQUAL_UINT32(1U, s_seam_ups);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(MQTT_NET_MS, kode_sys_time_ms());
+    TEST_ASSERT_LESS_THAN_UINT32(KODE_MQTT_WAIT_MS, kode_sys_time_ms());
 }
 
 TEST_CASE("connect names the broker that refused", "[kode_mqtt]")

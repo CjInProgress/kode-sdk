@@ -44,16 +44,6 @@ static const kdrv_es8311_info_t ON_BOARD = {
     .mute    = true,
 };
 
-/** @brief The caller's output buffer, which the stand-in must NOT be handed. */
-static const int16_t *s_out;
-
-/** @brief How many frames the recording stand-in says arrived. */
-#define RECORDED  480U
-
-#define ASKED 960U         /**< Frames the recording stand-in is asked for.   */
-#define PATTERN_STEP 31U   /**< The pattern it brings back is f * step + offset. */
-#define PATTERN_OFFSET 7U  /**< Its offset.                                   */
-
 /** @brief Fail the case if a hook saw something wrong. */
 static void hook_verdict(void)
 {
@@ -102,52 +92,6 @@ static void answer_info(void)
         else
         {
             *(kdrv_es8311_info_t *)q->out = ON_BOARD;
-        }
-        if ( NULL != q->ack )
-        {
-            *q->ack = q->gen;
-        }
-        khal_sem_signal(q->done);
-        QF_gc(e);
-    }
-}
-
-/** @brief AO_Audio recording RECORDED frames of a known pattern, by hand. */
-static void answer_record(void)
-{
-    const QEvt * const e = take(AUDIO_REC_REQ_SIG);
-
-    if ( NULL != e )
-    {
-        AudioBufEvt const * const q = (AudioBufEvt const *)e;
-        uint32_t f;
-
-        if ( NULL == q->buf )
-        {
-            s_hook_fault = "AO_Audio was handed nowhere to record into";
-        }
-        else if ( q->buf == s_out )
-        {
-            s_hook_fault = "AO_Audio was handed the caller's own buffer";
-        }
-        else if ( RECORDED > q->frames )
-        {
-            s_hook_fault = "AO_Audio was asked for fewer frames than it gives";
-        }
-        else
-        {
-            for ( f = 0U; RECORDED > f; ++f )
-            {
-                q->buf[f] = (int16_t)((f * PATTERN_STEP) + PATTERN_OFFSET);
-            }
-        }
-        if ( NULL != q->got )
-        {
-            *q->got = RECORDED;
-        }
-        if ( NULL != q->rc )
-        {
-            *q->rc = (uint32_t)KODE_OK;
         }
         if ( NULL != q->ack )
         {
@@ -484,90 +428,69 @@ TEST_CASE("a close that is draining still holds the audio path", "[kode_audio]")
         "and it posted nothing");
 }
 
-/* The mirror image, which the audit did not name but which is the same fault:
- * AO_Audio is free the moment a recording ends and runs above the calling
- * task, so a copy OUT of the driver's buffer could come after a recording to a
- * file had already been written into it. The recording lands in the facade's
- * buffer instead, and CMock again says the driver's was never reached. */
-TEST_CASE("kode_block_audio_record_samples fills a buffer the facade owns and copies out only what arrived",
-          "[kode_audio]")
+/* ---- The microphone's reader -----------------------------------------------
+ *
+ * Its recording has a number, which AO_Audio answers the open with, and every
+ * call after it names that number. The claim is the reader's while its
+ * recording runs; one that ended keeps what the ring holds and gives the claim
+ * to whoever asks for it.
+ */
+
+/** @brief What the reader's stand-in answers. */
+static kode_status_t s_mic_rc;
+
+/** @brief The number of the recording the driver runs; 0 for none. */
+static uint32_t s_mic_now;
+
+/** @brief The number the driver gave the recording it opened last. */
+static uint32_t s_mic_serial;
+
+/** @brief The driver saying whether a recording runs. */
+static bool say_mic_on(uint32_t id, int ncalls)
 {
-    static int16_t out[ASKED];
-    size_t         n = 0U;
-    uint32_t       f;
-
-    audio_fresh();
-    for ( f = 0U; ASKED > f; ++f )
-    {
-        out[f] = (int16_t)0x5A5A;
-    }
-    s_out = out;
-
-    /* 20 ms at 48 kHz is 960 frames; the stand-in delivers half of them. */
-    fake_sem_wait_hook(&answer_record);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_audio_record_samples(out, ASKED, &n, 20U));
-    hook_verdict();
-
-    TEST_ASSERT_EQUAL_UINT(RECORDED, n);
-    for ( f = 0U; RECORDED > f; ++f )
-    {
-        TEST_ASSERT_EQUAL_INT16((int16_t)((f * PATTERN_STEP) + PATTERN_OFFSET), out[f]);
-    }
-    TEST_ASSERT_EQUAL_INT16_MESSAGE((int16_t)0x5A5A, out[RECORDED],
-                                    "only what arrived is copied out");
+    (void)ncalls;
+    return (0U != id) && (s_mic_now == id);
 }
 
-TEST_CASE("an owner that never answers a recording writes nothing into the caller's buffer",
-          "[kode_audio]")
+/** @brief AO_Audio answering the reader's open or close with s_mic_rc, by hand. */
+static void answer_mic(void)
 {
-    static int16_t out[96];
-    size_t         n = 7U;
-    uint32_t       f;
+    const QEvt *e = NULL;
 
-    audio_fresh();
-    for ( f = 0U; 96U > f; ++f )
+    if ( xQueueReceive(AO_Audio->eQueue, &e, 0U) != pdTRUE )
     {
-        out[f] = (int16_t)0x5A5A;
+        s_hook_fault = "the call posted nothing to AO_Audio";
     }
-
-    fake_sem_wait_hook(NULL);
-    TEST_ASSERT_EQUAL_INT(KODE_TIMEOUT, kode_block_audio_record_samples(out, 96U, &n, 2U));
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(7U, n, "a timeout reports no count");
-    for ( f = 0U; 96U > f; ++f )
+    else if ( ((QSignal)AUDIO_MIC_OPEN_REQ_SIG != e->sig)
+              && ((QSignal)AUDIO_MIC_CLOSE_REQ_SIG != e->sig) )
     {
-        TEST_ASSERT_EQUAL_INT16((int16_t)0x5A5A, out[f]);
+        s_hook_fault = "the call posted something that is not the reader's";
+        QF_gc(e);
     }
-
-    /* The abandoned request still sits in AO_Audio's queue; the claim does
-     * not, so the next case's proof gets straight in. */
-    drain();
-}
-
-/** @brief How long the stand-in says the file came out, header included. */
-#define FILE_BYTES  96044U
-
-/** @brief A path, for calls that only need one to post. */
-#define FILE_PATH   "/storage/mic.wav"
-
-/** @brief Where the last file request asked AO_Audio to put the length. */
-static uint32_t *s_lent_bytes;
-
-/** @brief AO_Audio's file_done() for a recording written out, by hand. */
-static void answer_record_file(void)
-{
-    const QEvt * const e = take(AUDIO_REC_FILE_REQ_SIG);
-
-    if ( NULL != e )
+    else
     {
-        AudioFileReqEvt const * const q = (AudioFileReqEvt const *)e;
-        s_lent_bytes = q->bytes;
-        if ( NULL != q->bytes )
+        AudioBufEvt const * const q = (AudioBufEvt const *)e;
+
+        if ( (QSignal)AUDIO_MIC_CLOSE_REQ_SIG == e->sig )
         {
-            *q->bytes = FILE_BYTES;
+            s_mic_now = 0U;
+        }
+        else if ( KODE_OK == s_mic_rc )
+        {
+            s_mic_serial += 1U;
+            s_mic_now     = s_mic_serial;
+            if ( NULL != q->got )
+            {
+                *q->got = s_mic_serial;
+            }
+        }
+        else
+        {
+            /* Refused: no recording has a number. */
         }
         if ( NULL != q->rc )
         {
-            *q->rc = (uint32_t)KODE_OK;
+            *q->rc = (uint32_t)s_mic_rc;
         }
         if ( NULL != q->ack )
         {
@@ -578,124 +501,244 @@ static void answer_record_file(void)
     }
 }
 
-/**
- * @brief Make the same call from a frame a kilobyte deeper.
- *
- * A length lent from the waiting call's own locals moves with the depth it is
- * called at; one the facade owns stays where it is. Not inlined, so the depth
- * is real.
- *
- * @return Where AO_Audio was told to put the length.
- */
-static uint32_t *lent_from_deeper_frame(void) __attribute__((noinline));
-static uint32_t *lent_from_deeper_frame(void)
+/** @brief A reader opened through the facade, with AO_Audio saying yes. @return Its number. */
+static uint32_t mic_opened(void)
 {
-    volatile uint8_t ballast[1024];
-    uint32_t         bytes = 0U;
+    uint32_t id = 0U;
 
-    ballast[0] = 1U;
-    ballast[sizeof(ballast) - 1U] = ballast[0];
-    fake_sem_wait_hook(&answer_record_file);
-    (void)kode_block_audio_record_file(FILE_PATH, 20U, &bytes);
-    return s_lent_bytes;
+    kdrv_es8311_mic_on_StubWithCallback(&say_mic_on);
+    s_mic_rc = KODE_OK;
+    fake_sem_wait_hook(&answer_mic);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_audio_mic_open(&id));
+    hook_verdict();
+    TEST_ASSERT_EQUAL_UINT32(s_mic_serial, id);
+    return id;
 }
 
-TEST_CASE("kode_block_audio_record_file reports the file's length once the answer arrives",
-          "[kode_audio]")
+/** @brief Close it, with AO_Audio answering @p rc. */
+static kode_status_t mic_closed(uint32_t id, kode_status_t rc)
 {
-    uint32_t bytes = 0U;
-
-    audio_fresh();
-    fake_sem_wait_hook(&answer_record_file);
-    TEST_ASSERT_EQUAL_INT(KODE_OK,
-                          kode_block_audio_record_file(FILE_PATH, 20U, &bytes));
-    hook_verdict();
-    TEST_ASSERT_EQUAL_UINT32(FILE_BYTES, bytes);
+    s_mic_rc = rc;
+    fake_sem_wait_hook(&answer_mic);
+    return kode_block_audio_mic_close(id);
 }
 
-/* The review's finding. AO_Audio writes the length in file_done(), after
- * AO_Storage has written the file out - on the internal partition longer
- * than the call waits for a long recording. So the call can have returned
- * and its frame be reused when the answer lands, and the length must be
- * lent from memory the facade owns. */
-TEST_CASE("a late record-file answer lands in the facade's own storage, never in a returned frame",
+TEST_CASE("the reader's open answers with its recording's number, and holds the audio path",
           "[kode_audio]")
 {
-    uint32_t  bytes = 0U;
-    uint32_t *shallow;
-    uint32_t *deep;
+    uint32_t id;
+    uint32_t second = 99U;
 
     audio_fresh();
-    fake_sem_wait_hook(&answer_record_file);
-    TEST_ASSERT_EQUAL_INT(KODE_OK,
-                          kode_block_audio_record_file(FILE_PATH, 20U, &bytes));
-    hook_verdict();
-    shallow = s_lent_bytes;
-    deep    = lent_from_deeper_frame();
-    hook_verdict();
+    id = mic_opened();
+    TEST_ASSERT_TRUE(kode_block_audio_mic_is_open(id));
 
-    TEST_ASSERT_NOT_NULL_MESSAGE(shallow, "AO_Audio was lent nowhere to answer");
-    TEST_ASSERT_TRUE_MESSAGE(shallow != &bytes,
-                             "AO_Audio was lent the caller's own count");
-    TEST_ASSERT_EQUAL_PTR_MESSAGE(shallow, deep,
-        "the lent length moved with the caller's stack: it is a local of the "
-        "waiting call, and a late answer writes into a frame that has returned");
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_block_audio_mic_open(&second));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, second, "a refused open has no number");
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED,
+        kode_block_audio_stream_open(KODE_SYS_AUDIO_RATE_HZ, KODE_SYS_AUDIO_CHANNELS_MONO));
+    TEST_ASSERT_EQUAL_UINT(0U, (unsigned)uxQueueMessagesWaiting(AO_Audio->eQueue));
 
-    /* And late for real: the wait runs out, then AO_Audio answers. */
-    bytes = 0x5A5A5A5AU;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, mic_closed(id, KODE_OK));
+    hook_verdict();
+    TEST_ASSERT_FALSE(kode_block_audio_mic_is_open(id));
+}
+
+TEST_CASE("a refused reader gives the audio path back", "[kode_audio]")
+{
+    uint32_t id = 99U;
+
+    audio_fresh();
+    s_mic_rc = KODE_NO_RESOURCES;
+    fake_sem_wait_hook(&answer_mic);
+    TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, kode_block_audio_mic_open(&id));
+    hook_verdict();
+    TEST_ASSERT_EQUAL_UINT32(0U, id);
+
+    id = mic_opened();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, mic_closed(id, KODE_OK));
+    hook_verdict();
+}
+
+TEST_CASE("a reader opened for nobody is refused and posts nothing", "[kode_audio]")
+{
+    audio_fresh();
+    kdrv_es8311_mic_on_StubWithCallback(&say_mic_on);
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_block_audio_mic_open(NULL));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_block_audio_mic_close(0U));
+    TEST_ASSERT_FALSE(kode_block_audio_mic_is_open(0U));
+    TEST_ASSERT_EQUAL_UINT(0U, (unsigned)uxQueueMessagesWaiting(AO_Audio->eQueue));
+}
+
+/* The open's wait can end before the codec has opened: the recording that
+ * starts afterwards has nobody to read it, so a close is queued behind it. */
+TEST_CASE("an open that gives up leaves a close behind it", "[kode_audio]")
+{
+    uint32_t    id = 99U;
+    const QEvt *e;
+
+    audio_fresh();
     fake_sem_wait_hook(NULL);
-    TEST_ASSERT_EQUAL_INT(KODE_TIMEOUT,
-                          kode_block_audio_record_file(FILE_PATH, 20U, &bytes));
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0x5A5A5A5AU, bytes,
-                                     "a timeout reports no length");
-    answer_record_file();   /* AO_Audio, late */
+    TEST_ASSERT_EQUAL_INT(KODE_TIMEOUT, kode_block_audio_mic_open(&id));
+    TEST_ASSERT_EQUAL_UINT32(0U, id);
+
+    e = take(AUDIO_MIC_OPEN_REQ_SIG);
     hook_verdict();
-    TEST_ASSERT_EQUAL_PTR(shallow, s_lent_bytes);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0x5A5A5A5AU, bytes,
-        "the late answer reached the caller's count");
+    QF_gc(e);
+    e = take(AUDIO_MIC_CLOSE_REQ_SIG);
+    hook_verdict();
+    TEST_ASSERT_NULL(((AudioBufEvt const *)e)->done);
+    QF_gc(e);
+
+    id = mic_opened();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, mic_closed(id, KODE_OK));
+    hook_verdict();
 }
 
-/** @brief How many frames the early-ended recording stand-in brings back. */
-#define PARTIAL  240U
+/** @brief The frames the reader's calls below ask for. */
+#define MIC_ASKED 480U
 
-/**
- * @brief The task that calls kode_sys_audio_record_stop(), then AO_Audio.
- *
- * Runs inside the recording call's wait: the stop is posted while the
- * recording task is blocked on the claim, then AO_Audio answers the recording
- * with the frames it had when the stop arrived.
- */
-static void stop_then_answer_partial(void)
+/** @brief How long they wait, ms. */
+#define MIC_WAIT_MS 250U
+
+TEST_CASE("a read names its recording and hands back what the driver said", "[kode_audio]")
 {
-    const QEvt *rec;
-    const QEvt *stop;
+    static int16_t frames[MIC_ASKED];
+    size_t         got  = 0U;
+    size_t         some = 300U;
+    uint32_t       id;
 
-    kode_sys_audio_record_stop();
+    audio_fresh();
+    id = mic_opened();
 
-    rec  = take(AUDIO_REC_REQ_SIG);
-    stop = take(AUDIO_REC_STOP_REQ_SIG);
-    if ( (NULL != rec) && (NULL != stop) )
-    {
-        AudioBufEvt const * const q = (AudioBufEvt const *)rec;
-        uint32_t f;
+    kdrv_es8311_mic_read_ExpectAndReturn(id, frames, MIC_ASKED, MIC_WAIT_MS, &got, KODE_TIMEOUT);
+    kdrv_es8311_mic_read_ReturnThruPtr_got(&some);
+    TEST_ASSERT_EQUAL_INT(KODE_TIMEOUT,
+        kode_block_audio_mic_read(id, frames, MIC_ASKED, MIC_WAIT_MS, &got));
+    TEST_ASSERT_EQUAL_size_t(300U, got);
 
-        for ( f = 0U; PARTIAL > f; ++f )
-        {
-            q->buf[f] = (int16_t)((f * PATTERN_STEP) + PATTERN_OFFSET);
-        }
-        *q->got = PARTIAL;
-        *q->rc  = (uint32_t)KODE_OK;
-        *q->ack = q->gen;
-        khal_sem_signal(q->done);
-    }
-    if ( NULL != rec )
-    {
-        QF_gc(rec);
-    }
-    if ( NULL != stop )
-    {
-        QF_gc(stop);
-    }
+    TEST_ASSERT_EQUAL_INT(KODE_OK, mic_closed(id, KODE_OK));
+    hook_verdict();
+}
+
+TEST_CASE("a recording that ended gives up the audio path and keeps its frames", "[kode_audio]")
+{
+    static int16_t frames[MIC_ASKED];
+    size_t         got = 0U;
+    uint32_t       id;
+
+    audio_fresh();
+    id = mic_opened();
+
+    s_mic_now = 0U;   /* its ring ran full */
+    TEST_ASSERT_FALSE(kode_block_audio_mic_is_open(id));
+    stream_opened();   /* and another call has the path */
+
+    kdrv_es8311_mic_read_ExpectAndReturn(id, frames, MIC_ASKED, 0U, &got, KODE_OK);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_audio_mic_read(id, frames, MIC_ASKED, 0U, &got));
+
+    /* Its close has nothing to end, and takes nothing from the stream. */
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_audio_mic_close(id));
+    TEST_ASSERT_EQUAL_UINT(0U, (unsigned)uxQueueMessagesWaiting(AO_Audio->eQueue));
+    TEST_ASSERT_TRUE(kode_block_audio_stream_is_open());
+    TEST_ASSERT_EQUAL_INT(KODE_OK, stream_closed(KODE_OK));
+    hook_verdict();
+}
+
+TEST_CASE("the close of a reader whose recording has ended is no failure", "[kode_audio]")
+{
+    uint32_t id;
+
+    audio_fresh();
+    id        = mic_opened();
+    s_mic_now = 0U;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, mic_closed(id, KODE_DENIED));
+    hook_verdict();
+
+    id = mic_opened();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, mic_closed(id, KODE_OK));
+    hook_verdict();
+}
+
+/** @brief Inside the reader's close: another task asks for the path, then AO_Audio answers the close. */
+static void mic_close_raced(void)
+{
+    uint32_t id = 0U;
+
+    s_mic_now   = 0U;   /* ended at the close's word, before the answer */
+    s_nested_rc = kode_block_audio_mic_open(&id);
+    answer_mic();
+}
+
+TEST_CASE("a reader's close holds the audio path until it is answered", "[kode_audio]")
+{
+    uint32_t id;
+
+    audio_fresh();
+    id          = mic_opened();
+    s_mic_rc    = KODE_OK;
+    s_nested_rc = KODE_OK;
+    fake_sem_wait_hook(&mic_close_raced);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_audio_mic_close(id));
+    hook_verdict();
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_DENIED, s_nested_rc,
+        "a call made while the close waits is refused");
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, (unsigned)uxQueueMessagesWaiting(AO_Audio->eQueue),
+        "and it posted nothing");
+}
+
+TEST_CASE("a reader's close that could not be asked for leaves it the audio path, to be closed again", "[kode_audio]")
+{
+    uint32_t id;
+    uint32_t second = 0U;
+
+    audio_fresh();
+    id = mic_opened();
+    TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, mic_closed(id, KODE_NO_RESOURCES));
+    hook_verdict();
+    s_mic_now = id;   /* nothing ended it */
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_block_audio_mic_open(&second));
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, mic_closed(id, KODE_OK));
+    hook_verdict();
+    id = mic_opened();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, mic_closed(id, KODE_OK));
+    hook_verdict();
+}
+
+TEST_CASE("a close AO_Audio never answers gives the audio path back", "[kode_audio]")
+{
+    uint32_t id;
+
+    audio_fresh();
+    id = mic_opened();
+    fake_sem_wait_hook(NULL);
+    TEST_ASSERT_EQUAL_INT(KODE_TIMEOUT, kode_block_audio_mic_close(id));
+    drain();
+    TEST_ASSERT_EQUAL_UINT32(id, s_mic_now);   /* nothing ended it */
+
+    id = mic_opened();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, mic_closed(id, KODE_OK));
+    hook_verdict();
+}
+
+/* One reader's number closes nothing of another's. */
+TEST_CASE("a reader closed late leaves the one that came after it alone", "[kode_audio]")
+{
+    uint32_t first;
+    uint32_t second;
+
+    audio_fresh();
+    first     = mic_opened();
+    s_mic_now = 0U;
+    second    = mic_opened();
+    TEST_ASSERT_NOT_EQUAL_UINT32(first, second);
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_audio_mic_close(first));
+    TEST_ASSERT_EQUAL_UINT(0U, (unsigned)uxQueueMessagesWaiting(AO_Audio->eQueue));
+    TEST_ASSERT_TRUE(kode_block_audio_mic_is_open(second));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, mic_closed(second, KODE_OK));
+    hook_verdict();
 }
 
 /** @brief How many stops a caller looping on the door makes. */
@@ -718,35 +761,6 @@ TEST_CASE("kode_sys_audio_record_stop posts one static event however often it is
     TEST_ASSERT_NOT_NULL(first);
     TEST_ASSERT_EQUAL_UINT8_MESSAGE(0U, first->poolNum_,
                                     "the stop event is not static");
-}
-
-TEST_CASE("a recording ended early by a stop from another task returns OK with the partial count",
-          "[kode_audio]")
-{
-    static int16_t out[ASKED];
-    size_t         n = 0U;
-    uint32_t       f;
-
-    audio_fresh();
-    for ( f = 0U; ASKED > f; ++f )
-    {
-        out[f] = (int16_t)0x5A5A;
-    }
-
-    /* The recording holds the audio claim for the whole wait: a stop that
-     * needed it would be refused here, post nothing, and the stand-in would
-     * find no stop request behind the recording. */
-    fake_sem_wait_hook(&stop_then_answer_partial);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_audio_record_samples(out, ASKED, &n, 20U));
-    hook_verdict();
-
-    TEST_ASSERT_EQUAL_UINT(PARTIAL, n);
-    for ( f = 0U; PARTIAL > f; ++f )
-    {
-        TEST_ASSERT_EQUAL_INT16((int16_t)((f * PATTERN_STEP) + PATTERN_OFFSET), out[f]);
-    }
-    TEST_ASSERT_EQUAL_INT16_MESSAGE((int16_t)0x5A5A, out[PARTIAL],
-                                    "only the frames captured are copied out");
 }
 
 /** @brief Take the one setting request the call posted, and check what it carries. */

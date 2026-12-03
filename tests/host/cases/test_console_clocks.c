@@ -243,6 +243,26 @@ TEST_CASE("time set= puts the clock and time reads it back",
     TEST_ASSERT_TRUE(replied(">ok"));
 }
 
+/* With `time_auto` on a time server owns the clock, and a person's set lasts
+ * until its next answer: the set works, and the log says how long it lasts. */
+TEST_CASE("time set= while a time server sets the clock says the next answer "
+          "replaces it", "[console_clocks]")
+{
+    console_up();
+    fake_time_wall_set(0U);
+    kdrv_clocks_wall_auto_set(true);
+
+    type_line("time set=\"2026-09-03T21:09:44Z\"");
+    TEST_ASSERT_TRUE(replied(">ok"));
+    TEST_ASSERT_TRUE(replied("the network's next answer replaces it"));
+
+    kdrv_clocks_wall_auto_set(false);
+    fake_klog_reset();
+    type_line("time set=\"2026-09-03T21:09:44Z\"");
+    TEST_ASSERT_TRUE(replied(">ok"));
+    TEST_ASSERT_FALSE(replied("the network's next answer replaces it"));
+}
+
 /* A time put back after a power cut is late by however long the board was
  * off. It says so, and says where it came from, until something replaces it. */
 TEST_CASE("time says approx while the clock is a restored one",

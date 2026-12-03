@@ -301,8 +301,8 @@ kode_status_t td_cam_photo_out(td_cam_t *c, uint8_t i);
 /**
  * @brief Encode @p w x @p h of RGB565 at @p src into @p dst. Worker thread.
  *
- * Asked of AO_Display, which owns the JPEG engine (display_jpeg_request()),
- * waiting at most KODE_TEST_DOT_JPEG_MS. In a file of its own,
+ * Asked of AO_Display, which owns the codec (display_jpeg_encode()), with
+ * KODE_TEST_DOT_JPEG_MS to take it. In a file of its own,
  * test_dot_jpeg.c, so the host suite can stand a fake in its place.
  *
  * @param src     The pixels.

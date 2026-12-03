@@ -9,8 +9,10 @@
 
 #include "Mockesp_http_client.h"
 #include "Mockping_sock.h"
+#include "mbedtls/x509.h"
 
 #include "kdrv_net.h"
+#include "khal_time.h"
 #include "host_spies.h"
 #include "time_stub.h"
 
@@ -225,7 +227,7 @@ TEST_CASE("a job type nobody recognises is refused", "[kdrv_net]")
     kdrv_net_req_t req;
 
     (void)memset(&req, 0, sizeof(req));
-    req.type = (kdrv_net_job_t)(KDRV_NET_JOB_MQTT_STOP + 1);
+    req.type = (kdrv_net_job_t)(KDRV_NET_JOB_FEED_CLOSE + 1);
     TEST_ASSERT_EQUAL_INT(KODE_DENIED, kdrv_net_run(&req));
 
     req.type = (kdrv_net_job_t)0x7F;
@@ -297,6 +299,19 @@ static int post_write_checked(esp_http_client_handle_t client, const char *buffe
     return len;
 }
 
+/**
+ * @brief A fresh mocked client for an exchange.
+ *
+ * Every wait of an exchange is given what is left of its budget, so the
+ * client's timeout is set before each one. The cases about the budget expect
+ * those calls one by one; the rest are about other things and let them be.
+ */
+static void exchange_mock_init(void)
+{
+    Mockesp_http_client_Init();
+    esp_http_client_set_timeout_ms_IgnoreAndReturn(ESP_OK);
+}
+
 /* A server that takes the connection and hangs up before a status line: the
  * client reports no headers and a status of -1. That is no answer, and a GET
  * must say so instead of reporting a status nobody sent. */
@@ -307,7 +322,7 @@ TEST_CASE("a GET hung up on before its headers is an error with no status", "[kd
     kdrv_net_http_result_t         res;
     esp_http_client_handle_t const h = (esp_http_client_handle_t)&token;
 
-    Mockesp_http_client_Init();
+    exchange_mock_init();
     esp_http_client_init_ExpectAnyArgsAndReturn(h);
     esp_http_client_open_ExpectAndReturn(h, 0, ESP_OK);
     esp_http_client_fetch_headers_ExpectAndReturn(h, (int64_t)-1);
@@ -341,7 +356,7 @@ TEST_CASE("a POST sends its body as JSON and reads the answer", "[kdrv_net]")
 
     TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_net_http_post_body("{}", 2U));
 
-    Mockesp_http_client_Init();
+    exchange_mock_init();
     esp_http_client_init_ExpectAnyArgsAndReturn(h);
     esp_http_client_set_header_ExpectAndReturn(h, "Content-Type",
                                                "application/json", ESP_OK);
@@ -385,15 +400,15 @@ TEST_CASE("the POST door refuses what it cannot send and never opens a client",
     kdrv_net_http_result_t res;
 
     Mockesp_http_client_Init();
-    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_net_http_post(NULL, "{}", 2U, NULL, buf,
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_net_http_post(NULL, "{}", 2U, NULL, NULL, buf,
                                           sizeof(buf), &res, POST_DOOR_TIMEOUT_MS));
-    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_net_http_post("", "{}", 2U, NULL, buf,
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_net_http_post("", "{}", 2U, NULL, NULL, buf,
                                           sizeof(buf), &res, POST_DOOR_TIMEOUT_MS));
     TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_net_http_post("https://example.invalid/x",
-                                          "{}", 2U, NULL, buf, sizeof(buf), NULL,
+                                          "{}", 2U, NULL, NULL, buf, sizeof(buf), NULL,
                                           POST_DOOR_TIMEOUT_MS));
     TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_net_http_post("https://example.invalid/x",
-                                          NULL, 2U, NULL, buf, sizeof(buf), &res,
+                                          NULL, 2U, NULL, NULL, buf, sizeof(buf), &res,
                                           POST_DOOR_TIMEOUT_MS));
     Mockesp_http_client_Verify();
     Mockesp_http_client_Destroy();
@@ -407,7 +422,7 @@ TEST_CASE("a POST of length 0 sends its headers and no body", "[kdrv_net]")
     kdrv_net_http_result_t         res;
     esp_http_client_handle_t const h = (esp_http_client_handle_t)&token;
 
-    Mockesp_http_client_Init();
+    exchange_mock_init();
     esp_http_client_init_ExpectAnyArgsAndReturn(h);
     esp_http_client_open_ExpectAndReturn(h, 0, ESP_OK);
     esp_http_client_fetch_headers_ExpectAndReturn(h, (int64_t)sizeof(answer) - 1);
@@ -424,10 +439,212 @@ TEST_CASE("a POST of length 0 sends its headers and no body", "[kdrv_net]")
 
     /* A body that is there but 0 bytes long is not written; no write is expected. */
     TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_net_http_post("https://example.invalid/x",
-                                          "left out", 0U, NULL, buf, sizeof(buf),
+                                          "left out", 0U, NULL, NULL, buf, sizeof(buf),
                                           &res, POST_DOOR_TIMEOUT_MS));
     TEST_ASSERT_EQUAL_UINT16(200U, res.status);
     TEST_ASSERT_EQUAL_UINT32(sizeof(answer) - 1U, res.kept);
+
+    Mockesp_http_client_Verify();
+    Mockesp_http_client_Destroy();
+}
+
+/* ---- The exchange's budget ------------------------------------------------- */
+
+/* esp_http_client applies its timeout to each wait on the socket, and a read
+ * that runs out of time after some bytes hands those back as a success. So
+ * the budget is the driver's to keep: every wait is given what is left of it,
+ * and the clock below moves only when the stand-in client waits. */
+
+/** @brief The budget the cases below give an exchange: the worker's 15 s. */
+#define XCHG_BUDGET_MS  15000U
+
+/** @brief What the clock reads when an exchange starts. */
+#define XCHG_T0_MS      1000U
+
+/** @brief The length the stand-in server declares for its body. */
+#define XCHG_BODY_LEN   1000
+
+static uint32_t s_xchg_open_ms;     /**< How long the connect takes. */
+static uint32_t s_xchg_headers_ms;  /**< How long the headers take. */
+static uint32_t s_xchg_read_ms;     /**< How long each read waits. */
+static int      s_xchg_read_bytes;  /**< What each read hands back. */
+static int      s_xchg_reads;       /**< Reads the case allows; one more fails it. */
+
+static esp_http_client_handle_t s_xchg_client;   /**< The client init hands out. */
+
+/** @brief Stands in for init: the client is made with the whole budget. */
+static esp_http_client_handle_t xchg_init(const esp_http_client_config_t *cfg,
+                                          int num_calls)
+{
+    (void)num_calls;
+    TEST_ASSERT_EQUAL_INT((int)XCHG_BUDGET_MS, cfg->timeout_ms);
+    return s_xchg_client;
+}
+
+/** @brief Stands in for the connect: it takes its time and succeeds. */
+static esp_err_t xchg_open(esp_http_client_handle_t client, int write_len,
+                           int num_calls)
+{
+    (void)client; (void)write_len; (void)num_calls;
+    time_stub_advance_ms(s_xchg_open_ms);
+    return ESP_OK;
+}
+
+/** @brief Stands in for the headers: a 200 that declares XCHG_BODY_LEN. */
+static int64_t xchg_headers(esp_http_client_handle_t client, int num_calls)
+{
+    (void)client; (void)num_calls;
+    time_stub_advance_ms(s_xchg_headers_ms);
+    return (int64_t)XCHG_BODY_LEN;
+}
+
+/** @brief Stands in for a read: it waits, then hands back a few bytes. */
+static int xchg_read(esp_http_client_handle_t client, char *buffer, int len,
+                     int num_calls)
+{
+    (void)client;
+    TEST_ASSERT_TRUE_MESSAGE(num_calls < s_xchg_reads,
+        "a read was asked for after the budget ran out");
+    TEST_ASSERT_TRUE(s_xchg_read_bytes <= len);
+    time_stub_advance_ms(s_xchg_read_ms);
+    (void)memset(buffer, 'x', (size_t)s_xchg_read_bytes);
+    return s_xchg_read_bytes;
+}
+
+/** @brief The clock at XCHG_T0_MS, a fresh client, and the log forgotten. */
+static void xchg_start(esp_http_client_handle_t h)
+{
+    time_stub_set_ms(XCHG_T0_MS);
+    log_stub_forget();
+    Mockesp_http_client_Init();
+    s_xchg_client = h;
+    esp_http_client_init_Stub(xchg_init);
+    esp_http_client_open_Stub(xchg_open);
+}
+
+/* The bench's case (kode-sdk#215): the headers and a few bytes came, then the
+ * server said nothing more. The client's read ran out of time with those
+ * bytes and handed them back; a second read used to wait 15 s more. The GET
+ * ends when its 15 s are spent, and no read is asked for after that. */
+TEST_CASE("a GET whose body stops after some bytes ends when its budget is spent",
+          "[kdrv_net]")
+{
+    static int                     token;
+    uint8_t                        buf[64];
+    kdrv_net_http_result_t         res;
+    esp_http_client_handle_t const h = (esp_http_client_handle_t)&token;
+
+    s_xchg_open_ms    = 1000U;
+    s_xchg_headers_ms = 2000U;
+    s_xchg_read_ms    = 12000U;     /* the rest of the budget, waited out */
+    s_xchg_read_bytes = 10;
+    s_xchg_reads      = 1;
+
+    xchg_start(h);
+    esp_http_client_set_timeout_ms_ExpectAndReturn(h, 14000, ESP_OK);
+    esp_http_client_fetch_headers_Stub(xchg_headers);
+    esp_http_client_get_status_code_ExpectAndReturn(h, 200);
+    esp_http_client_set_timeout_ms_ExpectAndReturn(h, 12000, ESP_OK);
+    esp_http_client_read_Stub(xchg_read);
+    esp_http_client_close_ExpectAndReturn(h, ESP_OK);
+    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
+
+    TEST_ASSERT_EQUAL_INT(KODE_TIMEOUT,
+        kdrv_net_http_get("http://example.invalid/slow", NULL, buf, sizeof(buf), &res,
+                          XCHG_BUDGET_MS));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(XCHG_BUDGET_MS, khal_time_ms() - XCHG_T0_MS,
+        "the GET waited past its budget");
+    TEST_ASSERT_EQUAL_UINT16(200U, res.status);
+    TEST_ASSERT_EQUAL_UINT32(10U, res.kept);
+    TEST_ASSERT_TRUE(log_stub_saw("http://example.invalid/slow: the body "
+                                  "outlasted its 15000 ms"));
+
+    Mockesp_http_client_Verify();
+    Mockesp_http_client_Destroy();
+}
+
+/* A body that keeps coming, too slowly to finish: each read is given only
+ * what is left, so the budget holds however many reads it takes. */
+TEST_CASE("a body that comes too slowly gives each read only what is left",
+          "[kdrv_net]")
+{
+    static int                     token;
+    uint8_t                        buf[64];
+    kdrv_net_http_result_t         res;
+    esp_http_client_handle_t const h = (esp_http_client_handle_t)&token;
+
+    s_xchg_open_ms    = 0U;
+    s_xchg_headers_ms = 0U;
+    s_xchg_read_ms    = 5000U;
+    s_xchg_read_bytes = 10;
+    s_xchg_reads      = 3;
+
+    xchg_start(h);
+    esp_http_client_set_timeout_ms_ExpectAndReturn(h, 15000, ESP_OK);
+    esp_http_client_fetch_headers_Stub(xchg_headers);
+    esp_http_client_get_status_code_ExpectAndReturn(h, 200);
+    esp_http_client_set_timeout_ms_ExpectAndReturn(h, 15000, ESP_OK);
+    esp_http_client_set_timeout_ms_ExpectAndReturn(h, 10000, ESP_OK);
+    esp_http_client_set_timeout_ms_ExpectAndReturn(h, 5000, ESP_OK);
+    esp_http_client_read_Stub(xchg_read);
+    esp_http_client_close_ExpectAndReturn(h, ESP_OK);
+    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
+
+    TEST_ASSERT_EQUAL_INT(KODE_TIMEOUT,
+        kdrv_net_http_get("http://example.invalid/drip", NULL, buf, sizeof(buf), &res,
+                          XCHG_BUDGET_MS));
+    TEST_ASSERT_EQUAL_UINT32(XCHG_BUDGET_MS, khal_time_ms() - XCHG_T0_MS);
+    TEST_ASSERT_EQUAL_UINT32(30U, res.kept);
+
+    Mockesp_http_client_Verify();
+    Mockesp_http_client_Destroy();
+}
+
+/* A connect that took the whole budget leaves the headers nothing to wait
+ * with: the request ends there, and the headers are not asked for. */
+TEST_CASE("a GET whose connect spent the budget waits for no headers",
+          "[kdrv_net]")
+{
+    static int                     token;
+    kdrv_net_http_result_t         res;
+    esp_http_client_handle_t const h = (esp_http_client_handle_t)&token;
+
+    s_xchg_open_ms = XCHG_BUDGET_MS;
+
+    xchg_start(h);
+    esp_http_client_get_and_clear_last_tls_error_ExpectAnyArgsAndReturn(ESP_FAIL);
+    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
+
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR,
+        kdrv_net_http_get("http://example.invalid/far", NULL, NULL, 0U, &res,
+                          XCHG_BUDGET_MS));
+    TEST_ASSERT_EQUAL_UINT16(0U, res.status);
+    TEST_ASSERT_TRUE(log_stub_saw("GET http://example.invalid/far: ESP_ERR_TIMEOUT"));
+
+    Mockesp_http_client_Verify();
+    Mockesp_http_client_Destroy();
+}
+
+/* The same for a POST's body: it is not written with no time left to write
+ * it, and the request is one that could not be sent. */
+TEST_CASE("a POST whose connect spent the budget writes no body", "[kdrv_net]")
+{
+    static int                     token;
+    kdrv_net_http_result_t         res;
+    esp_http_client_handle_t const h = (esp_http_client_handle_t)&token;
+
+    s_xchg_open_ms = XCHG_BUDGET_MS;
+
+    xchg_start(h);
+    esp_http_client_set_header_ExpectAndReturn(h, "Content-Type",
+                                               "application/json", ESP_OK);
+    esp_http_client_get_and_clear_last_tls_error_ExpectAnyArgsAndReturn(ESP_FAIL);
+    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
+
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR,
+        kdrv_net_http_post("http://example.invalid/x", "{}", 2U, "application/json",
+                           NULL, NULL, 0U, &res, XCHG_BUDGET_MS));
+    TEST_ASSERT_TRUE(log_stub_saw("POST http://example.invalid/x: ESP_ERR_TIMEOUT"));
 
     Mockesp_http_client_Verify();
     Mockesp_http_client_Destroy();
@@ -440,16 +657,19 @@ TEST_CASE("a POST of length 0 sends its headers and no body", "[kdrv_net]")
  * job. Every case below sets them again, because the bearer is wiped once the
  * job is done. */
 #define PUT_URL        "https://api.example.invalid/kodes/X/shots/up/tok"
-#define PUT_OTHER_URL  "https://api.example.invalid/kodes/Y/shots/up/tok"
 #define PUT_TYPE       "image/jpeg"
 #define PUT_BEARER     "abc"
 #define PUT_BODY_LEN   300U
+
+/* esp_http_client_get_and_clear_last_tls_error() returns the last TLS error
+ * itself, not whether it could be read: after a refused handshake it is never
+ * ESP_OK. A stand-in for ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED. */
+#define TLS_LAST_ERROR ESP_FAIL  /**< The accessor's answer after a refused handshake. */
 
 static kode_status_t           s_rc;          /**< What the last job answered. */
 static int                     s_put_token;
 static uint8_t                 s_put_body[PUT_BODY_LEN];
 static const char              s_put_answer[] = "{\"ok\":true,\"id\":\"x\",\"seq\":1}";
-static esp_http_client_handle_t s_put_h2;
 
 /** What the init stub saw. */
 static struct {
@@ -498,46 +718,24 @@ static void put_expect_answer(esp_http_client_handle_t h, int status)
 }
 
 /** @brief The two headers a PUT sets, every time. */
-static void put_expect_headers_for(esp_http_client_handle_t h,
-                                   const char *authorization)
+static void put_expect_headers(esp_http_client_handle_t h)
 {
     esp_http_client_set_header_ExpectAndReturn(h, "Content-Type", PUT_TYPE, ESP_OK);
     esp_http_client_set_header_ExpectAndReturn(h, "Authorization",
-                                               authorization, ESP_OK);
+                                               "Bearer " PUT_BEARER, ESP_OK);
 }
 
-static void put_expect_headers(esp_http_client_handle_t h)
-{
-    put_expect_headers_for(h, "Bearer " PUT_BEARER);
-}
-
-/** @brief Prepare with @p bearer, run the job. */
-static void put_run_with(const char *url, bool keep, const char *bearer)
+/** @brief Prepare a PUT with the usual bearer, run the job. */
+static void put_run(const char *url)
 {
     kdrv_net_req_t req;
 
     TEST_ASSERT_EQUAL_INT(KODE_OK,
         kdrv_net_http_put_prepare(url, s_put_body, PUT_BODY_LEN, PUT_TYPE,
-                                  bearer));
+                                  PUT_BEARER));
     (void)memset(&req, 0, sizeof(req));
     req.type = KDRV_NET_JOB_HTTP_PUT;
-    req.keep = keep;
 
-    s_rc = kdrv_net_run(&req);
-}
-
-/** @brief Prepare with the usual bearer, run the job. */
-static void put_run(const char *url, bool keep)
-{
-    put_run_with(url, keep, PUT_BEARER);
-}
-
-static void put_close_run(void)
-{
-    kdrv_net_req_t req;
-
-    (void)memset(&req, 0, sizeof(req));
-    req.type = KDRV_NET_JOB_HTTP_CLOSE;
     s_rc = kdrv_net_run(&req);
 }
 
@@ -573,10 +771,12 @@ TEST_CASE("the host of a URL is cut before its path", "[kdrv_net]")
 
 TEST_CASE("put_prepare refuses what it cannot carry", "[kdrv_net]")
 {
+    static uint8_t whole[KDRV_NET_PUT_MAX];   /* a core dump at its largest */
     char     longurl[KDRV_NET_PUT_URL_MAX + 2U];
     uint8_t  b = 0x55U;
 
     TEST_ASSERT_EQUAL_UINT(260U, KDRV_NET_PUT_URL_MAX);
+    TEST_ASSERT_EQUAL_UINT(128U * 1024U, KDRV_NET_PUT_MAX);
 
     (void)memset(longurl, 'a', sizeof(longurl));
     (void)memcpy(longurl, "https://", 8U);
@@ -611,6 +811,11 @@ TEST_CASE("put_prepare refuses what it cannot carry", "[kdrv_net]")
         kdrv_net_http_put_prepare(longurl, &b, 1U, PUT_TYPE, PUT_BEARER));
     TEST_ASSERT_EQUAL_INT(KODE_OK,
         kdrv_net_http_put_prepare(PUT_URL, &b, 1U, PUT_TYPE, PUT_BEARER));
+
+    /* KDRV_NET_PUT_MAX bytes exactly: the largest body is carried whole. */
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+        kdrv_net_http_put_prepare(PUT_URL, whole, KDRV_NET_PUT_MAX, PUT_TYPE,
+                                  PUT_BEARER));
 }
 
 TEST_CASE("the bearer is wiped by the job, so a PUT with none is refused",
@@ -652,7 +857,7 @@ TEST_CASE("a PUT sends the body with its type and the bearer, and follows no "
     (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
     s_init_seen.hand_out = h;
 
-    Mockesp_http_client_Init();
+    exchange_mock_init();
     esp_http_client_init_Stub(put_init_stub);
     put_expect_headers(h);
     esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
@@ -661,7 +866,7 @@ TEST_CASE("a PUT sends the body with its type and the bearer, and follows no "
     esp_http_client_close_ExpectAndReturn(h, ESP_OK);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
 
-    put_run(PUT_URL, false);
+    put_run(PUT_URL);
 
     TEST_ASSERT_EQUAL_UINT(1U, s_init_seen.calls);
     TEST_ASSERT_EQUAL_INT((int)HTTP_METHOD_PUT, s_init_seen.method);
@@ -677,242 +882,6 @@ TEST_CASE("a PUT sends the body with its type and the bearer, and follows no "
     TEST_ASSERT_EQUAL_UINT32(sizeof(s_put_answer) - 1U,
                              kdrv_net_http_body(0U, got, sizeof(got)));
     TEST_ASSERT_EQUAL_MEMORY(s_put_answer, got, sizeof(s_put_answer) - 1U);
-
-    Mockesp_http_client_Verify();
-    Mockesp_http_client_Destroy();
-}
-
-TEST_CASE("a kept PUT leaves the handle open and the next PUT to the same URL "
-          "reuses it", "[kdrv_net]")
-{
-    esp_http_client_handle_t const h = (esp_http_client_handle_t)&s_put_token;
-
-    (void)memset(s_put_body, 0x5A, sizeof(s_put_body));
-    (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
-    s_init_seen.hand_out = h;
-
-    Mockesp_http_client_Init();
-
-    /* First: opened, answered, and NOT closed. */
-    esp_http_client_init_Stub(put_init_stub);
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    esp_http_client_write_Stub(put_write_checked);
-    put_expect_answer(h, 201);
-    esp_http_client_is_persistent_connection_ExpectAndReturn(h, true);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    TEST_ASSERT_EQUAL_UINT(1U, s_init_seen.calls);
-
-    /* Second, same URL: the same handle, no init, no set_url - the headers
-     * are set again, because the bearer may have been renewed in between. */
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h, 201);
-    esp_http_client_is_persistent_connection_ExpectAndReturn(h, true);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, s_init_seen.calls,
-        "a second init means the connection was not reused");
-
-    /* The close job lets go of it, and answers like any HTTP job. */
-    esp_http_client_close_ExpectAndReturn(h, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_close_run();
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    {
-        kdrv_net_http_result_t res;
-        kdrv_net_http_result(&res);
-        TEST_ASSERT_EQUAL_UINT16(0U, res.status);
-    }
-
-    /* And a close with nothing kept touches nothing. */
-    put_close_run();
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-
-    Mockesp_http_client_Verify();
-    Mockesp_http_client_Destroy();
-}
-
-TEST_CASE("a PUT to another URL closes the kept handle first", "[kdrv_net]")
-{
-    esp_http_client_handle_t const h  = (esp_http_client_handle_t)&s_put_token;
-    esp_http_client_handle_t const h2 = (esp_http_client_handle_t)&s_put_h2;
-
-    (void)memset(s_put_body, 0x3C, sizeof(s_put_body));
-    (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
-    s_init_seen.hand_out = h;
-
-    Mockesp_http_client_Init();
-    esp_http_client_init_Stub(put_init_stub);
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    esp_http_client_write_Stub(put_write_checked);
-    put_expect_answer(h, 201);
-    esp_http_client_is_persistent_connection_ExpectAndReturn(h, true);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-
-    /* The old one goes before the new one is made. */
-    esp_http_client_close_ExpectAndReturn(h, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    s_init_seen.hand_out = h2;
-    put_expect_headers(h2);
-    esp_http_client_open_ExpectAndReturn(h2, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h2, 201);
-    esp_http_client_close_ExpectAndReturn(h2, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h2, ESP_OK);
-    put_run(PUT_OTHER_URL, false);
-
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    TEST_ASSERT_EQUAL_UINT(2U, s_init_seen.calls);
-    TEST_ASSERT_EQUAL_STRING(PUT_OTHER_URL, s_init_seen.url);
-
-    Mockesp_http_client_Verify();
-    Mockesp_http_client_Destroy();
-}
-
-TEST_CASE("a kept PUT that fails does not keep its handle", "[kdrv_net]")
-{
-    esp_http_client_handle_t const h = (esp_http_client_handle_t)&s_put_token;
-
-    (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
-    s_init_seen.hand_out = h;
-
-    Mockesp_http_client_Init();
-    esp_http_client_init_Stub(put_init_stub);
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_FAIL);
-    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_ERROR, s_rc);
-
-    /* Nothing is kept, so the close job has nothing to close. */
-    put_close_run();
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-
-    Mockesp_http_client_Verify();
-    Mockesp_http_client_Destroy();
-}
-
-TEST_CASE("a kept PUT whose connection died is an error, not a kept success",
-          "[kdrv_net]")
-{
-    kdrv_net_http_result_t res;
-    esp_http_client_handle_t const h  = (esp_http_client_handle_t)&s_put_token;
-    esp_http_client_handle_t const h2 = (esp_http_client_handle_t)&s_put_h2;
-
-    (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
-    s_init_seen.hand_out = h;
-
-    Mockesp_http_client_Init();
-    esp_http_client_init_Stub(put_init_stub);
-    esp_http_client_write_Stub(put_write_checked);
-
-    /* Kept. */
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h, 201);
-    esp_http_client_is_persistent_connection_ExpectAndReturn(h, true);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-
-    /* The server closed it meanwhile: open() takes the request, the answer
-     * never comes. No status is read, no body, and nothing is kept. */
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    esp_http_client_fetch_headers_ExpectAndReturn(h, (int64_t)-1);
-    esp_http_client_close_ExpectAndReturn(h, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_ERROR, s_rc);
-    kdrv_net_http_result(&res);
-    TEST_ASSERT_EQUAL_UINT16(0U, res.status);
-
-    /* So the next PUT starts a connection of its own. */
-    s_init_seen.hand_out = h2;
-    put_expect_headers(h2);
-    esp_http_client_open_ExpectAndReturn(h2, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h2, 201);
-    esp_http_client_close_ExpectAndReturn(h2, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h2, ESP_OK);
-    put_run(PUT_URL, false);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    TEST_ASSERT_EQUAL_UINT_MESSAGE(2U, s_init_seen.calls,
-        "the dead handle was reused instead of replaced");
-
-    Mockesp_http_client_Verify();
-    Mockesp_http_client_Destroy();
-}
-
-TEST_CASE("a kept PUT is closed when the server does not keep the connection",
-          "[kdrv_net]")
-{
-    esp_http_client_handle_t const h  = (esp_http_client_handle_t)&s_put_token;
-    esp_http_client_handle_t const h2 = (esp_http_client_handle_t)&s_put_h2;
-
-    (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
-    s_init_seen.hand_out = h;
-
-    Mockesp_http_client_Init();
-    esp_http_client_init_Stub(put_init_stub);
-    esp_http_client_write_Stub(put_write_checked);
-
-    /* keep = true, but the server answered Connection: close. */
-    put_expect_headers(h);
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h, 401);
-    esp_http_client_is_persistent_connection_ExpectAndReturn(h, false);
-    esp_http_client_close_ExpectAndReturn(h, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-
-    /* Nothing is kept: the close job has nothing to close, and the next PUT
-     * inits. */
-    put_close_run();
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    s_init_seen.hand_out = h2;
-    put_expect_headers(h2);
-    esp_http_client_open_ExpectAndReturn(h2, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h2, 201);
-    esp_http_client_close_ExpectAndReturn(h2, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h2, ESP_OK);
-    put_run(PUT_URL, false);
-    TEST_ASSERT_EQUAL_UINT(2U, s_init_seen.calls);
-
-    Mockesp_http_client_Verify();
-    Mockesp_http_client_Destroy();
-}
-
-TEST_CASE("a renewed bearer reaches the request on a kept connection",
-          "[kdrv_net]")
-{
-    esp_http_client_handle_t const h = (esp_http_client_handle_t)&s_put_token;
-
-    (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
-    s_init_seen.hand_out = h;
-
-    Mockesp_http_client_Init();
-    esp_http_client_init_Stub(put_init_stub);
-    esp_http_client_write_Stub(put_write_checked);
-
-    put_expect_headers_for(h, "Bearer first");
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h, 201);
-    esp_http_client_is_persistent_connection_ExpectAndReturn(h, true);
-    put_run_with(PUT_URL, true, "first");
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-
-    /* The mock fails the case if the second request carries the old one. */
-    put_expect_headers_for(h, "Bearer second");
-    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
-    put_expect_answer(h, 201);
-    esp_http_client_close_ExpectAndReturn(h, ESP_OK);
-    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run_with(PUT_URL, false, "second");
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    TEST_ASSERT_EQUAL_UINT(1U, s_init_seen.calls);
 
     Mockesp_http_client_Verify();
     Mockesp_http_client_Destroy();
@@ -963,7 +932,7 @@ TEST_CASE("a PUT holds the HTTP client's log at INFO while it runs, and lets "
     (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
     s_init_seen.hand_out = h;
 
-    Mockesp_http_client_Init();
+    exchange_mock_init();
     esp_http_client_init_Stub(put_init_stub);
     put_expect_headers(h);
     esp_http_client_open_Stub(put_open_held);
@@ -972,7 +941,7 @@ TEST_CASE("a PUT holds the HTTP client's log at INFO while it runs, and lets "
     esp_http_client_close_ExpectAndReturn(h, ESP_OK);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
     (void)memset(&s_open_saw, 0, sizeof(s_open_saw));
-    put_run(PUT_URL, false);
+    put_run(PUT_URL);
     TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
 
     TEST_ASSERT_TRUE_MESSAGE(s_open_saw.held,
@@ -994,7 +963,7 @@ TEST_CASE("a PUT whose log cannot be held quiet is not sent", "[kdrv_net]")
 
     /* No expectation at all: any call into the HTTP client fails the case. */
     Mockesp_http_client_Init();
-    put_run(PUT_URL, false);
+    put_run(PUT_URL);
     log_stub_refuse_holds(false);
 
     TEST_ASSERT_EQUAL_INT(KODE_ERROR, s_rc);
@@ -1008,17 +977,15 @@ TEST_CASE("a PUT whose log cannot be held quiet is not sent", "[kdrv_net]")
 }
 
 /* The URL carries the token in its path. Once a job is over nothing needs it:
- * the next PUT is prepared again (its bearer is gone), and a kept handle is
- * matched on its own copy, which goes with the handle. */
-TEST_CASE("no copy of the link stays in PSRAM after a PUT that keeps nothing",
-          "[kdrv_net]")
+ * the next PUT is prepared again (its bearer is gone). */
+TEST_CASE("no copy of the link stays in PSRAM after a PUT", "[kdrv_net]")
 {
     esp_http_client_handle_t const h = (esp_http_client_handle_t)&s_put_token;
 
     (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
     s_init_seen.hand_out = h;
 
-    Mockesp_http_client_Init();
+    exchange_mock_init();
     esp_http_client_init_Stub(put_init_stub);
     esp_http_client_write_Stub(put_write_checked);
 
@@ -1027,17 +994,18 @@ TEST_CASE("no copy of the link stays in PSRAM after a PUT that keeps nothing",
     put_expect_answer(h, 201);
     esp_http_client_close_ExpectAndReturn(h, ESP_OK);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run(PUT_URL, false);
+    put_run(PUT_URL);
     TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
     TEST_ASSERT_FALSE_MESSAGE(put_block_holds(PUT_URL),
         "the link, token and all, outlived the PUT in PSRAM");
     TEST_ASSERT_FALSE(put_block_holds("Bearer " PUT_BEARER));
 
-    /* A PUT that failed keeps nothing either. */
+    /* Nor after one that failed. */
     put_expect_headers(h);
     esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_FAIL);
+    esp_http_client_get_and_clear_last_tls_error_ExpectAnyArgsAndReturn(TLS_LAST_ERROR);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_run(PUT_URL, true);
+    put_run(PUT_URL);
     TEST_ASSERT_EQUAL_INT(KODE_ERROR, s_rc);
     TEST_ASSERT_FALSE(put_block_holds(PUT_URL));
 
@@ -1045,35 +1013,94 @@ TEST_CASE("no copy of the link stays in PSRAM after a PUT that keeps nothing",
     Mockesp_http_client_Destroy();
 }
 
-TEST_CASE("a kept PUT keeps the link only with its handle, until the close",
+/** @brief Whether the body this file PUTs is anywhere in kdrv_net's PUT block. */
+static bool put_block_holds_body(void)
+{
+    size_t                     size = 0U;
+    const unsigned char *const blk  = psram_stub_block(KDRV_NET_PUT_MAX, &size);
+    bool                       held = false;
+
+    TEST_ASSERT_NOT_NULL(blk);
+    for ( size_t i = 0U; ((i + PUT_BODY_LEN) <= size) && !held; ++i )
+    {
+        held = (memcmp(&blk[i], s_put_body, PUT_BODY_LEN) == 0);
+    }
+    return held;
+}
+
+/* The body can be a core dump: nothing of it waits in PSRAM once its PUT is
+ * over, whatever the PUT came to, nor once a PUT prepared and never run is
+ * forgotten. */
+TEST_CASE("no copy of the body stays in PSRAM after a PUT, whatever it came to",
           "[kdrv_net]")
 {
     esp_http_client_handle_t const h = (esp_http_client_handle_t)&s_put_token;
+    bool after_stored;
+    bool after_refused;
+    bool after_failed;
+    bool after_unsent;
+    bool prepared;
+    bool after_forget;
 
+    for ( size_t i = 0U; PUT_BODY_LEN > i; ++i )
+    {
+        s_put_body[i] = (uint8_t)((i * 7U) + 3U);   /* nothing else in the block looks so */
+    }
     (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
     s_init_seen.hand_out = h;
-
-    Mockesp_http_client_Init();
+    exchange_mock_init();
     esp_http_client_init_Stub(put_init_stub);
     esp_http_client_write_Stub(put_write_checked);
 
+    /* Stored. */
     put_expect_headers(h);
     esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
     put_expect_answer(h, 201);
-    esp_http_client_is_persistent_connection_ExpectAndReturn(h, true);
-    put_run(PUT_URL, true);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, s_rc);
-    /* The handle's own copy: what the next frame is matched against. */
-    TEST_ASSERT_TRUE(put_block_holds(PUT_URL));
-
     esp_http_client_close_ExpectAndReturn(h, ESP_OK);
     esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
-    put_close_run();
-    TEST_ASSERT_FALSE_MESSAGE(put_block_holds(PUT_URL),
-        "the close let go of the handle but not of the link");
+    put_run(PUT_URL);
+    after_stored = put_block_holds_body();
+
+    /* Refused. */
+    put_expect_headers(h);
+    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_OK);
+    put_expect_answer(h, 403);
+    esp_http_client_close_ExpectAndReturn(h, ESP_OK);
+    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
+    put_run(PUT_URL);
+    after_refused = put_block_holds_body();
+
+    /* Failed. */
+    put_expect_headers(h);
+    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_FAIL);
+    esp_http_client_get_and_clear_last_tls_error_ExpectAnyArgsAndReturn(TLS_LAST_ERROR);
+    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
+    put_run(PUT_URL);
+    after_failed = put_block_holds_body();
+
+    /* Never sent: the HTTP client's log could not be held quiet. */
+    log_stub_refuse_holds(true);
+    put_run(PUT_URL);
+    log_stub_refuse_holds(false);
+    after_unsent = put_block_holds_body();
+
+    /* Prepared, its job never run, then forgotten. */
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+        kdrv_net_http_put_prepare(PUT_URL, s_put_body, PUT_BODY_LEN, PUT_TYPE,
+                                  PUT_BEARER));
+    prepared = put_block_holds_body();
+    kdrv_net_http_forget();
+    after_forget = put_block_holds_body();
 
     Mockesp_http_client_Verify();
     Mockesp_http_client_Destroy();
+
+    TEST_ASSERT_FALSE_MESSAGE(after_stored, "a stored PUT left its body in PSRAM");
+    TEST_ASSERT_FALSE_MESSAGE(after_refused, "a refused PUT left its body in PSRAM");
+    TEST_ASSERT_FALSE_MESSAGE(after_failed, "a failed PUT left its body in PSRAM");
+    TEST_ASSERT_FALSE_MESSAGE(after_unsent, "a PUT never sent left its body in PSRAM");
+    TEST_ASSERT_TRUE_MESSAGE(prepared, "the search cannot see the body at all");
+    TEST_ASSERT_FALSE_MESSAGE(after_forget, "a forgotten PUT left its body in PSRAM");
 }
 
 /* ---- The MQTT session, in a build without MQTT ----------------------------- */
@@ -1187,6 +1214,144 @@ TEST_CASE("a stream open logs the URL without its query", "[kdrv_net]")
 
     Mockesp_http_client_Destroy();
     release_stream();
+}
+
+/* ---- A certificate refused ------------------------------------------------- */
+
+/** @brief The code esp-tls keeps when mbedTLS refused the peer's certificate. */
+#define CERT_REFUSED      (-MBEDTLS_ERR_X509_CERT_VERIFY_FAILED)
+
+/** @brief A code esp-tls keeps for a failure that is not the certificate's
+ *         (mbedTLS's MBEDTLS_ERR_SSL_CONN_EOF, negated). */
+#define CERT_OTHER        0x7280
+
+/** @brief A wall clock as kdrv_clocks_wall_iso() writes it. */
+#define CERT_CLOCK        "2026-11-19T10:00:00Z"
+
+/**
+ * @brief Run a PUT whose connection fails, esp-tls keeping @p stack_err.
+ *
+ * The flags come back 0, as they do on the board: esp-tls keeps them only
+ * while mbedTLS holds the peer's certificate, which a refused first
+ * handshake leaves it without.
+ */
+static void cert_put_refused(int stack_err)
+{
+    esp_http_client_handle_t const h = (esp_http_client_handle_t)&s_put_token;
+    static int                     s_code;
+    static int                     s_flags;
+
+    s_code  = stack_err;
+    s_flags = 0;
+    (void)memset(&s_init_seen, 0, sizeof(s_init_seen));
+    s_init_seen.hand_out = h;
+    log_stub_forget();
+
+    exchange_mock_init();
+    esp_http_client_init_Stub(put_init_stub);
+    put_expect_headers(h);
+    esp_http_client_open_ExpectAndReturn(h, (int)PUT_BODY_LEN, ESP_FAIL);
+    esp_http_client_get_and_clear_last_tls_error_ExpectAnyArgsAndReturn(TLS_LAST_ERROR);
+    esp_http_client_get_and_clear_last_tls_error_ReturnThruPtr_esp_tls_error_code(&s_code);
+    esp_http_client_get_and_clear_last_tls_error_ReturnThruPtr_esp_tls_flags(&s_flags);
+    esp_http_client_cleanup_ExpectAndReturn(h, ESP_OK);
+    put_run(PUT_URL);
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, s_rc);
+
+    Mockesp_http_client_Verify();
+    Mockesp_http_client_Destroy();
+}
+
+/* mbedTLS judges the dates against the wall clock, so a refused certificate
+ * has two causes to look at: the certificate, or the clock. The line names the
+ * host alone, never the path (a PUT's path carries its token), and the clock. */
+TEST_CASE("a refused certificate is said, with the host and the clock", "[kdrv_net]")
+{
+    time_stub_set_wall(CERT_CLOCK, false);
+    cert_put_refused(CERT_REFUSED);
+
+    TEST_ASSERT_TRUE_MESSAGE(log_stub_saw("api.example.invalid: its certificate was "
+                                          "refused; the clock reads " CERT_CLOCK),
+        "the refusal did not name the host and the clock");
+    TEST_ASSERT_FALSE_MESSAGE(log_stub_saw("put back after a power cut"),
+        "a clock set by the network was said to be put back");
+    TEST_ASSERT_FALSE_MESSAGE(log_stub_saw("/tok"), "the log printed the path");
+
+    time_stub_set_wall(NULL, false);
+}
+
+/* Before the clock is set every certificate is not valid yet: the line says
+ * the clock is not set, which is the cause to look at. */
+TEST_CASE("a refused certificate with no clock says the clock is not set",
+          "[kdrv_net]")
+{
+    time_stub_set_wall(NULL, false);
+    cert_put_refused(CERT_REFUSED);
+
+    TEST_ASSERT_TRUE(log_stub_saw("api.example.invalid: its certificate was "
+                                  "refused; the clock is not set"));
+}
+
+TEST_CASE("a refusal by a clock put back after a power cut says so", "[kdrv_net]")
+{
+    time_stub_set_wall(CERT_CLOCK, true);
+    cert_put_refused(CERT_REFUSED);
+
+    TEST_ASSERT_TRUE(log_stub_saw("refused; the clock reads " CERT_CLOCK
+                                  ", put back after a power cut"));
+
+    time_stub_set_wall(NULL, false);
+}
+
+/* Any other failure is the TLS layer's or the client's to tell. */
+TEST_CASE("a failure that is not the certificate's adds no line about it",
+          "[kdrv_net]")
+{
+    time_stub_set_wall(CERT_CLOCK, false);
+    cert_put_refused(CERT_OTHER);
+    TEST_ASSERT_FALSE(log_stub_saw("its certificate"));
+
+    cert_put_refused(0);
+    TEST_ASSERT_FALSE(log_stub_saw("its certificate"));
+
+    time_stub_set_wall(NULL, false);
+}
+
+/** @brief Stands in for a connect the TLS layer refused. */
+static esp_err_t stream_open_refused(esp_http_client_handle_t client, int write_len,
+                                     int num_calls)
+{
+    (void)client; (void)write_len; (void)num_calls;
+    return ESP_FAIL;
+}
+
+/* An install from a URL or Kody's pack opens a stream, not a request: the same
+ * line comes from there. */
+TEST_CASE("a stream whose certificate is refused says so", "[kdrv_net]")
+{
+    uint32_t  total  = 0U;
+    uint16_t  status = 0U;
+    int       code   = CERT_REFUSED;
+
+    time_stub_set_ms(1000U);
+    time_stub_set_wall(CERT_CLOCK, false);
+    log_stub_forget();
+
+    Mockesp_http_client_Init();
+    esp_http_client_init_Stub(stream_init);
+    esp_http_client_open_Stub(stream_open_refused);
+    esp_http_client_get_and_clear_last_tls_error_ExpectAnyArgsAndReturn(TLS_LAST_ERROR);
+    esp_http_client_get_and_clear_last_tls_error_ReturnThruPtr_esp_tls_error_code(&code);
+    esp_http_client_cleanup_ExpectAndReturn(STREAM_H, ESP_OK);
+
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR,
+        kdrv_net_stream_open("https://example.invalid/app.bin", 0U, &total, &status));
+    TEST_ASSERT_TRUE(log_stub_saw("example.invalid: its certificate was refused; "
+                                  "the clock reads " CERT_CLOCK));
+
+    Mockesp_http_client_Verify();
+    Mockesp_http_client_Destroy();
+    time_stub_set_wall(NULL, false);
 }
 
 TEST_CASE("a slow connect leaves the headers only what is left of the budget",
@@ -1425,7 +1590,7 @@ TEST_CASE("a ranged GET asks for its bytes and reports the length of the whole",
     s_range_header = "bytes 1000-1299/5000";
     s_range_length = (int64_t)RANGE_CAP;
 
-    Mockesp_http_client_Init();
+    exchange_mock_init();
     esp_http_client_init_Stub(range_init);
     esp_http_client_set_header_ExpectAndReturn(STREAM_H, "Range", "bytes=1000-1299", ESP_OK);
     esp_http_client_open_ExpectAndReturn(STREAM_H, 0, ESP_OK);
@@ -1437,7 +1602,7 @@ TEST_CASE("a ranged GET asks for its bytes and reports the length of the whole",
     esp_http_client_cleanup_ExpectAndReturn(STREAM_H, ESP_OK);
 
     TEST_ASSERT_EQUAL_INT(KODE_OK,
-        kdrv_net_http_get_range("http://example.invalid/big.bin", RANGE_FROM, buf,
+        kdrv_net_http_get_range("http://example.invalid/big.bin", RANGE_FROM, NULL, buf,
                                 RANGE_CAP, &res, RANGE_TIMEOUT_MS));
     TEST_ASSERT_EQUAL_UINT16(206U, res.status);
     TEST_ASSERT_EQUAL_UINT32(RANGE_CAP, res.kept);
@@ -1458,7 +1623,7 @@ TEST_CASE("a ranged GET past four gigabytes keeps every digit", "[kdrv_net]")
     s_range_header = "bytes 6000000000-6000000299/9000000000";
     s_range_length = (int64_t)RANGE_CAP;
 
-    Mockesp_http_client_Init();
+    exchange_mock_init();
     esp_http_client_init_Stub(range_init);
     esp_http_client_set_header_ExpectAndReturn(STREAM_H, "Range",
                                                "bytes=6000000000-6000000299", ESP_OK);
@@ -1471,7 +1636,7 @@ TEST_CASE("a ranged GET past four gigabytes keeps every digit", "[kdrv_net]")
     esp_http_client_cleanup_ExpectAndReturn(STREAM_H, ESP_OK);
 
     TEST_ASSERT_EQUAL_INT(KODE_OK,
-        kdrv_net_http_get_range("http://example.invalid/big.bin", 6000000000ULL, buf,
+        kdrv_net_http_get_range("http://example.invalid/big.bin", 6000000000ULL, NULL, buf,
                                 RANGE_CAP, &res, RANGE_TIMEOUT_MS));
     TEST_ASSERT_EQUAL_INT64(9000000000LL, res.range_total);
 
@@ -1490,7 +1655,7 @@ TEST_CASE("a ranged GET a server ignores is cut at the buffer's room", "[kdrv_ne
     s_range_header = NULL;
     s_range_length = 400000000;
 
-    Mockesp_http_client_Init();
+    exchange_mock_init();
     esp_http_client_init_Stub(range_init);
     esp_http_client_set_header_ExpectAndReturn(STREAM_H, "Range", "bytes=0-299", ESP_OK);
     esp_http_client_open_ExpectAndReturn(STREAM_H, 0, ESP_OK);
@@ -1507,7 +1672,7 @@ TEST_CASE("a ranged GET a server ignores is cut at the buffer's room", "[kdrv_ne
     esp_http_client_cleanup_ExpectAndReturn(STREAM_H, ESP_OK);
 
     TEST_ASSERT_EQUAL_INT(KODE_OK,
-        kdrv_net_http_get_range("http://example.invalid/big.bin", 0U, buf,
+        kdrv_net_http_get_range("http://example.invalid/big.bin", 0U, NULL, buf,
                                 RANGE_CAP, &res, RANGE_TIMEOUT_MS));
     TEST_ASSERT_EQUAL_UINT16(200U, res.status);
     TEST_ASSERT_EQUAL_UINT32(RANGE_CAP, res.kept);
@@ -1530,7 +1695,7 @@ TEST_CASE("a ranged GET from an offset a server ignores keeps none of the start"
     s_range_header = NULL;
     s_range_length = 400000000;
 
-    Mockesp_http_client_Init();
+    exchange_mock_init();
     esp_http_client_init_Stub(range_init);
     esp_http_client_set_header_ExpectAndReturn(STREAM_H, "Range", "bytes=1000-1299", ESP_OK);
     esp_http_client_open_ExpectAndReturn(STREAM_H, 0, ESP_OK);
@@ -1542,7 +1707,7 @@ TEST_CASE("a ranged GET from an offset a server ignores keeps none of the start"
     esp_http_client_cleanup_ExpectAndReturn(STREAM_H, ESP_OK);
 
     TEST_ASSERT_EQUAL_INT(KODE_OK,
-        kdrv_net_http_get_range("http://example.invalid/big.bin", RANGE_FROM, buf,
+        kdrv_net_http_get_range("http://example.invalid/big.bin", RANGE_FROM, NULL, buf,
                                 RANGE_CAP, &res, RANGE_TIMEOUT_MS));
     TEST_ASSERT_EQUAL_UINT16(200U, res.status);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, res.kept, "the resource's start was handed over as the range");
@@ -1621,7 +1786,7 @@ TEST_CASE("a ranged GET past the end is the server's 416, with its total",
     s_range_header = "bytes */5000";
     s_range_length = 0;
 
-    Mockesp_http_client_Init();
+    exchange_mock_init();
     esp_http_client_init_Stub(range_init);
     esp_http_client_set_header_ExpectAndReturn(STREAM_H, "Range", "bytes=1000-1299", ESP_OK);
     esp_http_client_open_ExpectAndReturn(STREAM_H, 0, ESP_OK);
@@ -1633,7 +1798,7 @@ TEST_CASE("a ranged GET past the end is the server's 416, with its total",
     esp_http_client_cleanup_ExpectAndReturn(STREAM_H, ESP_OK);
 
     TEST_ASSERT_EQUAL_INT(KODE_OK,
-        kdrv_net_http_get_range("http://example.invalid/big.bin", RANGE_FROM, buf,
+        kdrv_net_http_get_range("http://example.invalid/big.bin", RANGE_FROM, NULL, buf,
                                 RANGE_CAP, &res, RANGE_TIMEOUT_MS));
     TEST_ASSERT_EQUAL_UINT16(416U, res.status);
     TEST_ASSERT_EQUAL_UINT32(0U, res.kept);
@@ -1656,7 +1821,7 @@ TEST_CASE("a ranged GET answered with an error page keeps none of it",
     s_range_length = 150;
     (void)memset(buf, 0x5A, sizeof(buf));
 
-    Mockesp_http_client_Init();
+    exchange_mock_init();
     esp_http_client_init_Stub(range_init);
     esp_http_client_set_header_ExpectAndReturn(STREAM_H, "Range", "bytes=1000-1299", ESP_OK);
     esp_http_client_open_ExpectAndReturn(STREAM_H, 0, ESP_OK);
@@ -1669,7 +1834,7 @@ TEST_CASE("a ranged GET answered with an error page keeps none of it",
     esp_http_client_cleanup_ExpectAndReturn(STREAM_H, ESP_OK);
 
     TEST_ASSERT_EQUAL_INT(KODE_OK,
-        kdrv_net_http_get_range("http://example.invalid/big.bin", RANGE_FROM, buf,
+        kdrv_net_http_get_range("http://example.invalid/big.bin", RANGE_FROM, NULL, buf,
                                 RANGE_CAP, &res, RANGE_TIMEOUT_MS));
     TEST_ASSERT_EQUAL_UINT16(404U, res.status);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, res.kept, "the error page was kept as the range");
@@ -1688,18 +1853,18 @@ TEST_CASE("a ranged GET with nowhere to put its bytes never opens a client",
 
     Mockesp_http_client_Init();
     TEST_ASSERT_EQUAL_INT(KODE_ERROR,
-        kdrv_net_http_get_range(NULL, 0U, buf, RANGE_CAP, &res, RANGE_TIMEOUT_MS));
+        kdrv_net_http_get_range(NULL, 0U, NULL, buf, RANGE_CAP, &res, RANGE_TIMEOUT_MS));
     TEST_ASSERT_EQUAL_INT(KODE_ERROR,
-        kdrv_net_http_get_range("http://example.invalid/x", 0U, NULL, RANGE_CAP, &res,
+        kdrv_net_http_get_range("http://example.invalid/x", 0U, NULL, NULL, RANGE_CAP, &res,
                                 RANGE_TIMEOUT_MS));
     TEST_ASSERT_EQUAL_INT(KODE_ERROR,
-        kdrv_net_http_get_range("http://example.invalid/x", 0U, buf, 0U, &res,
+        kdrv_net_http_get_range("http://example.invalid/x", 0U, NULL, buf, 0U, &res,
                                 RANGE_TIMEOUT_MS));
     TEST_ASSERT_EQUAL_INT(KODE_ERROR,
-        kdrv_net_http_get_range("http://example.invalid/x", 0U, buf, RANGE_CAP, NULL,
+        kdrv_net_http_get_range("http://example.invalid/x", 0U, NULL, buf, RANGE_CAP, NULL,
                                 RANGE_TIMEOUT_MS));
     TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_ERROR,
-        kdrv_net_http_get_range("http://example.invalid/x", UINT64_MAX - 10U, buf,
+        kdrv_net_http_get_range("http://example.invalid/x", UINT64_MAX - 10U, NULL, buf,
                                 RANGE_CAP, &res, RANGE_TIMEOUT_MS),
         "a range that runs past the last offset there is");
     Mockesp_http_client_Verify();
@@ -1713,7 +1878,7 @@ TEST_CASE("a plain GET sends no range and reports no total", "[kdrv_net]")
     static uint8_t         buf[RANGE_CAP];
     kdrv_net_http_result_t res;
 
-    Mockesp_http_client_Init();
+    exchange_mock_init();
     esp_http_client_init_ExpectAnyArgsAndReturn(STREAM_H);
     esp_http_client_open_ExpectAndReturn(STREAM_H, 0, ESP_OK);
     esp_http_client_fetch_headers_ExpectAndReturn(STREAM_H, 0);
@@ -1726,7 +1891,7 @@ TEST_CASE("a plain GET sends no range and reports no total", "[kdrv_net]")
     esp_http_client_cleanup_ExpectAndReturn(STREAM_H, ESP_OK);
 
     TEST_ASSERT_EQUAL_INT(KODE_OK,
-        kdrv_net_http_get("http://example.invalid/x", buf, RANGE_CAP, &res,
+        kdrv_net_http_get("http://example.invalid/x", NULL, buf, RANGE_CAP, &res,
                           RANGE_TIMEOUT_MS));
     TEST_ASSERT_EQUAL_INT64(-1, res.range_total);
 

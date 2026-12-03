@@ -337,6 +337,35 @@ void kdrv_clocks_wall_note_sntp(void)
 void kdrv_clocks_wall_note_set(void)
 {
     wall_written(KDRV_CLOCKS_WALL_SET);
+    /* A person's set is asked of the store at once; the network's waits for
+     * the next keep, because its note runs on the time client's thread. */
+    (void)kdrv_clocks_wall_keep(true);
+}
+
+void kdrv_clocks_wall_note_moved(void)
+{
+    wall_written(s_wall_src);
+    (void)kdrv_clocks_wall_keep(true);
+}
+
+/* ---- Whose time it is -----------------------------------------------------
+ * A time server's clock is the true time; a person's is the hour they meant.
+ * AO_Net owns the time client and says which; AO_Boot reads it when the zone
+ * changes. False until AO_Net says so: with no time client, nobody but a
+ * person sets the clock.
+ */
+
+/** @brief A time server sets the clock (kdrv_clocks_wall_auto_set()). */
+static bool s_wall_auto;
+
+void kdrv_clocks_wall_auto_set(bool on)
+{
+    s_wall_auto = on;
+}
+
+bool kdrv_clocks_wall_auto(void)
+{
+    return s_wall_auto;
 }
 
 /* ---- Keeping it across a power cut ----------------------------------------
@@ -394,12 +423,20 @@ kode_status_t kdrv_clocks_wall_restore(void)
     uint8_t  mark  = 0U;
     uint64_t saved = 0U;
     kode_status_t rc = KODE_OK;
+    bool const known = khal_time_wall_known();
+    /* The store holds a value worth putting back. */
+    bool const have_saved = wall_saved(&saved)
+                            && ((uint64_t)KODE_CLOCK_KNOWN_AFTER_S < saved);
+    uint64_t const chip_s = khal_time_wall_us() / US_PER_S;
 
     s_wall_kept   = false;
     s_wall_marked = (khal_nvs_get_u8(WALL_NVS_NS, WALL_NVS_KEY_APPROX, &mark)
                     == KODE_OK) && (0U != mark);
 
-    if ( khal_time_wall_known() )
+    /* A clock that kept its supply only runs forward, and every keep writes
+     * what it reads: one that reads earlier than the kept value went back
+     * while it was not kept, and is worth no more than a lost one. */
+    if ( known && (!have_saved || (chip_s >= saved)) )
     {
         /* The chip kept its supply. The value is the one it held, run on:
          * a restored one still, if that is what NVS says it was. */
@@ -409,10 +446,21 @@ kode_status_t kdrv_clocks_wall_restore(void)
             s_wall_src = KDRV_CLOCKS_WALL_SAVED;
         }
     }
-    else if ( wall_saved(&saved) && ((uint64_t)KODE_CLOCK_KNOWN_AFTER_S < saved) )
+    else if ( have_saved )
     {
         char iso[ISO_LEN];
+        char back[ISO_LEN];
+        bool const went_back = known;
 
+        if ( went_back )
+        {
+            if ( kdrv_clocks_wall_iso(back, sizeof(back)) != KODE_OK )
+            {
+                /* The line still goes out, with no time to name. */
+                back[0] = '-';
+                back[1] = '\0';
+            }
+        }
         khal_time_wall_set(saved * US_PER_S);
         s_wall_src = KDRV_CLOCKS_WALL_SAVED;
         /* Marked now, not at the first keep: the reset that can follow
@@ -423,8 +471,18 @@ kode_status_t kdrv_clocks_wall_restore(void)
         }
         if ( kdrv_clocks_wall_iso(iso, sizeof(iso)) == KODE_OK )
         {
-            KLOG_N(TAG, "the clock lost its power; restored to %s, approximate "
-                        "until the network or a person sets it", iso);
+            if ( went_back )
+            {
+                KLOG_N(TAG, "the clock went back across the restart, to %s; "
+                            "restored to %s, approximate until the network "
+                            "or a person sets it", back, iso);
+            }
+            else
+            {
+                KLOG_N(TAG, "the clock lost its power; restored to %s, "
+                            "approximate until the network or a person sets "
+                            "it", iso);
+            }
         }
     }
     else

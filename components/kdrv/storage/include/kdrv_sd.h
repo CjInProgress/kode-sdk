@@ -65,8 +65,6 @@ typedef enum {
 
     /* This driver's own state, answered with or without a card. */
     KDRV_SD_MOUNTED,        /**< Whether anything is mounted right now.     */
-    KDRV_SD_HOSTED,         /**< Whether the next mount reuses esp-hosted's
-                             *   controller.                                */
 
     /* The volume, asked afresh every time. */
     KDRV_SD_TOTAL_MB,       /**< How big the filesystem is.                 */
@@ -125,7 +123,7 @@ typedef enum {
 /** @brief The wait for the card's rail to rise behind Q1, after the supply is
  *         switched on. */
 #define KDRV_SD_POWER_SETTLE_MS   50U
-/** @brief How long the card's supply stays off when the driver cycles it. */
+/** @brief The least the card's supply stays off once it is cut. */
 #define KDRV_SD_POWER_OFF_MS      100U
 /** @brief One cycle of the card's supply: off for its time, then on and
  *         settled. */
@@ -145,7 +143,8 @@ typedef enum {
  *         supply, each followed by a try on one. */
 #define KDRV_SD_NARROW_MAX_MS     (KDRV_SD_ONE_LINE_TRIES \
                                    * (KDRV_SD_CYCLE_MS + KDRV_SD_TRY_MAX_MS))
-/** @brief A mount: the rail, a cycle of the supply and a try on one line for
+/** @brief A mount: what is left of the supply's off time and the rail, a
+ *         cycle of the supply and a try on one line for
  *         a card remembered as one that takes no write on four, which another
  *         card in the slot then repeats on four, the write check behind that
  *         and, when the card takes no write on four lines, the way down to
@@ -153,7 +152,7 @@ typedef enum {
  *         there either, the way down again. A card that does not come up on
  *         four lines at all takes two tries before its check on one, which is
  *         less. */
-#define KDRV_SD_MOUNT_MAX_MS      (KDRV_SD_POWER_SETTLE_MS + KDRV_SD_CYCLE_MS \
+#define KDRV_SD_MOUNT_MAX_MS      (KDRV_SD_CYCLE_MS + KDRV_SD_CYCLE_MS \
                                    + (2U * KDRV_SD_TRY_MAX_MS) \
                                    + (2U * (KDRV_SD_CHECK_MAX_MS \
                                             + KDRV_SD_NARROW_MAX_MS)))
@@ -205,15 +204,12 @@ typedef enum {
  *
  * Idempotent: a second call on a mounted card just answers where it is.
  *
- * While the link holds the controller and is down, nothing is tried: NULL,
- * at debug level, and the card is asked again on the next call. After a miss
- * that was reported, the repeat probes hold ESP-IDF's account of the empty
- * slot quiet until a card mounts.
+ * After a miss that was reported, the repeat probes hold ESP-IDF's account
+ * of the empty slot quiet until a card mounts.
  *
  * @return The mount point, or NULL when there is no card. On failure the
- *         reason is logged, including the one that is nearly always right:
- *         the card's supply is the ESP32-C5's to switch; kdrv_sd_why() keeps
- *         it.
+ *         reason is logged and kdrv_sd_why() keeps it. The card's supply is
+ *         SD_PWR, the P4's GPIO22, and this driver switches it.
  */
 const char *kdrv_sd_mount(void);
 
@@ -223,9 +219,8 @@ const char *kdrv_sd_mount(void);
  *
  * Every kdrv_sd_mount() that asks the slot sets it: an empty slot, a card
  * with no FAT volume, or a card that would not come up, and KDRV_SD_WHY_NONE
- * once a card mounts. A bring-up that was not tried (the link holds the
- * controller and is down) or that khal refused answers nothing and leaves it
- * as it was.
+ * once a card mounts. A bring-up that khal refused without a try answers
+ * nothing and leaves it as it was.
  *
  * @return The reason; KDRV_SD_WHY_NONE while a card is mounted, and when no
  *         bring-up has answered since the boot or the card was unmounted.
@@ -233,22 +228,17 @@ const char *kdrv_sd_mount(void);
 kdrv_sd_why_t kdrv_sd_why(void);
 
 /**
- * @brief Switch mount mode: true = reuse the SDMMC controller esp-hosted
- *        already owns (radio link up), false = the plain path (radio off).
- *
- * AO_Radio's to call, around the link's lifetime, with the card unmounted:
- * the mode decides what the *next* mount does, it does not migrate a live
- * one.
+ * @brief Unmount the card and switch its supply off, as kdrv_sd_park() does.
+ *        Safe with nothing mounted: the supply stays as it is.
  */
-void kdrv_sd_set_hosted(bool hosted);
-
-/** @brief Unmount the card. Safe with nothing mounted. */
 void kdrv_sd_unmount(void);
 
 /**
- * @brief Switch the card's supply off (SD_PWR high, Q1 off), for a board
- *        whose storage owner the app did not link. The next bring-up powers
- *        it again and waits it out.
+ * @brief Let the slot's six lines float and switch the card's supply off
+ *        (SD_PWR high, Q1 off). With no card mounted: after an unmount, or on
+ *        a board whose storage owner the app did not link. The next bring-up
+ *        powers it again, once it has been off for KDRV_SD_POWER_OFF_MS, and
+ *        waits it out.
  * @return KODE_OK, or KODE_ERROR when the pin would not drive.
  */
 kode_status_t kdrv_sd_park(void);

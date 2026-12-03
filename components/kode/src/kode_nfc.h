@@ -11,6 +11,10 @@
 /** @brief How long one window of the NFC reader listens, ms: the poll task's and a long call's. */
 #define KODE_NFC_POLL_MS 500U
 
+/** @brief How long the poll task lets the reader watch its antenna, the field down, before it looks once
+ *         with the field up, ms: the longest a tag the watch did not notice goes unheard. */
+#define KODE_NFC_WATCH_MS 3000U
+
 /** @brief How long the poll task rests after a tag, so one left on the antenna is heard once a second, ms. */
 #define KODE_NFC_REPEAT_MS 1000U
 

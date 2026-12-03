@@ -23,24 +23,23 @@ extern "C" {
  * an event, so the two must agree. It is kept here as well because a driver
  * cannot reach into kqp.
  */
-#define KNFC_EMU_NDEF_MAX  96U
+#define KNFC_EMU_NDEF_MAX  255U
 
 /**
  * @brief The longest ready-made NDEF message an emulated card carries.
  *
- * The Type-2 image's NDEF area is 144 bytes, and the message's TLV takes a
- * tag, a one-byte length and a terminator, which leaves 141. 140 keeps one
- * byte of margin and stays below the 255 where the TLV length grows to three
- * bytes. knfc_emu_img.h holds it to the area with a _Static_assert.
+ * What an NTAG215 holds: an area of 496 bytes, less the message's TLV header
+ * with its three-byte length and the terminator. knfc_emu_img.h holds it to
+ * the area with a _Static_assert.
  */
-#define KNFC_EMU_RAW_MAX   140U
+#define KNFC_EMU_RAW_MAX   491U
 
 /**
  * @brief The identity, and optional NDEF content, to present as an NFC-A card.
  *
  * Two ways to fill it, and the driver reads @c uid_len to tell them apart:
  *
- * - **Clone an identity.** @c uid_len is 4, 7 or 10 and @c atqa is coherent
+ * - **Clone an identity.** @c uid_len is 4 or 7 and @c atqa is coherent
  *   with it (the two size bits of SENS_RES match the UID length): the card is
  *   presented verbatim - same UID, same ATQA, same SAK - which is what a UID
  *   reader (an access control, a Flipper) expects. A SAK of 0x08 makes a
@@ -62,12 +61,12 @@ extern "C" {
 typedef struct {
     uint8_t  uid[KNFC_UID_MAX];   /**< NFCID1 to clone; ignored when @c
                                    *   uid_len is 0.                        */
-    uint8_t  uid_len;             /**< 4, 7 or 10 to clone; 0 to synthesise. */
+    uint8_t  uid_len;             /**< 4 or 7 to clone; 0 to synthesise.     */
     uint16_t atqa;                /**< SENS_RES to clone; 0 to derive.       */
     uint8_t  sak;                 /**< SEL_RES to clone.                     */
     bool     uri;                 /**< @c ndef is a URI rather than text.    */
     char     ndef[KNFC_EMU_NDEF_MAX + 1U]; /**< The message; "" for default. */
-    uint8_t  raw_len;                  /**< Bytes of @c raw; 0 = not used.    */
+    uint16_t raw_len;                  /**< Bytes of @c raw; 0 = not used.    */
     uint8_t  raw[KNFC_EMU_RAW_MAX];    /**< A ready-made NDEF message, without
                                          *   its TLV.                           */
 } knfc_emu_card_t;

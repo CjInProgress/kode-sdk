@@ -12,6 +12,7 @@
 
 #include "kode_defs.h"
 #include "kdrv_kfw.h"
+#include "sdkconfig.h"   /* CONFIG_KODEOS_DUMP_HTTP: whether the dump is read whole and erased */
 
 #ifdef __cplusplus
 extern "C" {
@@ -78,14 +79,20 @@ kode_status_t kdrv_slot_write(const void *data, size_t len);
  *
  * An image is taken only when it is sound and its description names the
  * project that is running: the slot is this firmware's own update, and an
- * app's image there would boot in its place.
+ * app's image there would boot in its place. One that is not taken has its
+ * head erased.
  *
  * @return KODE_OK; KODE_DENIED with no session open; KODE_ERROR for an image
  *         that fails its checks, has no description or is another project's.
  */
 kode_status_t kdrv_slot_end(void);
 
-/** @brief Abandon the session, leaving the slot invalid. */
+/**
+ * @brief Abandon the session.
+ *
+ * What it wrote has its head erased, and never boots; a session that wrote
+ * nothing leaves the slot as it was.
+ */
 void kdrv_slot_abort(void);
 
 /**
@@ -225,6 +232,14 @@ kode_status_t kdrv_slot_info(kdrv_slot_id_t id, kdrv_slot_info_t *out);
  * asked about the same way `info` asks about them: present or not, and whose.
  */
 
+#if CONFIG_KODEOS_DUMP_HTTP
+#define KDRV_COREDUMP_MAX     (128U * 1024U) /**< The coredump partition's size
+                                              *   (kbsp/partitions.csv): no
+                                              *   dump is larger.             */
+#endif
+#define KDRV_COREDUMP_SHA_HEX 9U             /**< Hex digits of the ELF SHA-256
+                                              *   a dump carries.             */
+
 /**
  * @brief What `info` needs to know about a coredump waiting in flash.
  */
@@ -238,6 +253,10 @@ typedef struct {
                         *   libraries; this build verifies SHA-256 only, so
                         *   it cannot even open such a dump to read who or
                         *   where - task and pc are then left empty).       */
+    bool     kodeos;  /**< Its ELF SHA-256 is that of a kodeOS image in
+                        *   flash: the factory's, ota_0's or ota_1's.       */
+    char     sha[KDRV_COREDUMP_SHA_HEX + 1U]; /**< That SHA as the dump
+                        *   carries it, in hex; "" when unread.             */
     char     task[16];/**< The task that crashed, as the dump recorded it;
                         *   empty when the dump could not be read.          */
     uint32_t pc;       /**< Its program counter at the crash; 0 when the
@@ -258,9 +277,15 @@ typedef struct {
  * image_check() has already refused. When the checksum does verify but
  * esp_core_dump_get_summary() still fails (no crashed TCB found), the same
  * "present, not mine, nothing else known" answer is given. Only when both
- * calls succeed are @p out->task, @p out->pc and @p out->mine filled from
- * the summary - @p out->mine by comparing its ELF SHA-256 against this
- * image's own.
+ * calls succeed are @p out->task, @p out->pc, @p out->sha, @p out->mine and
+ * @p out->kodeos filled from the summary - @p out->mine by comparing its ELF
+ * SHA-256 against this image's own, @p out->kodeos against the description
+ * of each of the three app partitions, over KDRV_COREDUMP_SHA_HEX digits.
+ *
+ * The partition is read once a boot, by the first call from any task; later
+ * calls answer what it held, until kdrv_slot_coredump_erase(). Proving the
+ * checksum walks the whole dump, and asked in a loop it starved the other
+ * CPU until the task watchdog reset the board.
  *
  * @param out Filled on KODE_OK; @p out->present is false when flash holds
  *            no dump.
@@ -287,6 +312,38 @@ kode_status_t kdrv_slot_coredump(kdrv_coredump_t *out);
  */
 kode_status_t kdrv_slot_coredump_reason(char *buf, size_t len);
 
+#if CONFIG_KODEOS_DUMP_HTTP
+/* The fault report's two calls, built with it alone (CONFIG_KODEOS_DUMP_HTTP). */
+
+/**
+ * @brief Copy the dump out of flash whole, with its CRC32.
+ *
+ * The image is the bytes esp_core_dump_image_get() delimits, read only once
+ * esp_core_dump_image_check() has proved its checksum.
+ *
+ * @param buf Receives the image.
+ * @param cap Room in @p buf; KDRV_COREDUMP_MAX holds any dump.
+ * @param len Receives the image's length on KODE_OK.
+ * @param crc Receives its CRC32 (zlib's, khal_crc32()) on KODE_OK.
+ * @return KODE_OK; KODE_DENIED with no dump, a dump whose checksum this build
+ *         refuses, a NULL argument or a build with no core dump;
+ *         KODE_NO_RESOURCES when the image is larger than @p cap; KODE_ERROR
+ *         when the flash cannot be read.
+ */
+kode_status_t kdrv_slot_coredump_read(uint8_t *buf, size_t cap, size_t *len, uint32_t *crc);
+
+/**
+ * @brief Erase the dump, so flash holds none.
+ *
+ * The next kdrv_slot_coredump() reads the partition again, whether the erase
+ * worked or not.
+ *
+ * @return KODE_OK; KODE_ERROR when the erase fails; KODE_DENIED in a build
+ *         with no core dump.
+ */
+kode_status_t kdrv_slot_coredump_erase(void);
+#endif /* CONFIG_KODEOS_DUMP_HTTP */
+
 /* ---- Where we are running ------------------------------------------------ */
 
 /** @brief The running partition's label, address and size - for `boot info`. */
@@ -300,6 +357,14 @@ kode_status_t kdrv_running_desc(kdrv_slot_desc_t *out);
 
 /** @brief Whether kodeOS is running from the factory partition, as designed. */
 bool kdrv_running_is_factory(void);
+
+/**
+ * @brief Whether this firmware runs in place from the apps region, as an app does.
+ *
+ * Asks the flash cache where the running image is, not the partition table:
+ * kdrv_running_info() and its kin abort in a kodeOS that runs from there.
+ */
+bool kdrv_running_in_apps(void);
 
 /**
  * @brief The reset reasons kdrv_reset_reason() can answer, numbered as

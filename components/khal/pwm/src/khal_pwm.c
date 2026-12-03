@@ -118,36 +118,52 @@ static uint8_t timer_shared(uint32_t hz, uint8_t bits, uint8_t skip)
     return KHAL_PWM_NONE;
 }
 
+/* Timers and channels are handed out from the top: another allocator in the
+ * same firmware, Arduino's LEDC code, hands them out from 0 and neither sees
+ * the other's table. On a chip whose LEDC timers share one clock (the P4)
+ * that keeps them off each other's timers, not both running: ESP-IDF refuses
+ * a timer on another clock while one is held, and this table's timers run on
+ * the PLL's divided clock (PWM_CLK in khal_pwm_esp.c) while Arduino's run on
+ * the crystal, so whichever side asks second is refused. */
+
 /**
- * @brief The lowest timer with no users.
+ * @brief The highest timer with no users.
  * @return The timer, or KHAL_PWM_NONE.
  */
 static uint8_t timer_free(void)
 {
-    for ( uint8_t t = 0U; (uint8_t)KHAL_PWM_TIMERS > t; ++t )
+    uint8_t found = KHAL_PWM_NONE;
+    uint8_t t     = (uint8_t)KHAL_PWM_TIMERS;
+
+    while ( (KHAL_PWM_NONE == found) && (0U < t) )
     {
+        --t;
         if ( 0U == s_timer[t].users )
         {
-            return t;
+            found = t;
         }
     }
-    return KHAL_PWM_NONE;
+    return found;
 }
 
 /**
- * @brief The lowest channel not handed out.
+ * @brief The highest channel not handed out.
  * @return The channel, or KHAL_PWM_NONE.
  */
 static uint8_t chan_free(void)
 {
-    for ( uint8_t c = 0U; (uint8_t)KHAL_PWM_CHANNELS > c; ++c )
+    uint8_t found = KHAL_PWM_NONE;
+    uint8_t c     = (uint8_t)KHAL_PWM_CHANNELS;
+
+    while ( (KHAL_PWM_NONE == found) && (0U < c) )
     {
+        --c;
         if ( !s_chan[c].open )
         {
-            return c;
+            found = c;
         }
     }
-    return KHAL_PWM_NONE;
+    return found;
 }
 
 /**

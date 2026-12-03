@@ -319,7 +319,7 @@ static void console_line(uint8_t src)
 /** @brief Hand AO_LowPower a button's change. */
 static void button_event(void)
 {
-    ButtonEvt b = { QEVT_INITIALIZER(BUTTON_EVT_SIG), KDRV_BTN_TOP, true, 0U };
+    ButtonEvt b = { QEVT_INITIALIZER(BUTTON_EVT_SIG), KDRV_BTN_TOP, true, 0U, false };
 
     feed(&b.super);
 }
@@ -327,7 +327,7 @@ static void button_event(void)
 /** @brief Hand AO_LowPower a touch sample. */
 static void touch_event(void)
 {
-    TouchEvt t = { QEVT_INITIALIZER(TOUCH_EVT_SIG), 1, 1, true, 0U, false };
+    TouchEvt t = { QEVT_INITIALIZER(TOUCH_EVT_SIG), 1, 1, true, 0U, false, false };
 
     feed(&t.super);
 }
@@ -814,7 +814,7 @@ TEST_CASE("any input abandons a round the idle time began", "[lowpower_ao]")
 /** @brief Hand AO_LowPower the release of a contact that stopped counting. */
 static void touch_stale_release(void)
 {
-    TouchEvt t = { QEVT_INITIALIZER(TOUCH_EVT_SIG), 1, 1, false, 0U, true };
+    TouchEvt t = { QEVT_INITIALIZER(TOUCH_EVT_SIG), 1, 1, false, 0U, true, false };
 
     feed(&t.super);
 }
@@ -3946,8 +3946,8 @@ TEST_CASE("a scheduled line's note through the facade wakes nothing asleep", "[l
 /** @brief One-shots a case fires at most on the way to a wake time. */
 #define HOP_FIRES_MAX  12U
 
-/** @brief A position of the expansion header the cases wake on. */
-#define WAKE_POS       3U
+/** @brief The J3 pin the cases wake on, IO10. */
+#define WAKE_IO        10U
 
 static khal_power_wake_cb_t s_wake_cb;   /**< The callback the last arming gave.     */
 static uint32_t s_wake_gpio;             /**< The pin of the last arming.            */
@@ -4669,8 +4669,8 @@ TEST_CASE("the header's line is armed at its level, wakes the CPU part and is le
     khal_exp_info_t info;
 
     rest_up();
-    khal_exp_info(WAKE_POS, &info);
-    req.wake_pin   = WAKE_POS;
+    khal_exp_info(WAKE_IO, &info);
+    req.wake_pin   = WAKE_IO;
     req.wake_level = true;
     cpu_rest(req);
     ao_spy_drain();
@@ -4698,7 +4698,7 @@ TEST_CASE("a line that will not arm refuses the CPU part and the tick keeps runn
     rest_up();
     s_wake_rc      = KODE_NO_RESOURCES;
     req.parts      = KODE_LP_PART_SCREEN | KODE_LP_PART_CPU;
-    req.wake_pin   = WAKE_POS;
+    req.wake_pin   = WAKE_IO;
     rest_post(&req);
     expect_glass_asked(true);
     glass_says(true, KODE_OK, DISPLAY_SLEEP_WHY_NONE);
@@ -5215,22 +5215,22 @@ TEST_CASE("the radio asks the sound's owner in its own request, whatever rested 
 
 TEST_CASE("a line of the header on loan is refused as a wake source, and stays as it was", "[lowpower_ao]")
 {
-    static const uint8_t pos[] = { WAKE_POS };
+    static const uint8_t io[] = { WAKE_IO };
     lowpower_part_req_t req = { 0 };
     const LowPowerPartEvt *n;
     khal_exp_info_t info;
     uint8_t gpio = 0U;
 
     rest_up();
-    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_lend(pos, Q_DIM(pos), "case", &gpio));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_lend(io, Q_DIM(io), "case", &gpio));
     req.parts    = KODE_LP_PART_SCREEN | KODE_LP_PART_CPU;
-    req.wake_pin = WAKE_POS;
+    req.wake_pin = WAKE_IO;
     rest_post(&req);
 
     n = expect_news(KODE_LP_PART_ANSWER, KODE_DENIED, 0U);
     TEST_ASSERT_EQUAL_STRING("pin: in use", n->why);
     TEST_ASSERT_EQUAL_UINT(0U, s_wake_arms);
-    khal_exp_info(WAKE_POS, &info);
+    khal_exp_info(WAKE_IO, &info);
     TEST_ASSERT_EQUAL_INT(KHAL_EXP_LENT, info.mode);
     TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_return("case"));
     lp_down();
@@ -5242,17 +5242,17 @@ TEST_CASE("an input of the header armed as a wake line is an input again after t
     khal_exp_info_t info;
 
     rest_up();
-    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_input(WAKE_POS, KHAL_GPIO_PULL_NONE));
-    req.wake_pin = WAKE_POS;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_input(WAKE_IO, KHAL_GPIO_PULL_NONE));
+    req.wake_pin = WAKE_IO;
     cpu_rest(req);
     TEST_ASSERT_EQUAL_UINT(1U, s_wake_arms);
 
     expander(LEVELS_PAD_UP, CHANGED_PAD_UP);
 
     TEST_ASSERT_EQUAL_UINT(1U, s_wake_disarms);
-    khal_exp_info(WAKE_POS, &info);
+    khal_exp_info(WAKE_IO, &info);
     TEST_ASSERT_EQUAL_INT_MESSAGE(KHAL_EXP_IN, info.mode, "the position did not go back to its owner's table");
-    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_release(WAKE_POS));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_release(WAKE_IO));
     lp_down();
 }
 
@@ -5619,17 +5619,17 @@ TEST_CASE("an input of the header with an interrupt attached is refused as a wak
 
     rest_up();
     khal_gpio_irq_attach_IgnoreAndReturn(KODE_OK);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_input(WAKE_POS, KHAL_GPIO_PULL_NONE));
-    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_irq_attach(WAKE_POS, KHAL_GPIO_IRQ_ANY_EDGE,
+    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_input(WAKE_IO, KHAL_GPIO_PULL_NONE));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_irq_attach(WAKE_IO, KHAL_GPIO_IRQ_ANY_EDGE,
                                                        &pin_listener, NULL));
     req.parts    = KODE_LP_PART_SCREEN | KODE_LP_PART_CPU;
-    req.wake_pin = WAKE_POS;
+    req.wake_pin = WAKE_IO;
     rest_post(&req);
 
     n = expect_news(KODE_LP_PART_ANSWER, KODE_DENIED, 0U);
     TEST_ASSERT_EQUAL_STRING("pin: in use", n->why);
     TEST_ASSERT_EQUAL_UINT(0U, s_wake_arms);
-    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_release(WAKE_POS));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_release(WAKE_IO));
     lp_down();
 }
 
@@ -5639,17 +5639,17 @@ TEST_CASE("an input of the header gets its own pull back after the wake", "[lowp
     khal_exp_info_t info;
 
     rest_up();
-    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_input(WAKE_POS, KHAL_GPIO_PULL_UP));
-    req.wake_pin   = WAKE_POS;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_input(WAKE_IO, KHAL_GPIO_PULL_UP));
+    req.wake_pin   = WAKE_IO;
     req.wake_level = true;                       /* the wake line pulls it down */
     cpu_rest(req);
 
     expander(LEVELS_PAD_UP, CHANGED_PAD_UP);
 
-    khal_exp_info(WAKE_POS, &info);
+    khal_exp_info(WAKE_IO, &info);
     TEST_ASSERT_EQUAL_INT(KHAL_EXP_IN, info.mode);
     TEST_ASSERT_EQUAL_INT_MESSAGE(KHAL_GPIO_PULL_UP, info.pulled, "the position kept the wake line's pull");
-    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_release(WAKE_POS));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_exp_release(WAKE_IO));
     lp_down();
 }
 

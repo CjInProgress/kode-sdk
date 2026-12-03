@@ -94,17 +94,17 @@ extern uint8_t globalCommProtectCnt;
  *      tag and what a phone presents; and the low-power mode, which powers the
  *      chip's oscillator down between uses (kdrv_st25r3916 rests the reader at
  *      boot and after every request, waking it only when the field is asked
- *      for) - the wake-up mode's opposite, a rest the host ends, not a listen
- *      the chip ends; and the listen half, because kodeOS now also emulates an
- *      NFC-A card, the reader's mirror - the chip a passive target and a
- *      worker answering the Type-2 READs (kdrv_st25r3916's emulation section).
+ *      for); the wake-up mode, in which the chip itself measures its antenna
+ *      now and then and says when it changed, with the field down
+ *      (kdrv_st25r3916_wakeup_start()); and the listen half, because kodeOS
+ *      also emulates an NFC-A card, the reader's mirror - the chip a passive
+ *      target and a worker answering the Type-2 READs (kdrv_st25r3916's
+ *      emulation section).
  * Off: NFC-B, NFC-F, NFC-V, T1T and ST25TB, technologies nothing here reads;
- *      NFC-DEP, peer-to-peer, abandoned by the phones that had it; and the
- *      wake-up mode, the chip waking itself on a field it senses, because the
- *      field only lives while somebody is asking.
+ *      and NFC-DEP, peer-to-peer, abandoned by the phones that had it.
  */
 #define RFAL_FEATURE_LISTEN_MODE            true
-#define RFAL_FEATURE_WAKEUP_MODE            false
+#define RFAL_FEATURE_WAKEUP_MODE            true
 #define RFAL_FEATURE_LOWPOWER_MODE          true
 #define RFAL_FEATURE_NFCA                   true
 #define RFAL_FEATURE_NFCB                   false

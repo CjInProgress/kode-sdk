@@ -13,6 +13,9 @@
 
 #include <string.h>
 
+#if CONFIG_KODEOS_DUMP_HTTP
+#include "khal_crc32.h"
+#endif
 #include "kode_log.h"
 
 #include "esp_app_desc.h"
@@ -27,12 +30,16 @@
  * this file for real, fails to find it regardless of the Kconfig value. */
 #if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
 #include "esp_core_dump.h"
+#include "khal_once.h"
+#include "khal_sync.h"
 #endif
-#if CONFIG_KODEOS_BOOT_ROLE_APP
+#ifndef CONFIG_IDF_TARGET_LINUX
 #include "esp_image_format.h"
-#include "esp_flash.h"
 #include "spi_flash_mmap.h"
 #include "kapps_fmt.h"
+#endif
+#if CONFIG_KODEOS_BOOT_ROLE_APP
+#include "esp_flash.h"
 #endif
 
 #if CONFIG_KODEOS_BOOT_ROLE_APP
@@ -44,6 +51,14 @@ _Static_assert(KSLOT_SEQ_STRIDE == SPI_FLASH_SEC_SIZE,
 #define SLOT_ERASE_HDR (64U * 1024U)  /* enough to kill an image header */
 
 static esp_ota_handle_t s_ota;
+static bool             s_wrote;   /**< The open session has written to the slot. */
+
+/** @brief The partition table's subtype of each kdrv_slot_id_t. */
+static const esp_partition_subtype_t SLOT_SUBTYPES[KDRV_SLOT_ID_COUNT] = {
+    ESP_PARTITION_SUBTYPE_APP_FACTORY,
+    ESP_PARTITION_SUBTYPE_APP_OTA_0,
+    ESP_PARTITION_SUBTYPE_APP_OTA_1,
+};
 
 /**
  * @brief The slot this driver writes is whichever kodeOS slot is NOT running: the OTA ping-pong.
@@ -157,6 +172,7 @@ kode_status_t kdrv_slot_begin(void)
      * asked for its next update in the moments after the last one has answered
      * for this one, so it does not make whoever asked wait for AO_Boot. */
     (void)kdrv_slot_confirm_self();
+    s_wrote = false;
     esp_err_t const err = esp_ota_begin(p, OTA_WITH_SEQUENTIAL_WRITES, &s_ota);
     if ( ESP_OK != err )
     {
@@ -181,6 +197,7 @@ kode_status_t kdrv_slot_write(const void *data, size_t len)
     {
         return KODE_DENIED;
     }
+    s_wrote = true;
     esp_err_t const err = kdrv_bounce_write(&slot_put, NULL, data, len);
     if ( ESP_OK != err )
     {
@@ -225,12 +242,12 @@ static kode_status_t slot_is_ours(void)
     return KODE_OK;
 }
 
-kode_status_t kdrv_slot_end(void)
+/**
+ * @brief Judge the image in the slot and close the session.
+ * @return KODE_OK; KODE_ERROR when the image is not an update of this firmware.
+ */
+static kode_status_t slot_judge(void)
 {
-    if ( 0 == s_ota )
-    {
-        return KODE_DENIED;
-    }
     /* esp_ota_end() hashes the image by the lengths its own header declares
      * (see kdrv_image_walk.h): one whose segments leave the slot is refused
      * here, unhashed, and the session given up. */
@@ -254,12 +271,43 @@ kode_status_t kdrv_slot_end(void)
     return slot_is_ours();
 }
 
+/**
+ * @brief Erase the head of what the session wrote, when it wrote anything.
+ *
+ * The bootloader that finds the running slot damaged boots whatever verifies
+ * in the other: an image refused or given up must not be there for it. A
+ * session that wrote nothing leaves the kodeOS from before where it was.
+ */
+static void slot_unwrite(void)
+{
+    if ( s_wrote )
+    {
+        (void)kdrv_slot_erase();
+    }
+}
+
+kode_status_t kdrv_slot_end(void)
+{
+    if ( 0 == s_ota )
+    {
+        return KODE_DENIED;
+    }
+    kode_status_t const rc = slot_judge();
+
+    if ( KODE_OK != rc )
+    {
+        slot_unwrite();
+    }
+    return rc;
+}
+
 void kdrv_slot_abort(void)
 {
     if ( 0 != s_ota )
     {
         (void)esp_ota_abort(s_ota);
         s_ota = 0;
+        slot_unwrite();
     }
 }
 
@@ -478,18 +526,12 @@ bool kdrv_slot_newer(void)
 
 kode_status_t kdrv_slot_info(kdrv_slot_id_t id, kdrv_slot_info_t *out)
 {
-    static const esp_partition_subtype_t SUBTYPES[KDRV_SLOT_ID_COUNT] = {
-        ESP_PARTITION_SUBTYPE_APP_FACTORY,
-        ESP_PARTITION_SUBTYPE_APP_OTA_0,
-        ESP_PARTITION_SUBTYPE_APP_OTA_1,
-    };
-
     if ( (NULL == out) || ((unsigned)id >= (unsigned)KDRV_SLOT_ID_COUNT) )
     {
         return KODE_DENIED;
     }
     const esp_partition_t *p =
-        esp_partition_find_first(ESP_PARTITION_TYPE_APP, SUBTYPES[id], NULL);
+        esp_partition_find_first(ESP_PARTITION_TYPE_APP, SLOT_SUBTYPES[id], NULL);
     if ( NULL == p )
     {
         return KODE_DENIED;
@@ -523,15 +565,107 @@ kode_status_t kdrv_slot_info(kdrv_slot_id_t id, kdrv_slot_info_t *out)
 
 /* ---- The crash the board kept --------------------------------------------- */
 
-kode_status_t kdrv_slot_coredump(kdrv_coredump_t *out)
-{
-    if ( NULL == out )
-    {
-        return KODE_DENIED;
-    }
-    (void)memset(out, 0, sizeof(*out));
-
 #if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+_Static_assert(KDRV_COREDUMP_SHA_HEX == (uint32_t)CONFIG_APP_RETRIEVE_LEN_ELF_SHA,
+               "kdrv_coredump_t holds every digit of the ELF SHA-256 a dump carries");
+
+#define SLOT_HEX_PER_BYTE 2U    /**< Hex digits a byte spells.             */
+#define SLOT_NIBBLE_BITS  4U    /**< Bits one hex digit spells.            */
+#define SLOT_NIBBLE_MASK  0x0FU /**< A byte's low hex digit.               */
+
+/**
+ * @brief Whether a dump's SHA is the head of an image's ELF SHA-256.
+ *
+ * @param sha    KDRV_COREDUMP_SHA_HEX lowercase hex digits, as the dump
+ *               carries them (esp_app_get_elf_sha256()'s spelling).
+ * @param digest The image's ELF SHA-256, raw, as its description holds it.
+ * @return true when all KDRV_COREDUMP_SHA_HEX digits match.
+ */
+static bool coredump_sha_is(const char *sha, const uint8_t *digest)
+{
+    static const char HEX[] = "0123456789abcdef";
+    bool              same  = true;
+
+    for ( uint32_t i = 0U; (KDRV_COREDUMP_SHA_HEX > i) && same; ++i )
+    {
+        uint8_t const byte = digest[i / SLOT_HEX_PER_BYTE];
+        uint8_t       nibble;
+
+        if ( 0U == (i % SLOT_HEX_PER_BYTE) )
+        {
+            nibble = (uint8_t)(byte >> SLOT_NIBBLE_BITS);
+        }
+        else
+        {
+            nibble = (uint8_t)(byte & SLOT_NIBBLE_MASK);
+        }
+        same = (HEX[nibble] == sha[i]);
+    }
+    return same;
+}
+
+/**
+ * @brief Whether a dump's SHA names the image of one of the three app
+ *        partitions - factory, ota_0 or ota_1 - whichever of them runs.
+ *
+ * @param sha The dump's SHA, as kdrv_coredump_t holds it.
+ * @return true when one partition's description carries that SHA.
+ */
+static bool coredump_is_kodeos(const char *sha)
+{
+    bool found = false;
+
+    for ( uint32_t id = 0U; ((uint32_t)KDRV_SLOT_ID_COUNT > id) && !found; ++id )
+    {
+        const esp_partition_t * const p =
+            esp_partition_find_first(ESP_PARTITION_TYPE_APP, SLOT_SUBTYPES[id], NULL);
+        esp_app_desc_t desc;
+
+        found = (NULL != p)
+                && (esp_ota_get_partition_description(p, &desc) == ESP_OK)
+                && coredump_sha_is(sha, desc.app_elf_sha256);
+    }
+    return found;
+}
+
+/* What the coredump partition holds, read once a boot. Proving a dump's
+ * checksum walks it 32 bytes at a time, and each flash read parks the other
+ * CPU: `info` asked in a loop starved IDLE0 until the task watchdog reset the
+ * board. A dump appears only with a panic, which ends the boot, and leaves
+ * only by kdrv_slot_coredump_erase(), so the answer holds until one of them.
+ * The console, AO_Boot, AO_Net and kgui ask from their own tasks. */
+static khal_mutex_t s_dump_lock;   /**< Guards s_dump_known and kdrv_slot_coredump()'s answer; made by coredump_lock(). */
+static bool         s_dump_known;  /**< kdrv_slot_coredump() holds this boot's answer. */
+
+/** @brief Make the dump's lock. @return true when it exists. */
+static bool coredump_lock_make(void)
+{
+    s_dump_lock = khal_mutex_create();
+    return NULL != s_dump_lock;
+}
+
+/**
+ * @brief Take the dump's lock, made by the first caller of the boot.
+ * @return true with the lock held; false when there is no memory for one.
+ */
+static bool coredump_lock(void)
+{
+    static khal_once_t lock_once;   /* the one-shot the lock is made by */
+    bool const         made = khal_once_try(&lock_once, &coredump_lock_make);
+
+    if ( made )
+    {
+        khal_mutex_lock(s_dump_lock);
+    }
+    return made;
+}
+
+/**
+ * @brief Read the coredump partition: whether a dump waits there, and whose.
+ * @param out Zeroed by the caller; filled as kdrv_slot_coredump() describes.
+ */
+static void coredump_scan(kdrv_coredump_t *out)
+{
     /* image_check() proves the checksum before anything else reads the
      * partition. ESP_ERR_NOT_FOUND is the one code that means the partition
      * really holds nothing - answer "none". Every other error (this build
@@ -541,35 +675,62 @@ kode_status_t kdrv_slot_coredump(kdrv_coredump_t *out)
      * dump sits there that this build cannot decode: answer "present" and
      * stop, with nothing else claimed - get_summary() would be reading the
      * same bytes image_check() just refused. */
-    esp_err_t const chk = esp_core_dump_image_check();
-    if ( ESP_ERR_NOT_FOUND == chk )
-    {
-        return KODE_OK;
-    }
-    if ( ESP_OK != chk )
-    {
-        out->present = true;
-        return KODE_OK;
-    }
-
+    esp_err_t const         chk     = esp_core_dump_image_check();
     esp_core_dump_summary_t summary = { 0 };
-    if ( esp_core_dump_get_summary(&summary) != ESP_OK )
-    {
-        /* The checksum is good but the summary could not be built (no
-         * crashed TCB found) - still a dump, still not claimable. */
-        out->present = true;
-        return KODE_OK;
-    }
-    out->present = true;
-    (void)snprintf(out->task, sizeof(out->task), "%s", summary.exc_task);
-    out->pc = summary.exc_pc;
 
-    /* app_elf_sha256 is a hex string, not raw digest bytes - both here and
-     * from esp_app_get_elf_sha256(), which is why a plain memcmp over the
-     * summary's own field width is enough: same encoding, same length. */
-    char running[sizeof(summary.app_elf_sha256)];
-    (void)esp_app_get_elf_sha256(running, sizeof(running));
-    out->mine = (memcmp(summary.app_elf_sha256, running, sizeof(running)) == 0);
+    if ( ESP_ERR_NOT_FOUND != chk )
+    {
+        out->present = true;
+        /* A good checksum whose summary still cannot be built (no crashed
+         * TCB found) is a dump too, and not claimable either. */
+        if ( (ESP_OK == chk) && (esp_core_dump_get_summary(&summary) == ESP_OK) )
+        {
+            (void)snprintf(out->task, sizeof(out->task), "%s", summary.exc_task);
+            out->pc = summary.exc_pc;
+
+            /* app_elf_sha256 is a hex string, not raw digest bytes - both here
+             * and from esp_app_get_elf_sha256(), which is why a plain memcmp
+             * over the summary's own field width is enough: same encoding,
+             * same length. */
+            char running[sizeof(summary.app_elf_sha256)];
+            (void)esp_app_get_elf_sha256(running, sizeof(running));
+            out->mine = (memcmp(summary.app_elf_sha256, running, sizeof(running)) == 0);
+
+            (void)snprintf(out->sha, sizeof(out->sha), "%.*s", (int)KDRV_COREDUMP_SHA_HEX,
+                           (const char *)summary.app_elf_sha256);
+            out->kodeos = coredump_is_kodeos(out->sha);
+        }
+    }
+}
+#endif /* CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH */
+
+kode_status_t kdrv_slot_coredump(kdrv_coredump_t *out)
+{
+    if ( NULL == out )
+    {
+        return KODE_DENIED;
+    }
+    (void)memset(out, 0, sizeof(*out));
+
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+    static kdrv_coredump_t dump;   /* the answer, while s_dump_known */
+
+    if ( coredump_lock() )
+    {
+        if ( !s_dump_known )
+        {
+            (void)memset(&dump, 0, sizeof(dump));
+            coredump_scan(&dump);
+            s_dump_known = true;
+        }
+        *out = dump;
+        khal_mutex_unlock(s_dump_lock);
+    }
+    else
+    {
+        /* No memory for the lock: read it every time, as with nothing kept. */
+        coredump_scan(out);
+    }
     return KODE_OK;
 #else
     /* Apps built from the SDK do not turn this on: whether a firmware keeps
@@ -577,6 +738,7 @@ kode_status_t kdrv_slot_coredump(kdrv_coredump_t *out)
     return KODE_DENIED;
 #endif
 }
+
 
 kode_status_t kdrv_slot_coredump_reason(char *buf, size_t len)
 {
@@ -604,6 +766,77 @@ kode_status_t kdrv_slot_coredump_reason(char *buf, size_t len)
     return KODE_DENIED;
 #endif
 }
+
+#if CONFIG_KODEOS_DUMP_HTTP
+kode_status_t kdrv_slot_coredump_read(uint8_t *buf, size_t cap, size_t *len, uint32_t *crc)
+{
+    if ( (NULL == buf) || (NULL == len) || (NULL == crc) )
+    {
+        return KODE_DENIED;
+    }
+
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+    /* The proof kdrv_slot_coredump() asks first: a dump whose checksum this
+     * build refuses is not read. image_get() delimits the image by the length
+     * its own header declares. */
+    size_t addr = 0U;
+    size_t size = 0U;
+
+    if ( (esp_core_dump_image_check() != ESP_OK)
+        || (esp_core_dump_image_get(&addr, &size) != ESP_OK) )
+    {
+        return KODE_DENIED;
+    }
+    if ( size > cap )
+    {
+        return KODE_NO_RESOURCES;
+    }
+
+    const esp_partition_t * const part =
+        esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                 ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+
+    if ( (NULL != part) && (addr >= part->address) )
+    {
+        err = esp_partition_read(part, addr - part->address, buf, size);
+    }
+    if ( ESP_OK != err )
+    {
+        KLOG_E(TAG, "the core dump could not be read (%s)", esp_err_to_name(err));
+        return KODE_ERROR;
+    }
+    *len = size;
+    *crc = khal_crc32(KHAL_CRC32_INIT, buf, size);
+    return KODE_OK;
+#else
+    (void)cap;
+    return KODE_DENIED;
+#endif
+}
+
+kode_status_t kdrv_slot_coredump_erase(void)
+{
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+    esp_err_t const err = esp_core_dump_image_erase();
+
+    /* Erased or half erased, the partition is read again on the next ask. */
+    if ( coredump_lock() )
+    {
+        s_dump_known = false;
+        khal_mutex_unlock(s_dump_lock);
+    }
+    if ( ESP_OK != err )
+    {
+        KLOG_E(TAG, "the core dump could not be erased (%s)", esp_err_to_name(err));
+        return KODE_ERROR;
+    }
+    return KODE_OK;
+#else
+    return KODE_DENIED;
+#endif
+}
+#endif /* CONFIG_KODEOS_DUMP_HTTP */
 
 /* ---- Where we are running ------------------------------------------------ */
 
@@ -664,6 +897,47 @@ int kdrv_reset_reason(void)
     return (int)esp_reset_reason();
 }
 
+#ifndef CONFIG_IDF_TARGET_LINUX
+/** @brief The descriptor's place in an image: after its header and its first segment's. */
+#define SLOT_DESC_OFF  (sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t))
+
+/**
+ * @brief Where in the apps region the running image starts, asked of the flash cache.
+ * @param start Receives its flash address. Not NULL.
+ * @return The region, or NULL when the image does not run from it.
+ */
+static const esp_partition_t *running_region(uint32_t *start)
+{
+    const esp_app_desc_t * const desc = esp_app_get_description();
+    const esp_partition_t * const apps =
+        esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                 (esp_partition_subtype_t)KAPPS_PART_SUBTYPE, NULL);
+    const esp_partition_t *in = NULL;
+    size_t phys = SPI_FLASH_CACHE2PHYS_FAIL;
+
+    if ( NULL != desc )
+    {
+        phys = spi_flash_cache2phys((const void *)desc);
+    }
+    if ( (SPI_FLASH_CACHE2PHYS_FAIL != phys) && (NULL != apps) )
+    {
+        *start = (uint32_t)phys - (uint32_t)SLOT_DESC_OFF;
+        if ( (apps->address <= *start) && (*start < (apps->address + apps->size)) )
+        {
+            in = apps;
+        }
+    }
+    return in;
+}
+
+bool kdrv_running_in_apps(void)
+{
+    uint32_t start = 0U;
+
+    return NULL != running_region(&start);
+}
+#endif /* !CONFIG_IDF_TARGET_LINUX */
+
 #if CONFIG_KODEOS_BOOT_ROLE_APP
 /* ---- Flash-write guard for an app running in place from the region ---------
  *
@@ -680,11 +954,10 @@ int kdrv_reset_reason(void)
  * These two wraps answer for an app. They exist only under ROLE_APP: kodeOS
  * itself (ROLE_OS) runs from a real APP partition, needs neither, and is left
  * byte-for-byte unchanged - the CMakeLists gates the --wrap flags the same
- * way. This is the SDK side of the Arduino variant's kode_flash_guard.cpp,
- * one mechanism for the one problem. The known limit is the same too: --wrap
- * redirects only undefined references, so a direct esp_ota_begin() inside an
- * app still reaches the real symbol and aborts; an app has no OTA slot to
- * write anyway.
+ * way. A sketch links with the same two wraps: they are in the Arduino
+ * libraries' link flags. The known limit: --wrap redirects only undefined
+ * references, so a direct esp_ota_begin() inside an app still reaches the
+ * real symbol and aborts; an app has no OTA slot to write anyway.
  */
 
 /** @brief The real lookup, still linked, used when the image cannot be found. */
@@ -704,25 +977,9 @@ const esp_partition_t *__wrap_esp_ota_get_running_partition(void)
         return &part;
     }
 
-    const esp_app_desc_t *desc = esp_app_get_description();
-    if ( NULL == desc )
-    {
-        return __real_esp_ota_get_running_partition();
-    }
-    size_t const phys = spi_flash_cache2phys((const void *)desc);
-    if ( SPI_FLASH_CACHE2PHYS_FAIL == phys )
-    {
-        return __real_esp_ota_get_running_partition();
-    }
-    /* The descriptor sits at image offset 0x20 (24-byte image header + one
-     * 8-byte segment header), so the image starts 0x20 below it. */
-    uint32_t const start = (uint32_t)phys - 0x20U;
-
-    const esp_partition_t *apps =
-        esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
-                                 (esp_partition_subtype_t)KAPPS_PART_SUBTYPE, NULL);
-    if ( (NULL == apps) || (start < apps->address)
-        || ((apps->address + apps->size) <= start) )
+    uint32_t start = 0U;
+    const esp_partition_t * const apps = running_region(&start);
+    if ( NULL == apps )
     {
         return __real_esp_ota_get_running_partition();
     }

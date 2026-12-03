@@ -304,6 +304,112 @@ TEST_CASE("a control byte is ignored, not buffered", "[log_ao]")
     TEST_ASSERT_EQUAL_STRING("ab", published());
 }
 
+/** @brief Feed bytes in, @p n of them, the way the reader task would. */
+static void type_bytes(const uint8_t *b, size_t n)
+{
+    for ( size_t i = 0U; n > i; ++i )
+    {
+        type(b[i]);
+    }
+}
+
+/* UTF-8 has one place in the grammar, a quoted value: a name typed on the
+ * cable reaches the parser byte for byte, and the echo shows it. */
+TEST_CASE("a byte past ASCII inside a quoted value is taken and echoed",
+          "[log_ao][utf8]")
+{
+    log_fresh();
+
+    type_str("wifi_join ssid=\"Caf");
+    type(0xC3U);
+    type(0xA9U);
+    type_str("\"\r");
+
+    TEST_ASSERT_EQUAL_STRING("wifi_join ssid=\"Caf\xC3\xA9\"", published());
+    TEST_ASSERT_EQUAL_STRING("kode> wifi_join ssid=\"Caf\xC3\xA9\"\r\n", fake_console_out());
+}
+
+/* Outside a quote the grammar has no use for them: a key, a bare value, the
+ * byte right after `=`, past a closing quote. They are dropped there as a
+ * control byte is. */
+TEST_CASE("a byte past ASCII outside a quoted value is ignored, not buffered",
+          "[log_ao][utf8]")
+{
+    static const uint8_t utf8[] = { 0xC3U, 0xA9U };
+
+    log_fresh();
+
+    type_str("wi");
+    type_bytes(utf8, sizeof(utf8));
+    type_str("fi_join a=b");
+    type_bytes(utf8, sizeof(utf8));
+    type_str(" c=");
+    type_bytes(utf8, sizeof(utf8));
+    type_str(" d=\"e\"");
+    type_bytes(utf8, sizeof(utf8));
+    type('\r');
+
+    TEST_ASSERT_EQUAL_STRING("wifi_join a=b c= d=\"e\"", published());
+}
+
+/* An escaped quote keeps the value open and an escaped backslash does not
+ * close it, as the parser reads them; a value opened after a bare `=` later
+ * in the token is no quote. */
+TEST_CASE("escapes keep a quoted value open, and only the first `=` opens one",
+          "[log_ao][utf8]")
+{
+    log_fresh();
+
+    type_str("x a=\"\\\"");
+    type(0xC3U);
+    type(0xA9U);
+    type_str("\\\\");
+    type(0xC3U);
+    type(0xA9U);
+    type_str("\" b=c=\"");
+    type(0xC3U);
+    type_str("\"\r");
+
+    TEST_ASSERT_EQUAL_STRING("x a=\"\\\"\xC3\xA9\\\\\xC3\xA9\" b=c=\"\"", published());
+}
+
+/* A character on the glass of the terminal is one column, however many
+ * bytes it took: one backspace rubs it out whole. */
+TEST_CASE("backspace takes a whole UTF-8 character and rubs out one column",
+          "[log_ao][utf8]")
+{
+    static const uint8_t two[]  = { 0xC3U, 0xA9U };
+    static const uint8_t four[] = { 0xF0U, 0x9FU, 0x98U, 0x80U };
+
+    log_fresh();
+
+    type_str("a=\"b");
+    type_bytes(two, sizeof(two));
+    type(0x7fU);
+    type_bytes(four, sizeof(four));
+    type(0x08U);
+    type_str("\"\r");
+
+    TEST_ASSERT_EQUAL_STRING("a=\"b\"", published());
+    TEST_ASSERT_EQUAL_STRING("kode> a=\"b\xC3\xA9\b \b\xF0\x9F\x98\x80\b \b\"\r\n",
+                             fake_console_out());
+}
+
+/* A continuation byte with no lead before it is a character of its own: the
+ * backspace takes it and leaves the ASCII before it. */
+TEST_CASE("backspace over a stray continuation byte takes that byte alone",
+          "[log_ao][utf8]")
+{
+    log_fresh();
+
+    type_str("a=\"bc");
+    type(0xA9U);
+    type(0x7fU);
+    type_str("\"\r");
+
+    TEST_ASSERT_EQUAL_STRING("a=\"bc\"", published());
+}
+
 /* ---- The line that does not fit -------------------------------------------- */
 
 /* A line silently cut in half is a protocol lie. Over the cable a human sees
@@ -626,7 +732,8 @@ TEST_CASE("the reader retries a full pool, then gives the byte up and counts it"
     fake_console_feed_byte((int)'x');
 
     TEST_ASSERT_EQUAL_UINT32(before_drop + 1U, console_rx_dropped());
-    TEST_ASSERT_GREATER_THAN_UINT32(before_ms, khal_time_ms());
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(KHAL_CONSOLE_TX_HOLD_MS,
+                                        khal_time_ms() - before_ms);
 
     /* Not merely counted: nothing was posted either. A queue that somehow
      * got an event here would mean the byte was both dropped and kept. */
@@ -634,6 +741,54 @@ TEST_CASE("the reader retries a full pool, then gives the byte up and counts it"
     TEST_ASSERT_NOT_EQUAL_INT(pdTRUE, xQueueReceive(AO_Log->eQueue, &stray, 0U));
 
     drain_pool(held, n);
+}
+
+/* What wedge_release() holds, and the time it counts from. */
+static const QEvt *s_wedge[RX_FILL_MAX];
+static size_t      s_wedge_n;
+static uint32_t    s_wedge_from_ms;
+
+/** @brief Keep the pool full until a write to the cable would have let AO_Log go, then free it. */
+static void wedge_release(void)
+{
+    if ( (khal_time_ms() - s_wedge_from_ms) < KHAL_CONSOLE_TX_WAIT_MS )
+    {
+        fake_time_delay_hook(&wedge_release);
+    }
+    else
+    {
+        drain_pool(s_wedge, s_wedge_n);
+        s_wedge_n = 0U;
+    }
+}
+
+/* A host that stops reading its output holds AO_Log in a write to the cable
+ * for KHAL_CONSOLE_TX_WAIT_MS, while the cable makes the host wait. The
+ * reader waits it out too: the byte arrives and nothing is counted. */
+TEST_CASE("the reader outlasts a write to the cable that holds AO_Log",
+          "[log_ao]")
+{
+    log_fresh();
+    reader_ready();
+
+    s_wedge_n = fill_pool(s_wedge);
+    TEST_ASSERT_GREATER_THAN_UINT(0U, s_wedge_n);
+    s_wedge_from_ms = khal_time_ms();
+    uint32_t const before_drop = console_rx_dropped();
+    fake_time_delay_hook(&wedge_release);
+
+    fake_console_feed_byte((int)'q');
+
+    TEST_ASSERT_EQUAL_UINT32(before_drop, console_rx_dropped());
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(KHAL_CONSOLE_TX_WAIT_MS,
+                                        khal_time_ms() - s_wedge_from_ms);
+    const QEvt *e = NULL;
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xQueueReceive(AO_Log->eQueue, &e, 0U));
+    TEST_ASSERT_EQUAL_INT(CONSOLE_BYTE_SIG, e->sig);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)'q', ((ConsoleByteEvt const *)e)->byte);
+    QF_gc(e);
+
+    fake_time_delay_hook(NULL);
 }
 
 /* The byte path leaves KQP_BYTE_POOL_MARGIN blocks to everybody else: with
@@ -1460,6 +1615,22 @@ TEST_CASE("a bounce request while one runs does nothing, and one after it bounce
     TEST_ASSERT_EQUAL_UINT_MESSAGE(2U, fake_console_pad_offs(), "a request after a bounce was not served");
     TEST_ASSERT_EQUAL_UINT(2U, fake_console_pad_ons());
     TEST_ASSERT_TRUE(fake_console_pad_on());
+    log_settle();
+}
+
+/* A port whose driver is the app's has no frame count and no pad to give:
+ * the request is answered at once and nothing is armed. */
+TEST_CASE("a cable port the console does not drive is never bounced, and that is said", "[log_ao]")
+{
+    log_fresh();
+    qf_support_margin_queue(AO_Log);
+    fake_console_deny_port(true);
+
+    bounce_ask();
+    log_wait_ms(KHAL_CONSOLE_FRAME_WAIT_MS + KHAL_CONSOLE_OFF_BUS_MS);
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, fake_console_pad_calls(), "AO_Log asked a port the app drives for its pad");
+    TEST_ASSERT_TRUE_MESSAGE(captured_has("none to show the host"), "the refusal was not said");
     log_settle();
 }
 

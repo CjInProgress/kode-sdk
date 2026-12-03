@@ -8,29 +8,40 @@
 #include <string.h>
 
 /*
- * The header of a short, single, well-known record:
+ * The header of a single, well-known record:
  *   MB 1  it is the first record
  *   ME 1  and the last
  *   CF 0  not chunked
- *   SR 1  the payload length fits one byte
+ *   SR    the payload length fits one byte, or takes four
  *   IL 0  no ID field
  *   TNF 1 NFC Forum well-known type
  */
-#define HDR_SR_WKT     0xD1U
+#define HDR_WKT        0xC1U
 #define TYPE_URI       'U'
 #define TYPE_TEXT      'T'
+#define TYPE_LEN       1U      /**< Bytes of either type.                */
 
+#define HDR_CF_BIT     0x20U   /**< A chunk: the payload goes on.        */
 #define HDR_SR_BIT     0x10U   /**< Short record.                        */
 #define HDR_IL_BIT     0x08U   /**< An ID field follows the type.        */
+#define HDR_TNF_MASK   0x07U   /**< What the type is.                    */
 
 #define TLV_NULL       0x00U
 #define TLV_LONG_LEN   0xFFU   /**< The length is the next two bytes.    */
+#define TLV_HDR        2U      /**< The tag and a one-byte length.       */
+#define TLV_HDR_LONG   4U      /**< The tag and a three-byte length.     */
 
 #define SHORT_MAX      255U    /**< The largest payload a short record has. */
+#define SHORT_HDR      3U      /**< Its bytes before the type.           */
+#define LONG_HDR       6U      /**< A long record's.                     */
+#define LEN_BYTES      4U      /**< Bytes of a long record's length.     */
 #define TLV_SHORT_MAX  254U    /**< The largest message a one-byte TLV has. */
+#define TLV_LONG_MAX   65534U  /**< And a three-byte one.                */
 #define LANG_MAX       63U     /**< Six bits of the status byte.         */
 #define TEXT_UTF16     0x80U   /**< Status byte bit 7.                   */
 #define TEXT_LANG_MASK 0x3FU
+#define BYTE_BITS      8U
+#define BYTE_MASK      0xFFU
 
 /** @brief The prefixes worth spending a code on, longest first. */
 static const struct {
@@ -127,6 +138,52 @@ static uint8_t uri_split(const char *uri, const char **rest)
     return 0U;
 }
 
+/**
+ * @brief Write a single well-known record's header, short or long by its
+ *        payload.
+ *
+ * @param type    The record's one-letter type.
+ * @param pay_len Bytes of payload that follow.
+ * @param out     Out: the header.
+ * @param cap     How many bytes @p out holds, for the header and the payload.
+ * @return How many bytes were written; 0 when the record does not fit.
+ */
+static size_t record_open(uint8_t type, size_t pay_len, uint8_t *out, size_t cap)
+{
+    const bool is_short = SHORT_MAX >= pay_len;
+    size_t     head     = LONG_HDR + TYPE_LEN;
+    size_t     k        = 0U;
+
+    if ( is_short )
+    {
+        head = SHORT_HDR + TYPE_LEN;
+    }
+    if ( (head + pay_len) > cap )
+    {
+        return 0U;
+    }
+    out[0] = (uint8_t)HDR_WKT;
+    out[1] = (uint8_t)TYPE_LEN;
+    k      = 2U;
+    if ( is_short )
+    {
+        out[0] |= (uint8_t)HDR_SR_BIT;
+        out[k]  = (uint8_t)pay_len;
+        ++k;
+    }
+    else
+    {
+        for ( size_t i = 0U; LEN_BYTES > i; ++i )
+        {
+            out[k] = (uint8_t)((pay_len >> (BYTE_BITS * (LEN_BYTES - 1U - i))) & BYTE_MASK);
+            ++k;
+        }
+    }
+    out[k] = type;
+    ++k;
+    return k;
+}
+
 kode_status_t knfc_ndef_make_uri(const char *uri, uint8_t *out, size_t cap,
                                  size_t *used)
 {
@@ -138,27 +195,19 @@ kode_status_t knfc_ndef_make_uri(const char *uri, uint8_t *out, size_t cap,
     const char *rest = NULL;
     uint8_t     code = uri_split(uri, &rest);
     size_t      len  = strlen(rest);
-    size_t      pay  = 1U + len;
+    size_t      k    = record_open((uint8_t)TYPE_URI, 1U + len, out, cap);
 
-    if ( SHORT_MAX < pay )
+    if ( 0U == k )
     {
         return KODE_NO_RESOURCES;
     }
-    if ( (4U + pay) > cap )
-    {
-        return KODE_NO_RESOURCES;
-    }
-
-    out[0] = HDR_SR_WKT;
-    out[1] = 1U;
-    out[2] = (uint8_t)pay;
-    out[3] = (uint8_t)TYPE_URI;
-    out[4] = code;
+    out[k] = code;
+    ++k;
     if ( 0U < len )
     {
-        (void)memcpy(&out[5], rest, len);
+        (void)memcpy(&out[k], rest, len);
     }
-    *used = 5U + len;
+    *used = k + len;
     return KODE_OK;
 }
 
@@ -181,25 +230,12 @@ kode_status_t knfc_ndef_make_text(const char *text, const char *lang,
         return KODE_DENIED;
     }
 
-    size_t pay = 1U + lang_len + txt_len;
-    if ( SHORT_MAX < pay )
-    {
-        return KODE_NO_RESOURCES;
-    }
-    if ( (4U + pay) > cap )
-    {
-        return KODE_NO_RESOURCES;
-    }
+    size_t k = record_open((uint8_t)TYPE_TEXT, 1U + lang_len + txt_len, out, cap);
 
-    size_t k = 0U;
-    out[k] = HDR_SR_WKT;
-    ++k;
-    out[k] = 1U;
-    ++k;
-    out[k] = (uint8_t)pay;
-    ++k;
-    out[k] = (uint8_t)TYPE_TEXT;
-    ++k;
+    if ( 0U == k )
+    {
+        return KODE_NO_RESOURCES;
+    }
     /* Bit 7 clear is UTF-8; the low six bits are the language's length. */
     out[k] = (uint8_t)(lang_len & TEXT_LANG_MASK);
     ++k;
@@ -217,36 +253,47 @@ kode_status_t knfc_ndef_make_text(const char *text, const char *lang,
 kode_status_t knfc_ndef_wrap_tlv(const uint8_t *msg, size_t msg_len,
                                  uint8_t *out, size_t cap, size_t *used)
 {
+    size_t head = TLV_HDR;
+
     if ( (NULL == msg) || (NULL == out) || (NULL == used) )
     {
         return KODE_DENIED;
     }
     if ( TLV_SHORT_MAX < msg_len )
     {
-        return KODE_NO_RESOURCES;
+        head = TLV_HDR_LONG;
     }
-    if ( (msg_len + KNFC_TLV_WRAP_BYTES) > cap )
+    if ( (TLV_LONG_MAX < msg_len) || ((head + msg_len + 1U) > cap) )
     {
         return KODE_NO_RESOURCES;
     }
 
     out[0] = (uint8_t)KNFC_TLV_NDEF;
-    out[1] = (uint8_t)msg_len;
-    (void)memcpy(&out[2], msg, msg_len);
-    out[2U + msg_len] = (uint8_t)KNFC_TLV_TERMINATOR;
-    *used = msg_len + KNFC_TLV_WRAP_BYTES;
+    if ( TLV_HDR == head )
+    {
+        out[1] = (uint8_t)msg_len;
+    }
+    else
+    {
+        out[1] = (uint8_t)TLV_LONG_LEN;
+        out[2] = (uint8_t)(msg_len >> BYTE_BITS);
+        out[3] = (uint8_t)(msg_len & BYTE_MASK);
+    }
+    (void)memcpy(&out[head], msg, msg_len);
+    out[head + msg_len] = (uint8_t)KNFC_TLV_TERMINATOR;
+    *used = head + msg_len + 1U;
     return KODE_OK;
 }
 
-kode_status_t knfc_ndef_find_tlv(const uint8_t *data, size_t len, size_t *off,
-                                 size_t *msg_len)
+kode_status_t knfc_ndef_span(const uint8_t *data, size_t len, size_t *off,
+                             size_t *msg_len)
 {
+    size_t i = 0U;
+
     if ( (NULL == data) || (NULL == off) || (NULL == msg_len) )
     {
         return KODE_DENIED;
     }
-
-    size_t i = 0U;
     while ( i < len )
     {
         uint8_t t = data[i];
@@ -255,41 +302,29 @@ kode_status_t knfc_ndef_find_tlv(const uint8_t *data, size_t len, size_t *off,
             ++i;
             continue;
         }
-        if ( (uint8_t)KNFC_TLV_TERMINATOR == t )
-        {
-            return KODE_ERROR;
-        }
-        if ( (i + 1U) >= len )
+        if ( ((uint8_t)KNFC_TLV_TERMINATOR == t) || ((i + 1U) >= len) )
         {
             return KODE_ERROR;
         }
 
         size_t l   = data[i + 1U];
-        size_t hdr = 2U;
+        size_t hdr = TLV_HDR;
         if ( TLV_LONG_LEN == l )
         {
             if ( (i + 3U) >= len )
             {
                 return KODE_ERROR;
             }
-            l   = ((size_t)data[i + 2U] << 8) | (size_t)data[i + 3U];
-            hdr = 4U;
+            l   = ((size_t)data[i + 2U] << BYTE_BITS) | (size_t)data[i + 3U];
+            hdr = TLV_HDR_LONG;
         }
-
         if ( (uint8_t)KNFC_TLV_NDEF == t )
         {
-            i += hdr;
-            if ( (0U == l) || (i >= len) )
+            if ( 0U == l )
             {
                 return KODE_ERROR;
             }
-            /* A tag that claims more than it holds is truncated, not a
-             * reason to give up: what is there is still readable. */
-            if ( (len - i) < l )
-            {
-                l = len - i;
-            }
-            *off     = i;
+            *off     = i + hdr;
             *msg_len = l;
             return KODE_OK;
         }
@@ -299,186 +334,162 @@ kode_status_t knfc_ndef_find_tlv(const uint8_t *data, size_t len, size_t *off,
 }
 
 /**
- * @brief Copy a URI record's payload out, prefix expanded.
+ * @brief Say what a record carries, by its type and the head of its payload.
  *
- * @param pay     The payload: one prefix code, then the rest.
- * @param pay_len How long it is.
- * @param out     Out: the URI, NUL-terminated.
- * @param cap     How many bytes @p out holds.
- * @return KODE_OK, or KODE_NO_RESOURCES when it does not fit.
+ * A 'U' or a 'T' whose payload does not hold what the type promises, or that
+ * is one piece of a chunked record, stays KNFC_REC_OTHER with its payload
+ * whole.
+ *
+ * @param rec     In and out: the record, @c data and @c data_len its payload.
+ * @param chunked Whether the payload goes on in the next record.
  */
-static kode_status_t take_uri(const uint8_t *pay, size_t pay_len, char *out,
-                              size_t cap)
+static void record_classify(knfc_ndef_rec_t *rec, bool chunked)
 {
-    uint8_t     code = pay[0];
-    const char *pre  = "";
-    if ( (uint8_t)(sizeof(READ_PREFIXES) / sizeof(READ_PREFIXES[0])) > code )
-    {
-        pre = READ_PREFIXES[code];
-    }
+    const bool known = (KNFC_TNF_WELL_KNOWN == rec->tnf) && (TYPE_LEN == rec->type_len)
+                    && !chunked && (0U < rec->data_len);
 
-    size_t pre_len  = strlen(pre);
-    size_t body_len = pay_len - 1U;
-    if ( (pre_len + body_len + 1U) > cap )
+    rec->kind   = KNFC_REC_OTHER;
+    rec->prefix = "";
+    if ( known && ((uint8_t)TYPE_URI == rec->type[0]) )
     {
-        return KODE_NO_RESOURCES;
+        const uint8_t code = rec->data[0];
+
+        rec->kind = KNFC_REC_URI;
+        if ( (uint8_t)(sizeof(READ_PREFIXES) / sizeof(READ_PREFIXES[0])) > code )
+        {
+            rec->prefix = READ_PREFIXES[code];
+        }
+        rec->data      = &rec->data[1];
+        rec->data_len -= 1U;
     }
-    (void)memcpy(out, pre, pre_len);
-    if ( 0U < body_len )
+    else if ( known && ((uint8_t)TYPE_TEXT == rec->type[0]) )
     {
-        (void)memcpy(&out[pre_len], &pay[1], body_len);
+        const uint8_t status = rec->data[0];
+        const size_t  head   = 1U + (size_t)(status & TEXT_LANG_MASK);
+
+        /* A UTF-16 text is not one a string can show. */
+        if ( ((status & TEXT_UTF16) == 0U) && (head <= rec->data_len) )
+        {
+            rec->kind      = KNFC_REC_TEXT;
+            rec->data      = &rec->data[head];
+            rec->data_len -= head;
+        }
     }
-    out[pre_len + body_len] = '\0';
-    return KODE_OK;
+    else
+    {
+        /* Another type: the payload as it is. */
+    }
 }
 
-/**
- * @brief Copy a Text record's payload out, language stripped.
- *
- * @param pay     The payload: a status byte, the language, the text.
- * @param pay_len How long it is.
- * @param out     Out: the text, NUL-terminated.
- * @param cap     How many bytes @p out holds.
- * @return KODE_OK, KODE_NO_RESOURCES when it does not fit, KODE_ERROR when
- *         the record is UTF-16 or its language length is a lie.
- */
-static kode_status_t take_text(const uint8_t *pay, size_t pay_len, char *out,
-                               size_t cap)
+kode_status_t knfc_ndef_next(const uint8_t *msg, size_t len, size_t *pos,
+                             knfc_ndef_rec_t *rec)
 {
-    uint8_t status = pay[0];
-    size_t  lang   = (size_t)(status & TEXT_LANG_MASK);
-
-    /* UTF-16 is stepped over rather than dumped: raw bytes would produce a
-     * string that looks like a result and is not. */
-    if ( (status & TEXT_UTF16) != 0U )
-    {
-        return KODE_ERROR;
-    }
-    if ( (lang + 1U) > pay_len )
-    {
-        return KODE_ERROR;
-    }
-
-    size_t body_len = pay_len - 1U - lang;
-    if ( (body_len + 1U) > cap )
-    {
-        return KODE_NO_RESOURCES;
-    }
-    if ( 0U < body_len )
-    {
-        (void)memcpy(out, &pay[1U + lang], body_len);
-    }
-    out[body_len] = '\0';
-    return KODE_OK;
-}
-
-kode_status_t knfc_ndef_parse(const uint8_t *data, size_t len, char *out,
-                              size_t cap, knfc_ndef_kind_t *kind)
-{
-    if ( (NULL == data) || (NULL == out) || (0U == cap) )
+    if ( (NULL == msg) || (NULL == pos) || (NULL == rec) )
     {
         return KODE_DENIED;
     }
 
-    size_t        off = 0U;
-    size_t        msg = 0U;
-    kode_status_t rc  = knfc_ndef_find_tlv(data, len, &off, &msg);
-    if ( KODE_OK != rc )
+    size_t p = *pos;
+    if ( (p >= len) || ((len - p) < SHORT_HDR) )
     {
-        return rc;
+        return KODE_ERROR;
     }
 
-    size_t p   = off;
-    size_t end = off + msg;
-    while ( p < end )
+    const uint8_t hdr      = msg[p];
+    const size_t  type_len = msg[p + 1U];
+    size_t        pay_len  = msg[p + 2U];
+    size_t        id_len   = 0U;
+
+    p += SHORT_HDR;
+    if ( (hdr & HDR_SR_BIT) == 0U )
     {
-        uint8_t hdr = data[p];
-        bool    sr  = (hdr & HDR_SR_BIT) != 0U;
-        bool    il  = (hdr & HDR_IL_BIT) != 0U;
-        size_t  q   = p + 1U;
-        if ( q >= end )
+        if ( (len - *pos) < LONG_HDR )
         {
-            break;
+            return KODE_ERROR;
         }
-
-        size_t type_len = data[q];
-        ++q;
-
-        size_t pay_len = 0U;
-        if ( sr )
+        for ( size_t i = 1U; LEN_BYTES > i; ++i )
         {
-            if ( q >= end )
+            pay_len = (pay_len << BYTE_BITS) | (size_t)msg[p];
+            ++p;
+        }
+    }
+    if ( (hdr & HDR_IL_BIT) != 0U )
+    {
+        if ( p >= len )
+        {
+            return KODE_ERROR;
+        }
+        id_len = msg[p];
+        ++p;
+    }
+    /* Against what is left rather than by adding: a length that lies can be
+     * big enough to wrap. */
+    if ( ((type_len + id_len) > (len - p)) || (pay_len > ((len - p) - (type_len + id_len))) )
+    {
+        return KODE_ERROR;
+    }
+
+    rec->tnf      = (uint8_t)(hdr & HDR_TNF_MASK);
+    rec->type     = &msg[p];
+    rec->type_len = type_len;
+    rec->data     = &msg[p + type_len + id_len];
+    rec->data_len = pay_len;
+    record_classify(rec, (hdr & HDR_CF_BIT) != 0U);
+    *pos = p + type_len + id_len + pay_len;
+    return KODE_OK;
+}
+
+/**
+ * @brief Copy a link's prefix and the rest of it, or a text, as a string.
+ *
+ * @param rec A link or a text.
+ * @param out Out: the string.
+ * @param cap How many bytes @p out holds, terminator included.
+ * @return KODE_OK, or KODE_NO_RESOURCES when it does not fit.
+ */
+static kode_status_t record_show(const knfc_ndef_rec_t *rec, char *out, size_t cap)
+{
+    const size_t pre = strlen(rec->prefix);
+
+    if ( (pre + rec->data_len + 1U) > cap )
+    {
+        return KODE_NO_RESOURCES;
+    }
+    (void)memcpy(out, rec->prefix, pre);
+    if ( 0U < rec->data_len )
+    {
+        (void)memcpy(&out[pre], rec->data, rec->data_len);
+    }
+    out[pre + rec->data_len] = '\0';
+    return KODE_OK;
+}
+
+kode_status_t knfc_ndef_first(const uint8_t *msg, size_t len, char *out,
+                              size_t cap, knfc_ndef_kind_t *kind)
+{
+    knfc_ndef_rec_t rec;
+    size_t          pos = 0U;
+
+    if ( (NULL == msg) || (NULL == out) || (0U == cap) )
+    {
+        return KODE_DENIED;
+    }
+    while ( KODE_OK == knfc_ndef_next(msg, len, &pos, &rec) )
+    {
+        if ( KNFC_REC_OTHER != rec.kind )
+        {
+            kode_status_t rc = record_show(&rec, out, cap);
+
+            if ( (KODE_OK == rc) && (NULL != kind) )
             {
-                break;
-            }
-            pay_len = data[q];
-            ++q;
-        }
-        else
-        {
-            if ( (q + 3U) >= end )
-            {
-                break;
-            }
-            pay_len = ((size_t)data[q] << 24) | ((size_t)data[q + 1U] << 16)
-                    | ((size_t)data[q + 2U] << 8) | (size_t)data[q + 3U];
-            q += 4U;
-        }
-
-        size_t id_len = 0U;
-        if ( il )
-        {
-            if ( q >= end )
-            {
-                break;
-            }
-            id_len = data[q];
-            ++q;
-        }
-        if ( (q + type_len + id_len) > end )
-        {
-            break;
-        }
-
-        const uint8_t *type = &data[q];
-        q += type_len + id_len;
-        if ( (q + pay_len) > end )
-        {
-            pay_len = end - q;
-        }
-
-        if ( (1U == type_len) && (1U <= pay_len) && (TYPE_URI == type[0]) )
-        {
-            rc = take_uri(&data[q], pay_len, out, cap);
-            if ( KODE_OK == rc )
-            {
-                if ( NULL != kind )
+                *kind = KNFC_NDEF_TEXT;
+                if ( KNFC_REC_URI == rec.kind )
                 {
                     *kind = KNFC_NDEF_URI;
                 }
             }
             return rc;
         }
-
-        if ( (1U == type_len) && (1U <= pay_len) && (TYPE_TEXT == type[0]) )
-        {
-            rc = take_text(&data[q], pay_len, out, cap);
-            if ( KODE_OK == rc )
-            {
-                if ( NULL != kind )
-                {
-                    *kind = KNFC_NDEF_TEXT;
-                }
-                return KODE_OK;
-            }
-            if ( KODE_NO_RESOURCES == rc )
-            {
-                return rc;
-            }
-            /* KODE_ERROR here means "not one this can show" - keep looking. */
-        }
-
-        p = q + pay_len;
     }
     return KODE_ERROR;
 }

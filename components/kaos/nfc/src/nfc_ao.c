@@ -19,6 +19,7 @@
 #include "kdrv_st25r3916.h"
 #include "khal_identity.h"
 #include "khal_sync.h"
+#include "khal_system.h"
 #include "khal_time.h"
 #include "knfc_emulate.h"
 #include "knfc_mfc.h"
@@ -37,8 +38,17 @@ Q_DEFINE_THIS_MODULE("nfc_ao")
 _Static_assert(sizeof(NfcCard) == sizeof(knfc_emu_card_t),
                "an ask's card is copied into the driver's by size");
 
-/** @brief The pump's period: one discovery step, or one listen burst. */
+/** @brief The pump's period: one listen burst, one batch of a sweep or a dump, one look at an emulation. */
 #define NFC_TICK_MS  10U
+
+/** @brief The pump's period while a discovery looks for a tag: one step of the reader's state machine. */
+#define NFC_DISC_TICK_MS  2U
+
+/** @brief The period of a look at the chip while it watches its antenna, ms. */
+#define NFC_WATCH_TICK_MS  50U
+
+/** @brief Slots an end of a watch leaves free in the queue: it is asked again until it is done. */
+#define NFC_WATCH_END_MARGIN  2U
 
 /** @brief What kind of request is in flight. */
 typedef enum {
@@ -49,6 +59,7 @@ typedef enum {
     REQ_SWEEP,   /**< A Mifare dictionary sweep.              */
     REQ_DUMP,    /**< A Mifare full-card dump.                */
     REQ_FIELD,   /**< A listen window: NFC_FIELD_REQ_SIG.     */
+    REQ_WATCH,   /**< A wait for a touch: NFC_WATCH_REQ_SIG.  */
     REQ_EMU,     /**< A held emulation window: NFC_EMU_REQ_SIG. */
     REQ_CERT,    /**< A held FCC certification carrier (cert build only). */
 } req_kind_t;
@@ -67,6 +78,7 @@ typedef struct {
     size_t     *n;
     bool       *is_uri; /**< For REQ_NDEF reads: the record's kind. */
     bool        write;
+    bool        raw;    /**< For REQ_NDEF reads: the whole message.  */
     bool        uri;
     uint32_t   *rc;     /**< For REQ_TAG, REQ_NDEF and REQ_FIELD. */
     QActive    *who;    /**< Set when an AO asked: the answer is posted. */
@@ -138,6 +150,7 @@ typedef struct {
      * the request event is recycled long before a tag turns up. */
     char     ask_text[KQP_NFC_TEXT_MAX];
     bool     ask_uri;
+    size_t   ask_len;     /**< Bytes a message ask was given.               */
 #if CONFIG_KODE_LOWPOWER
     uint8_t  lp_who;      /**< The id lowpower_join() gave.                 */
 #endif
@@ -155,6 +168,7 @@ static void row_retry(Nfc * const me);
 static void dump_step(Nfc * const me);
 static void dump_finish(Nfc * const me);
 static void dump_refuse(Nfc * const me, QActive *who);
+static void sweep_refuse(Nfc * const me, QActive *who, uint8_t block);
 
 /* ---- The asks: kode_sys's requests, answered to the asking AO --------------
  * One door per asker and kind: an ask takes it, the answer opens it again
@@ -236,15 +250,27 @@ static bool timer_stale(QTimeEvt * const te, bool live)
     return stale;
 }
 
-/** @brief Arm the pump for its next pass, NFC_TICK_MS from now. */
-static void tick_arm(Nfc * const me)
+/** @brief Arm the pump for its next pass, @p ms from now. */
+static void tick_arm_in(Nfc * const me, uint32_t ms)
 {
     if ( timer_stale(&me->tick, me->tick_live) )
     {
         me->tick_stale += 1U;
     }
     me->tick_live = true;
-    QTimeEvt_armX(&me->tick, KQP_TICKS_PER_MS(NFC_TICK_MS), 0U);
+    QTimeEvt_armX(&me->tick, ms_ticks(ms), 0U);
+}
+
+/** @brief Arm the pump for its next pass, NFC_TICK_MS from now. */
+static void tick_arm(Nfc * const me)
+{
+    tick_arm_in(me, NFC_TICK_MS);
+}
+
+/** @brief Arm the pump for the next step of a discovery, NFC_DISC_TICK_MS from now. */
+static void disc_tick_arm(Nfc * const me)
+{
+    tick_arm_in(me, NFC_DISC_TICK_MS);
 }
 
 /** @brief Stop the pump. */
@@ -460,17 +486,7 @@ static void req_empty(Nfc * const me)
     }
     if ( REQ_SWEEP == r->kind )
     {
-        NfcKeysRspEvt *ev = Q_NEW_X(NfcKeysRspEvt, 0U, NFC_KEYS_RSP_SIG);
-        if ( NULL != ev )
-        {
-            (void)memset(ev, 0, sizeof(*ev));
-            ev->super.sig = (QSignal)NFC_KEYS_RSP_SIG;
-            ev->block     = me->sweep_block;
-            if ( NULL != me->sweep_who )
-            {
-                QACTIVE_POST(me->sweep_who, &ev->super, &me->super);
-            }
-        }
+        sweep_refuse(me, me->sweep_who, me->sweep_block);
         me->sweep_who = NULL;
         me->windows  += 1U;
         r->kind = REQ_NONE;
@@ -689,6 +705,10 @@ static void tag_arrived(Nfc * const me)
             {
                 rc = knfc_tag_ndef_write(&tag, r->text, r->uri);
             }
+            else if ( r->raw )
+            {
+                rc = knfc_tag_ndef_message(&tag, (uint8_t *)r->text, r->cap, r->n);
+            }
             else
             {
                 knfc_ndef_kind_t kind = KNFC_NDEF_TEXT;
@@ -707,12 +727,17 @@ static void tag_arrived(Nfc * const me)
             {
                 *r->rc = (uint32_t)rc;
             }
-            if ( r->write )
+            if ( r->write || r->raw )
             {
+                /* Nothing comes back by value: a message went into its buffer. */
                 rsp_post(me, r->who, rc, &tag, NULL);
                 if ( NULL != r->ask )
                 {
                     rsp_pack(r->nd, rc, &tag, NULL, false);
+                    if ( r->raw && (KODE_OK == rc) )
+                    {
+                        r->nd->len = (uint16_t)me->ask_len;
+                    }
                 }
             }
             else
@@ -820,7 +845,7 @@ static kode_status_t window_open(Nfc * const me, uint32_t ms)
         return rc;
     }
     me->field = true;
-    tick_arm(me);
+    disc_tick_arm(me);
     deadline_arm(me, ms);
     return KODE_OK;
 }
@@ -996,13 +1021,71 @@ static void listen_finish(Nfc * const me, kode_status_t st)
     req_release(me);
 }
 
+/* ---- Watching ------------------------------------------------------------ *
+ * The reader watches its own antenna and the field stays down. A watch holds
+ * the reader from nobody: whatever else is asked ends it, and so does a round.
+ */
+
+/**
+ * @brief Put the reader to watch its antenna, for @p ms.
+ *
+ * @param me The AO.
+ * @param ms How long.
+ * @return KODE_OK when it watches; otherwise what the driver answered.
+ */
+static kode_status_t watch_open(Nfc * const me, uint32_t ms)
+{
+    kode_status_t rc = kdrv_st25r3916_wakeup_start();
+
+    if ( KODE_OK == rc )
+    {
+        tick_arm_in(me, NFC_WATCH_TICK_MS);
+        deadline_arm(me, ms);
+    }
+    return rc;
+}
+
+/**
+ * @brief End the watch and answer its request.
+ *
+ * @param me The AO.
+ * @param rc What it came to.
+ */
+static void watch_end(Nfc * const me, kode_status_t rc)
+{
+    kdrv_st25r3916_wakeup_stop();
+    tick_stop(me);
+    deadline_stop(me);
+    /* Before req_release(), whose write of @c ack orders this against the requester. */
+    if ( NULL != me->req.rc )
+    {
+        *me->req.rc = (uint32_t)rc;
+    }
+    req_release(me);
+}
+
+/**
+ * @brief Whether the reader is free for a request, ending a watch if there is one.
+ *
+ * @param me The AO.
+ * @return false while a request that is not a watch holds it.
+ */
+static bool nfc_free(Nfc * const me)
+{
+    if ( REQ_WATCH == me->req.kind )
+    {
+        watch_end(me, KODE_DENIED);
+    }
+    return REQ_NONE == me->req.kind;
+}
+
 /* ---- Requests ------------------------------------------------------------ */
 
 /**
- * @brief Take a request, or refuse it without disturbing anything.
+ * @brief Take a request, or refuse it without disturbing anything but a watch.
  *
- * A listen window is opened with listen_open(); every other kind raises the
- * field and starts discovery with window_open().
+ * A listen window is opened with listen_open() and a watch with watch_open();
+ * every other kind raises the field and starts discovery with window_open().
  *
  * @param me    The AO.
  * @param kind  Which kind.
@@ -1021,7 +1104,7 @@ static kode_status_t req_take(Nfc * const me, req_kind_t kind, uint32_t ms,
 {
     kode_status_t rc = KODE_DENIED;
 
-    if ( REQ_NONE != me->req.kind )
+    if ( !nfc_free(me) )
     {
         return KODE_DENIED;
     }
@@ -1033,6 +1116,10 @@ static kode_status_t req_take(Nfc * const me, req_kind_t kind, uint32_t ms,
     if ( REQ_FIELD == kind )
     {
         rc = listen_open(me, ms);
+    }
+    else if ( REQ_WATCH == kind )
+    {
+        rc = watch_open(me, ms);
     }
     else
     {
@@ -1153,11 +1240,17 @@ static void on_ndef_req(Nfc * const me, NfcNdefEvt const * const q)
     me->req.n     = q->n;
     me->req.is_uri = q->is_uri;
     me->req.write = q->write;
+    me->req.raw   = q->raw;
     me->req.uri   = q->uri;
     me->req.rc    = q->rc;
     me->req.ask   = q->ask;
     me->req.nd    = q->rsp;
-    if ( NULL != q->ask )
+    if ( (NULL != q->ask) && q->raw )
+    {
+        me->ask_len = 0U;
+        me->req.n   = &me->ask_len;
+    }
+    else if ( NULL != q->ask )
     {
         /* The event is recycled before a tag turns up: the message lives in the AO. */
         (void)memcpy(me->ask_text, q->wtext, sizeof(me->ask_text));
@@ -1165,6 +1258,10 @@ static void on_ndef_req(Nfc * const me, NfcNdefEvt const * const q)
         me->req.text    = me->ask_text;
         me->req.cap     = sizeof(me->ask_text);
         me->req.is_uri  = &me->ask_uri;
+    }
+    else
+    {
+        /* The requester's own memory. */
     }
 }
 
@@ -1223,6 +1320,44 @@ static void on_field_req(Nfc * const me, NfcFieldEvt const * const q)
     me->req.fld  = q->rsp;
 }
 
+/**
+ * @brief Serve NFC_WATCH_REQ_SIG: watch the antenna, or end the watch there is.
+ *
+ * @param me The AO.
+ * @param q  The request.
+ */
+static void on_watch_req(Nfc * const me, NfcWatchEvt const * const q)
+{
+    if ( 0U == q->ms )
+    {
+        (void)nfc_free(me);
+    }
+    else
+    {
+        kode_status_t st = KODE_IO_ERROR;
+
+        if ( me->present )
+        {
+            st = req_take(me, REQ_WATCH, q->ms, q->done, q->gen, q->ack);
+        }
+        if ( KODE_OK == st )
+        {
+            me->req.out = NULL;
+            me->req.rc  = q->rc;
+            me->req.who = NULL;
+            me->req.ask = NULL;
+        }
+        else
+        {
+            if ( NULL != q->rc )
+            {
+                *q->rc = (uint32_t)st;
+            }
+            req_refuse(q->done, q->gen, q->ack);
+        }
+    }
+}
+
 /* ---- The Mifare dictionary sweep ------------------------------------------ */
 
 /** @brief Keys tried per NFC_TICK. Small, so the AO step stays short. */
@@ -1241,6 +1376,35 @@ static char sweep_type_ch(knfc_mfc_key_t t)
         return 'B';
     }
     return 'A';
+}
+
+/**
+ * @brief Answer a sweep that swept no card: refused, or nothing was there.
+ *
+ * @param me    The AO.
+ * @param who   Who asked.
+ * @param block The block it was to open.
+ */
+/* cppcheck-suppress misra-c2012-2.7 ; @p me is the post's sender, which only a QS build reads */
+static void sweep_refuse(Nfc * const me, QActive *who, uint8_t block)
+{
+    NfcKeysRspEvt *ev = NULL;
+
+    if ( NULL != who )
+    {
+        ev = Q_NEW_X(NfcKeysRspEvt, 0U, NFC_KEYS_RSP_SIG);
+    }
+    if ( NULL != ev )
+    {
+        /* Field by field: the event's own header is QP's. */
+        ev->found    = false;
+        ev->have_tag = false;
+        ev->block    = block;
+        (void)memset(ev->key, 0, sizeof(ev->key));
+        ev->type     = 0U;
+        ev->tried    = 0U;
+        QACTIVE_POST(who, &ev->super, &me->super);
+    }
 }
 
 /**
@@ -1450,7 +1614,9 @@ static void dump_step(Nfc * const me)
  */
 static void row_start(Nfc * const me, uint8_t mode)
 {
-    if ( me->row.running || (REQ_NONE != me->req.kind) )
+    bool const idle = nfc_free(me);
+
+    if ( me->row.running || !idle )
     {
         KLOG_W(TAG, "row: the reader is busy");
         row_finish(me, false);
@@ -1571,8 +1737,9 @@ static void dump_refuse(Nfc * const me, QActive *who)
  */
 static void dump_start(Nfc * const me, QActive *who)
 {
-    if ( !me->present || (REQ_NONE != me->req.kind) || me->sweeping
-        || me->dumping )
+    bool const idle = nfc_free(me);
+
+    if ( !me->present || !idle || me->sweeping || me->dumping )
     {
         dump_refuse(me, who);
         return;
@@ -1589,7 +1756,7 @@ static void dump_start(Nfc * const me, QActive *who)
     }
     me->field = true;
     deadline_arm(me, KODE_NFC_TEST_FIELD_MS);
-    tick_arm(me);
+    disc_tick_arm(me);
 }
 
 /**
@@ -1605,19 +1772,11 @@ static void dump_start(Nfc * const me, QActive *who)
  */
 static void keys_start(Nfc * const me, QActive *who, uint8_t block)
 {
-    if ( !me->present || (REQ_NONE != me->req.kind) || me->sweeping )
+    bool const idle = nfc_free(me);
+
+    if ( !me->present || !idle || me->sweeping )
     {
-        NfcKeysRspEvt *ev = Q_NEW_X(NfcKeysRspEvt, 0U, NFC_KEYS_RSP_SIG);
-        if ( NULL != ev )
-        {
-            (void)memset(ev, 0, sizeof(*ev));
-            ev->super.sig = (QSignal)NFC_KEYS_RSP_SIG;
-            ev->block     = block;
-            if ( NULL != who )
-            {
-                QACTIVE_POST(who, &ev->super, &me->super);
-            }
-        }
+        sweep_refuse(me, who, block);
         return;
     }
 
@@ -1629,17 +1788,7 @@ static void keys_start(Nfc * const me, QActive *who, uint8_t block)
     if ( kdrv_st25r3916_discover_start() != KODE_OK )
     {
         me->req.kind = REQ_NONE;
-        NfcKeysRspEvt *ev = Q_NEW_X(NfcKeysRspEvt, 0U, NFC_KEYS_RSP_SIG);
-        if ( NULL != ev )
-        {
-            (void)memset(ev, 0, sizeof(*ev));
-            ev->super.sig = (QSignal)NFC_KEYS_RSP_SIG;
-            ev->block     = block;
-            if ( NULL != who )
-            {
-                QACTIVE_POST(who, &ev->super, &me->super);
-            }
-        }
+        sweep_refuse(me, who, block);
         return;
     }
     me->field = true;
@@ -1647,7 +1796,7 @@ static void keys_start(Nfc * const me, QActive *who, uint8_t block)
      * A modest deadline so a sweep started with no card in range does not
      * sit with the field up forever. */
     deadline_arm(me, KODE_NFC_TEST_FIELD_MS);
-    tick_arm(me);
+    disc_tick_arm(me);
 }
 
 /* ---- The FCC certification carrier (cert build only) --------------------- */
@@ -1700,9 +1849,10 @@ static void cert_answer(NfcCertEvt const * const q, kode_status_t rc)
  */
 static void cert_serve(Nfc * const me, NfcCertEvt const * const q)
 {
-    uint8_t mode = q->mode;
+    uint8_t    mode = q->mode;
+    bool const idle = nfc_free(me);
 
-    if ( ((REQ_NONE != me->req.kind) && (REQ_CERT != me->req.kind))
+    if ( (!idle && (REQ_CERT != me->req.kind))
         || me->sweeping || me->dumping )
     {
         if ( 0U == mode )
@@ -1910,9 +2060,9 @@ static void on_emu_stop(Nfc * const me, NfcEmuReqEvt const * const q)
 }
 
 /**
- * @brief Serve NFC_EMU_REQ_SIG: start or stop emulation.
+ * @brief Serve a start: present the request's card.
  *
- * Start refuses with KODE_ERROR when no reader is fitted and KODE_DENIED while
+ * Refuses with KODE_ERROR when no reader is fitted and KODE_DENIED while
  * another request holds the reader; otherwise the driver's own status, which
  * is KODE_OK when the window is up. A held window is kept as REQ_EMU so the
  * one-request-at-a-time rule turns away everything else until it stops.
@@ -1920,19 +2070,14 @@ static void on_emu_stop(Nfc * const me, NfcEmuReqEvt const * const q)
  * @param me The AO.
  * @param q  The request.
  */
-static void on_emu_req(Nfc * const me, NfcEmuReqEvt const * const q)
+static void on_emu_start(Nfc * const me, NfcEmuReqEvt const * const q)
 {
-    if ( 0U == q->on )
-    {
-        on_emu_stop(me, q);
-        return;
-    }
     if ( !me->present )
     {
         emu_answer(me, q, KODE_ERROR, 0U);
         return;
     }
-    if ( REQ_NONE != me->req.kind )
+    if ( !nfc_free(me) )
     {
         emu_answer(me, q, KODE_DENIED, 0U);
         return;
@@ -1945,16 +2090,7 @@ static void on_emu_req(Nfc * const me, NfcEmuReqEvt const * const q)
 
     me->req.kind = REQ_EMU;
     me->emu_ask  = q->ask;
-    const knfc_emu_card_t *card = (const knfc_emu_card_t *)q->card;
-    knfc_emu_card_t        own;
-    if ( NULL != q->ask )
-    {
-        /* An ask carries a payload NfcCard of the driver's layout: copied, not
-         * read through the driver's type. */
-        (void)memcpy(&own, &q->copy, sizeof(own));
-        card = &own;
-    }
-    kode_status_t rc = kdrv_st25r3916_emulate_start(card);
+    kode_status_t rc = kdrv_st25r3916_emulate_start((const knfc_emu_card_t *)q->card);
     if ( KODE_OK != rc )
     {
         me->req.kind = REQ_NONE;
@@ -1970,6 +2106,25 @@ static void on_emu_req(Nfc * const me, NfcEmuReqEvt const * const q)
     atomic_store(&s_emu_window, true);
     tick_arm(me);
     emu_answer(me, q, KODE_OK, 0U);
+}
+
+/**
+ * @brief Serve NFC_EMU_REQ_SIG: start or stop emulation, and free its card.
+ *
+ * @param me The AO.
+ * @param q  The request.
+ */
+static void on_emu_req(Nfc * const me, NfcEmuReqEvt const * const q)
+{
+    if ( 0U == q->on )
+    {
+        on_emu_stop(me, q);
+    }
+    else
+    {
+        on_emu_start(me, q);
+    }
+    khal_free(q->card);
 }
 
 /* ---- The console's question ---------------------------------------------- */
@@ -1997,7 +2152,7 @@ static void info_serve(Nfc * const me, QActive *who)
     kdrv_st25r3916_emulate_snapshot(&emu);
 
     ev->present   = me->present;
-    ev->busy      = REQ_NONE != me->req.kind;
+    ev->busy      = (REQ_NONE != me->req.kind) && (REQ_WATCH != me->req.kind);
     ev->field     = me->field;
     ev->emulating = emu.active;
     ev->emu_reads = emu.reads;
@@ -2137,7 +2292,9 @@ void kaos_nfc_start(void)
  */
 static void nfc_round(Nfc * const me, const LowPowerRoundEvt * const r)
 {
-    if ( (REQ_NONE != me->req.kind) || me->sweeping || me->dumping )
+    bool const idle = nfc_free(me);
+
+    if ( !idle || me->sweeping || me->dumping )
     {
         lowpower_ready(me->lp_who, r->round, true, "nfc busy");
     }
@@ -2220,6 +2377,18 @@ static QState Nfc_ready(Nfc * const me, QEvt const * const e)
                     tick_arm(me);
                 }
             }
+            else if ( REQ_WATCH == me->req.kind )
+            {
+                me->tick_live = false;
+                if ( kdrv_st25r3916_wakeup_woke() )
+                {
+                    watch_end(me, KODE_OK);
+                }
+                else
+                {
+                    tick_arm_in(me, NFC_WATCH_TICK_MS);
+                }
+            }
             else if ( REQ_EMU == me->req.kind )
             {
                 me->tick_live = false;
@@ -2235,7 +2404,7 @@ static QState Nfc_ready(Nfc * const me, QEvt const * const e)
                 }
                 else
                 {
-                    tick_arm(me);
+                    disc_tick_arm(me);
                 }
             }
             else
@@ -2262,6 +2431,10 @@ static QState Nfc_ready(Nfc * const me, QEvt const * const e)
                 else if ( nfc_listening(me) )
                 {
                     listen_finish(me, KODE_OK);
+                }
+                else if ( REQ_WATCH == me->req.kind )
+                {
+                    watch_end(me, KODE_TIMEOUT);
                 }
                 else
                 {
@@ -2291,6 +2464,11 @@ static QState Nfc_ready(Nfc * const me, QEvt const * const e)
         }
         case NFC_FIELD_REQ_SIG: {
             on_field_req(me, Q_EVT_CAST(NfcFieldEvt));
+            status = Q_HANDLED();
+            break;
+        }
+        case NFC_WATCH_REQ_SIG: {
+            on_watch_req(me, Q_EVT_CAST(NfcWatchEvt));
             status = Q_HANDLED();
             break;
         }
@@ -2485,10 +2663,39 @@ void nfc_keys_request(QActive *who, uint8_t block)
     QACTIVE_POST(AO_Nfc, &e->super, NULL);
 }
 
+/**
+ * @brief A new NDEF request that asks for nothing and has nobody to answer.
+ * @return The event, or NULL when there was none.
+ */
+static NfcNdefEvt *ndef_evt_new(void)
+{
+    NfcNdefEvt *e = Q_NEW_X(NfcNdefEvt, 0U, NFC_NDEF_REQ_SIG);
+
+    if ( NULL != e )
+    {
+        e->who    = NULL;
+        e->text   = NULL;
+        e->cap    = 0U;
+        e->n      = NULL;
+        e->is_uri = NULL;
+        e->write  = false;
+        e->raw    = false;
+        e->uri    = false;
+        e->done   = NULL;
+        e->ms     = 0U;
+        e->rc     = NULL;
+        e->gen    = 0U;
+        e->ack    = NULL;
+        e->ask    = NULL;
+        e->rsp    = NULL;
+    }
+    return e;
+}
+
 void nfc_ndef_request(QActive *who, char *text, size_t cap, bool write,
                       bool uri, uint32_t ms)
 {
-    NfcNdefEvt *e = Q_NEW_X(NfcNdefEvt, 0U, NFC_NDEF_REQ_SIG);
+    NfcNdefEvt *e = ndef_evt_new();
 
     if ( NULL == e )
     {
@@ -2498,17 +2705,9 @@ void nfc_ndef_request(QActive *who, char *text, size_t cap, bool write,
     e->who   = who;
     e->text  = text;
     e->cap   = cap;
-    e->n     = NULL;
-    e->is_uri = NULL;
     e->write = write;
     e->uri   = uri;
-    e->done  = NULL;
     e->ms    = ms;
-    e->rc    = NULL;
-    e->gen   = 0U;
-    e->ack   = NULL;
-    e->ask = NULL;
-    e->rsp = NULL;
     QACTIVE_POST(AO_Nfc, &e->super, NULL);
 }
 
@@ -2568,39 +2767,92 @@ void nfc_field_request(void *out, uint32_t *rc, khal_sem_t done, uint32_t ms,
     QACTIVE_POST(AO_Nfc, &e->super, NULL);
 }
 
+void nfc_watch_request(uint32_t *rc, khal_sem_t done, uint32_t ms, uint32_t gen,
+                       uint32_t *ack)
+{
+    NfcWatchEvt *e = Q_NEW_X(NfcWatchEvt, 0U, NFC_WATCH_REQ_SIG);
+
+    if ( NULL == e )
+    {
+        KLOG_E(TAG, "out of events; an NFC watch is dropped");
+        if ( NULL != rc )
+        {
+            *rc = (uint32_t)KODE_NO_RESOURCES;
+        }
+        req_refuse(done, gen, ack);
+        return;
+    }
+    e->rc   = rc;
+    e->done = done;
+    e->ms   = ms;
+    e->gen  = gen;
+    e->ack  = ack;
+    QACTIVE_POST(AO_Nfc, &e->super, NULL);
+}
+
+void nfc_watch_end_request(void)
+{
+    NfcWatchEvt *e = Q_NEW_X(NfcWatchEvt, 0U, NFC_WATCH_REQ_SIG);
+
+    if ( NULL != e )
+    {
+        e->rc   = NULL;
+        e->done = NULL;
+        e->ms   = 0U;
+        e->gen  = 0U;
+        e->ack  = NULL;
+        /* One that finds no room is asked again by whoever waits for the end. */
+        (void)QACTIVE_POST_X(AO_Nfc, &e->super, NFC_WATCH_END_MARGIN, NULL);
+    }
+}
+
 void nfc_ndef_task_request(char *text, size_t cap, size_t *n, bool *is_uri,
                            bool write, bool uri, uint32_t *rc, khal_sem_t done,
                            uint32_t ms, uint32_t gen, uint32_t *ack)
 {
-    NfcNdefEvt *e = Q_NEW_X(NfcNdefEvt, 0U, NFC_NDEF_REQ_SIG);
+    NfcNdefEvt *e = ndef_evt_new();
 
     if ( NULL == e )
     {
         KLOG_E(TAG, "out of events; an NFC exchange is dropped");
-        if ( NULL != ack )
-        {
-            *ack = gen;
-        }
-        if ( NULL != done )
-        {
-            khal_sem_signal(done);
-        }
+        req_refuse(done, gen, ack);
         return;
     }
-    e->who   = NULL;
-    e->text  = text;
-    e->cap   = cap;
-    e->n     = n;
+    e->text   = text;
+    e->cap    = cap;
+    e->n      = n;
     e->is_uri = is_uri;
-    e->write = write;
-    e->uri   = uri;
-    e->done  = done;
-    e->ms    = ms;
-    e->rc    = rc;
-    e->gen   = gen;
-    e->ack   = ack;
-    e->ask = NULL;
-    e->rsp = NULL;
+    e->write  = write;
+    e->uri    = uri;
+    e->done   = done;
+    e->ms     = ms;
+    e->rc     = rc;
+    e->gen    = gen;
+    e->ack    = ack;
+    QACTIVE_POST(AO_Nfc, &e->super, NULL);
+}
+
+void nfc_message_task_request(uint8_t *buf, size_t cap, size_t *n, uint32_t *rc,
+                              khal_sem_t done, uint32_t ms, uint32_t gen,
+                              uint32_t *ack)
+{
+    NfcNdefEvt *e = ndef_evt_new();
+
+    if ( NULL == e )
+    {
+        KLOG_E(TAG, "out of events; an NFC exchange is dropped");
+        req_refuse(done, gen, ack);
+        return;
+    }
+    e->text = (char *)buf;
+    e->cap  = cap;
+    e->n    = n;
+    e->raw  = true;
+    e->done = done;
+    e->ms   = ms;
+    e->rc   = rc;
+    e->gen  = gen;
+    e->ack  = ack;
     QACTIVE_POST(AO_Nfc, &e->super, NULL);
 }
 
@@ -2609,15 +2861,37 @@ bool nfc_is_emulating(void)
     return atomic_load(&s_emu_window);
 }
 
+/**
+ * @brief The copy of a card a request carries; AO_Nfc frees it.
+ * @param card A knfc_emu_card_t, or an NfcCard, which has its layout.
+ * @return The copy, in PSRAM; NULL when there is no memory.
+ */
+static void *card_copy(const void *card)
+{
+    void *own = khal_alloc_psram(sizeof(uint32_t), sizeof(knfc_emu_card_t));
+
+    if ( NULL != own )
+    {
+        (void)memcpy(own, card, sizeof(knfc_emu_card_t));
+    }
+    return own;
+}
+
 void nfc_emulate_request(const knfc_emu_card_t *card, uint32_t *rc,
                          khal_sem_t done, uint32_t gen, uint32_t *ack,
                          QActive *to)
 {
-    NfcEmuReqEvt *e = Q_NEW_X(NfcEmuReqEvt, 0U, NFC_EMU_REQ_SIG);
+    void         *own = card_copy(card);
+    NfcEmuReqEvt *e   = NULL;
 
+    if ( NULL != own )
+    {
+        e = Q_NEW_X(NfcEmuReqEvt, 0U, NFC_EMU_REQ_SIG);
+    }
     if ( NULL == e )
     {
-        KLOG_E(TAG, "out of events; an emulation start is dropped");
+        khal_free(own);
+        KLOG_E(TAG, "no event or memory; an emulation start is dropped");
         if ( NULL != rc )
         {
             *rc = (uint32_t)KODE_NO_RESOURCES;
@@ -2626,7 +2900,7 @@ void nfc_emulate_request(const knfc_emu_card_t *card, uint32_t *rc,
         return;
     }
     e->on    = 1U;
-    e->card  = card;
+    e->card  = own;
     e->rc    = rc;
     e->reads = NULL;
     e->done  = done;
@@ -2704,18 +2978,20 @@ kode_status_t nfc_read_ask(QActive *who, uint32_t ms)
                          KQP_NFC_CMD_MARGIN);
 }
 
-kode_status_t nfc_ndef_ask(QActive *who, const char *text, bool uri, uint32_t ms)
+/**
+ * @brief Take the NDEF door and the two events of an NDEF ask.
+ * @param who The asking AO.
+ * @param ms  How long to keep the field up.
+ * @param out Out: the request, its answer named; NULL unless KODE_OK.
+ * @return KODE_OK, or what the door or the pools answered.
+ */
+static kode_status_t ndef_ask_open(QActive *who, uint32_t ms, NfcNdefEvt **out)
 {
-    kode_status_t  rc;
+    kode_status_t  rc = kaos_ask_take(&s_nfc_doors[NFC_ASK_NDEF], who);
     NfcNdefRspEvt *a;
     NfcNdefEvt    *e;
 
-    /* No terminator within the room the request has: refused, never cut. */
-    if ( (NULL != text) && (memchr(text, '\0', KQP_NFC_TEXT_MAX) == NULL) )
-    {
-        return KODE_DENIED;
-    }
-    rc = kaos_ask_take(&s_nfc_doors[NFC_ASK_NDEF], who);
+    *out = NULL;
     if ( KODE_OK != rc )
     {
         return rc;
@@ -2725,31 +3001,64 @@ kode_status_t nfc_ndef_ask(QActive *who, const char *text, bool uri, uint32_t ms
     {
         return kaos_ask_cancel(&s_nfc_doors[NFC_ASK_NDEF], who, NULL);
     }
-    e = Q_NEW_X(NfcNdefEvt, 0U, NFC_NDEF_REQ_SIG);
+    e = ndef_evt_new();
     if ( NULL == e )
     {
         return kaos_ask_cancel(&s_nfc_doors[NFC_ASK_NDEF], who, &a->super);
     }
-    e->who    = NULL;
-    e->text   = e->wtext;
-    e->cap    = sizeof(e->wtext);
-    e->n      = NULL;
-    e->is_uri = NULL;
-    e->write  = NULL != text;
-    e->uri    = uri;
-    e->done   = NULL;
-    e->ms     = ms;
-    e->rc     = NULL;
-    e->gen    = 0U;
-    e->ack    = NULL;
-    e->ask    = who;
-    e->rsp    = a;
+    e->ms  = ms;
+    e->ask = who;
+    e->rsp = a;
+    *out   = e;
+    return KODE_OK;
+}
+
+kode_status_t nfc_ndef_ask(QActive *who, const char *text, bool uri, uint32_t ms)
+{
+    kode_status_t rc;
+    NfcNdefEvt   *e;
+
+    /* No terminator within the room the request has: refused, never cut. */
+    if ( (NULL != text) && (memchr(text, '\0', KQP_NFC_TEXT_MAX) == NULL) )
+    {
+        return KODE_DENIED;
+    }
+    rc = ndef_ask_open(who, ms, &e);
+    if ( KODE_OK != rc )
+    {
+        return rc;
+    }
+    e->text  = e->wtext;
+    e->cap   = sizeof(e->wtext);
+    e->write = NULL != text;
+    e->uri   = uri;
     (void)memset(e->wtext, 0, sizeof(e->wtext));
     if ( NULL != text )
     {
         (void)memcpy(e->wtext, text, strlen(text));
     }
-    return kaos_ask_post(&s_nfc_doors[NFC_ASK_NDEF], who, AO_Nfc, &e->super, &a->super,
+    return kaos_ask_post(&s_nfc_doors[NFC_ASK_NDEF], who, AO_Nfc, &e->super, &e->rsp->super,
+                         KQP_NFC_CMD_MARGIN);
+}
+
+kode_status_t nfc_message_ask(QActive *who, uint8_t *buf, size_t cap, uint32_t ms)
+{
+    kode_status_t rc;
+    NfcNdefEvt   *e;
+
+    if ( (NULL == buf) || (0U == cap) )
+    {
+        return KODE_DENIED;
+    }
+    rc = ndef_ask_open(who, ms, &e);
+    if ( KODE_OK != rc )
+    {
+        return rc;
+    }
+    e->text = (char *)buf;
+    e->cap  = cap;
+    e->raw  = true;
+    return kaos_ask_post(&s_nfc_doors[NFC_ASK_NDEF], who, AO_Nfc, &e->super, &e->rsp->super,
                          KQP_NFC_CMD_MARGIN);
 }
 
@@ -2761,7 +3070,8 @@ kode_status_t nfc_ndef_ask(QActive *who, const char *text, bool uri, uint32_t ms
  */
 static kode_status_t nfc_emu_ask(QActive *who, const NfcCard *card)
 {
-    kode_status_t rc = kaos_ask_take(&s_nfc_doors[NFC_ASK_EMU], who);
+    kode_status_t rc  = kaos_ask_take(&s_nfc_doors[NFC_ASK_EMU], who);
+    void         *own = NULL;
     NfcEmuRspEvt *a;
     NfcEmuReqEvt *e;
 
@@ -2769,14 +3079,24 @@ static kode_status_t nfc_emu_ask(QActive *who, const NfcCard *card)
     {
         return rc;
     }
+    if ( NULL != card )
+    {
+        own = card_copy(card);
+        if ( NULL == own )
+        {
+            return kaos_ask_cancel(&s_nfc_doors[NFC_ASK_EMU], who, NULL);
+        }
+    }
     a = Q_NEW_X(NfcEmuRspEvt, 0U, NFC_EMU_RSP_SIG);
     if ( NULL == a )
     {
+        khal_free(own);
         return kaos_ask_cancel(&s_nfc_doors[NFC_ASK_EMU], who, NULL);
     }
     e = Q_NEW_X(NfcEmuReqEvt, 0U, NFC_EMU_REQ_SIG);
     if ( NULL == e )
     {
+        khal_free(own);
         return kaos_ask_cancel(&s_nfc_doors[NFC_ASK_EMU], who, &a->super);
     }
     e->on    = 0U;
@@ -2791,12 +3111,16 @@ static kode_status_t nfc_emu_ask(QActive *who, const NfcCard *card)
     e->rsp   = a;
     if ( NULL != card )
     {
-        e->copy = *card;
         e->on   = 1U;
-        e->card = &e->copy;
+        e->card = own;
     }
-    return kaos_ask_post(&s_nfc_doors[NFC_ASK_EMU], who, AO_Nfc, &e->super, &a->super,
-                         KQP_NFC_CMD_MARGIN);
+    rc = kaos_ask_post(&s_nfc_doors[NFC_ASK_EMU], who, AO_Nfc, &e->super, &a->super,
+                       KQP_NFC_CMD_MARGIN);
+    if ( KODE_OK != rc )
+    {
+        khal_free(own);
+    }
+    return rc;
 }
 
 kode_status_t nfc_emulate_ask(QActive *who, const NfcCard *card)

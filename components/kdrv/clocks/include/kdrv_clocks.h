@@ -161,7 +161,10 @@ bool kdrv_clocks_wall_known(void);
  * fractional seconds, no day a month does not have (a 29th of February needs
  * a leap year) and no year past KDRV_CLOCKS_WALL_YEAR_MAX. A timestamp earlier
  * than the board's own threshold is refused as a typo rather than stored as a
- * date that would then read as never set.
+ * date that would then read as never set. A value it accepts is asked of NVS
+ * before it returns (kdrv_clocks_wall_note_set()), a flash write in the
+ * caller's step; it answers KODE_OK whether or not the store took it, and a
+ * write the store refuses is asked again at the keep's next period.
  *
  * @param[in] iso The timestamp. NULL is refused.
  * @return KODE_OK, or KODE_DENIED with the clock untouched.
@@ -210,11 +213,57 @@ typedef void (*kdrv_clocks_wall_hook_t)(void);
  */
 void kdrv_clocks_wall_on_set(kdrv_clocks_wall_hook_t hook);
 
-/** @brief Record that the current value arrived from a time server, and tell the hook. */
+/**
+ * @brief Record that the current value arrived from a time server, and tell
+ *        the hook.
+ *
+ * It writes nothing to NVS: it runs on the time client's thread. The next
+ * kdrv_clocks_wall_keep() writes the value.
+ */
 void kdrv_clocks_wall_note_sntp(void);
 
-/** @brief Record that a person just set the current value, and tell the hook. Either note has the next keep write it. */
+/**
+ * @brief Record that a person just set the current value, tell the hook, and
+ *        keep it in NVS at once.
+ *
+ * The keep is kdrv_clocks_wall_keep(true): the value, and the approximate
+ * mark cleared, are asked of NVS before it returns; a write the store refuses
+ * is asked again at the keep's next period. Called from the
+ * console's `time set` (AO_Console) through kdrv_clocks_wall_set_iso().
+ */
 void kdrv_clocks_wall_note_set(void);
+
+/**
+ * @brief Record that the value moved with a new zone, tell the hook, and keep
+ *        it in NVS at once.
+ *
+ * A person's hour stays where it was when the zone changes, so its UTC
+ * moves (AO_Boot). The source is left as it was: a time put back after a
+ * power cut is still approximate. Otherwise as kdrv_clocks_wall_note_set().
+ */
+void kdrv_clocks_wall_note_moved(void);
+
+/**
+ * @brief Say whether a time server sets the clock.
+ *
+ * AO_Net, the time client's owner, says so at its start and on every change
+ * of `time_auto`. Until somebody says so the answer is false: with no time
+ * client linked, nothing sets the clock from a network.
+ *
+ * @param on true while the time client sets the clock.
+ */
+void kdrv_clocks_wall_auto_set(bool on);
+
+/**
+ * @brief Whether a time server sets the clock.
+ *
+ * True: the clock is the network's true time, and a new zone moves the hour
+ * it reads. False: the clock is the hour a person set, and a new zone keeps
+ * that hour.
+ *
+ * @return What kdrv_clocks_wall_auto_set() said last; false before it.
+ */
+bool kdrv_clocks_wall_auto(void);
 
 /**
  * @brief Put back a clock the chip lost with its supply. Once, at boot,
@@ -222,7 +271,10 @@ void kdrv_clocks_wall_note_set(void);
  *
  * A clock that came up unknown gets the last value kept in NVS, source
  * SAVED. A clock that came up known kept running through a reset; it is
- * still SAVED when NVS says the value it holds was put back. Nothing else
+ * still SAVED when NVS says the value it holds was put back. A clock that
+ * came up known but earlier than the value kept went back while it was not
+ * kept - another firmware moved it, or a time server set it back and a reset
+ * came before the next keep - and is put back as a lost one is. Nothing else
  * is guessed.
  *
  * @return KODE_OK when the clock holds a value, put back or kept; KODE_DENIED
@@ -238,7 +290,13 @@ kode_status_t kdrv_clocks_wall_restore(void);
  * jump of KDRV_CLOCKS_WALL_JUMP_S, or when @p force. An unknown clock is
  * never written. A write that fails waits for the next period.
  *
- * @param force Write now, whatever the schedule: the supply is going.
+ * Its callers - AO_Power's poll, AO_Boot's restart, a person's set through
+ * AO_Console - may overlap, and nothing guards its state: a keep that read the
+ * time before a set can leave the old value and the old mark on the store
+ * after it. The next poll writes the mark again, and the value once it is
+ * due: a jump of KDRV_CLOCKS_WALL_JUMP_S or the period.
+ *
+ * @param force Write now, whatever the schedule.
  * @return true when the clock was written.
  */
 bool kdrv_clocks_wall_keep(bool force);

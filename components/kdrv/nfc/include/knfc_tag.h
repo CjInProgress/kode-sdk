@@ -108,6 +108,25 @@ kode_status_t knfc_tag_ndef_read(const knfc_tag_t *tag, char *out, size_t cap,
                                  size_t *n, knfc_ndef_kind_t *kind);
 
 /**
+ * @brief Read the activated tag's whole NDEF message, as it is.
+ *
+ * Its records are read with knfc_ndef_next().
+ *
+ * @param tag What knfc_tag_identify() returned.
+ * @param out Out: the message, without its TLV. Written only on KODE_OK.
+ * @param cap How many bytes @p out holds.
+ * @param n   Out: how many were written. Written only on KODE_OK.
+ * @return KODE_OK; KODE_DENIED for a NULL argument or a zero @p cap;
+ *         KNFC_NDEF_LOCKED for a tag type this cannot read; KODE_TIMEOUT
+ *         when the tag stopped answering; KNFC_NDEF_TOO_LONG when the message
+ *         does not fit @p cap, or passes the 500 bytes or so this reads;
+ *         KNFC_NDEF_NO_MESSAGE when there is none, or the tag claims more
+ *         than it holds.
+ */
+kode_status_t knfc_tag_ndef_message(const knfc_tag_t *tag, uint8_t *out,
+                                    size_t cap, size_t *n);
+
+/**
  * @brief Write one NDEF record to the activated tag.
  *
  * The size is checked against what the tag says it can hold BEFORE the first

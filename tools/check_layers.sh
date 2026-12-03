@@ -285,10 +285,11 @@ report "cJSON.h only in kui_pack.c" \
 # so they fail here as they do everywhere above the drivers. The screen calls
 # are kode_screen's, a component of its own that an app names when it draws.
 #
-# khal is admitted by header, three of them and no more: khal_system.h (the
+# khal is admitted by header, four of them and no more: khal_system.h (the
 # calling task's one pointer, and PSRAM for what hangs from it), khal_sync.h
-# (the semaphores and mutexes a blocking call waits on) and khal_once.h (the
-# one-shot the first-use start is elected by). The standard
+# (the semaphores and mutexes a blocking call waits on), khal_once.h (the
+# one-shot the first-use start is elected by) and khal_utf8.h (where a text
+# is cut, which touches no hardware). The standard
 # layer keeps per-task state and blocks, and those are the only seams that do
 # it; the rest of khal (buses, pins, clocks) stays behind kode_sys.
 #
@@ -303,7 +304,7 @@ standard_allowed="$(find components/kode components/kode_sys components/kdefs \
                   | sed 's|.*/||; s|\.|\\.|g' | sort -u | paste -sd'|' -)"
 # sdkconfig.h is the build's own settings, no layer's: kode.h sizes a
 # Bluetooth value by the app's CONFIG_KODE_BLE_APP_VALUE_MAX.
-standard_allowed="${standard_allowed}|khal_system\\.h|khal_sync\\.h|khal_once\\.h|sdkconfig\\.h"
+standard_allowed="${standard_allowed}|khal_system\\.h|khal_sync\\.h|khal_once\\.h|khal_utf8\\.h|sdkconfig\\.h"
 report "components/kode includes only kode_sys and the layers below it" \
   "The standard layer reaches the system through kode_sys.h; the screen is kode_screen's." \
   "$(scan '#include "' "#include \"(${standard_allowed})\"" \
@@ -340,10 +341,10 @@ report "kode_sys_internal.h only in kode_sys and kode" \
 # app-description headers kdrv carries (kapp_desc.h, kapp_cat.h), the console
 # tables kaos carries (kode_variables.h, kode_functions.h, kode_config.h), and
 # kqp.h, which brings QP/C and every system event with it (and so khal_sync.h,
-# the `done` of the blocking requests), and the two kode_sys headers that
-# kode.h shares with it, kode_init.h and kode_http_off.h. Any other include is a new dependency
+# the `done` of the blocking requests), and the three kode_sys headers that
+# kode.h shares with it, kode_init.h, kode_http_off.h and kode_http_header.h. Any other include is a new dependency
 # of every app, and is added here in the same commit, where a reviewer sees it.
-sys_includes='^(stddef|stdint|stdbool|kode_defs|kode_log|kapp_desc|kode_variables|kode_functions|kode_config|kapp_cat|kqp|kode_init|kode_http_off)\.h$'
+sys_includes='^(stddef|stdint|stdbool|kode_defs|kode_log|kapp_desc|kode_variables|kode_functions|kode_config|kapp_cat|kqp|kode_init|kode_http_off|kode_http_header)\.h$'
 report "kode_sys.h includes only the headers named here" \
   "A driver type in the sys contract binds the app to the driver; give it a kode_sys_ type and convert in its kode_sys_<module>.c." \
   "$(grep -nE '^#include ' components/kode_sys/include/kode_sys.h \

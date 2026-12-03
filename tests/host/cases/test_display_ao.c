@@ -28,6 +28,7 @@
 #include "kbsp_board.h"
 #include "kbsp_owners.h"
 #include "khal_nvs.h"
+#include "khal_system.h"
 #include "khal_time.h"
 #include "kqp.h"
 #include "kset.h"
@@ -97,17 +98,14 @@ static void supply_answered(kdrv_tca6408a_field_t f, int32_t value)
 /**
  * @brief Ask for a compose pass while the panel's supply is still being asked for.
  *
- * Dispatched as the request arrives, with the answer's four places on this
- * frame: the pass is run and answered in the same step.
+ * Dispatched as the request arrives, its asker's state on this frame: the pass
+ * is run and answered in the same step.
  */
 static void compose_asked_while_powering(void)
 {
     static uint8_t       px[64];
     DisplayComposeReqEvt q;
-    uint32_t             rc  = UINT32_MAX;
-    uint32_t             us  = UINT32_MAX;
-    uint32_t             cur = 1U;
-    uint32_t             ack = 0U;
+    display_ask_t        ask = { .done = khal_sem_create(), .gen = 1U, .rc = UINT32_MAX };
     unsigned const       woken = fake_sem_signals();
 
     (void)memset(&q, 0, sizeof(q));
@@ -119,19 +117,40 @@ static void compose_asked_while_powering(void)
     q.job.dst.h     = 4U;
     q.job.w         = 8U;
     q.job.h         = 4U;
-    q.rc            = &rc;
-    q.us            = &us;
-    q.done          = khal_sem_create();
+    q.ask           = &ask;
     q.gen           = 1U;
-    q.cur           = &cur;
-    q.ack           = &ack;
 
     kdrv_compose_fill_ExpectAnyArgsAndReturn(KODE_OK);
     QASM_DISPATCH(AO_Display, &q.super, 0U);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE((uint32_t)KODE_OK, rc,
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE((uint32_t)KODE_OK, ask.rc,
                                      "a pass asked before the panel is up is run");
-    TEST_ASSERT_EQUAL_UINT32(1U, ack);
+    TEST_ASSERT_EQUAL_UINT32(1U, ask.ack);
     TEST_ASSERT_EQUAL_UINT_MESSAGE(woken + 1U, fake_sem_signals(), "and its asker is woken");
+}
+
+/** @brief An encode's run for the case below: it says it ran. */
+static kode_status_t jpeg_ran(display_jpeg_t const *job, uint32_t *len)
+{
+    *len = job->cap;
+    return KODE_OK;
+}
+
+/** @brief Ask for an encode while the panel's supply is still being asked for. */
+static void jpeg_asked_while_powering(void)
+{
+    display_ask_t     ask = { .done = khal_sem_create(), .gen = 1U, .rc = UINT32_MAX };
+    DisplayJpegReqEvt q;
+
+    (void)memset(&q, 0, sizeof(q));
+    q.super   = (QEvt)QEVT_INITIALIZER(DISPLAY_JPEG_REQ_SIG);
+    q.job.cap = 7U;
+    q.run     = &jpeg_ran;
+    q.ask     = &ask;
+    q.gen     = 1U;
+    QASM_DISPATCH(AO_Display, &q.super, 0U);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE((uint32_t)KODE_OK, ask.rc, "an encode asked before the panel is up is run");
+    TEST_ASSERT_EQUAL_UINT32(7U, ask.out);
+    TEST_ASSERT_EQUAL_UINT32(1U, ask.ack);
 }
 
 /**
@@ -206,6 +225,7 @@ static void display_up_once(uint8_t stored)
          * accelerator does not wait for the panel, and a request left to
          * drop would cost its asker the whole wait. */
         compose_asked_while_powering();
+        jpeg_asked_while_powering();
 
         supply_answered(KDRV_TCA_O7, 1);
         TEST_ASSERT_EQUAL_UINT_MESSAGE(asked + 2U, fake_neighbour_ioexp_posts(),
@@ -724,6 +744,25 @@ TEST_CASE("the panel's state is answered to whoever asks late", "[display_ao]")
     TEST_ASSERT_NOT_NULL_MESSAGE(e, "an AO starting late would wait forever");
     TEST_ASSERT_TRUE(e->up);
 
+    Mockkdrv_display_Destroy();
+}
+
+/* The door AO_Touch subscribes through, which is what links AO_Display into
+ * an app that only uses the touch: the controller is powered and released
+ * from reset by the panel's bring-up. */
+TEST_CASE("display_state_subscribe() makes its AO hear the panel's state", "[display_ao]")
+{
+    Mockkdrv_display_Init();
+    display_up_once(0U);
+    QActive_unsubscribe(ao_spy(), DISPLAY_STATE_SIG);
+    TEST_ASSERT_NULL_MESSAGE(announced(), "the spy heard the state with no subscription");
+
+    display_state_subscribe(ao_spy());
+    const DisplayStateEvt * const e = announced();
+    TEST_ASSERT_NOT_NULL_MESSAGE(e, "the subscription through the door heard nothing");
+    TEST_ASSERT_TRUE(e->up);
+
+    ao_spy_drain();
     Mockkdrv_display_Destroy();
 }
 
@@ -2930,7 +2969,7 @@ TEST_CASE("a glass the app slept is not a lost glass", "[display_ao][sleep]")
 
 static uint8_t s_cp_dst[CP_BYTES];
 static uint8_t s_cp_src[CP_BYTES];
-static display_compose_ask_t s_cp_ask;
+static display_ask_t s_cp_ask;
 
 /** @brief AO_Display takes what is in its queue, while the asker sleeps. */
 static void cp_owner_runs(void)
@@ -3658,4 +3697,359 @@ TEST_CASE("a round of the board during the supply's way back takes it away again
     EXPECT_TRACE(T_COLD, T_LINK_UP, T_SLEEP_OUT, T_BRIGHT);
     ao_spy_drain();
     Mockkdrv_display_Destroy();
+}
+
+/* ---- JPEG: the codec behind its owner ----------------------------------------
+ * A task that has a picture or a JPEG of its own asks AO_Display, which runs
+ * the codec in its own step, into the asker's memory. The waiting, the giving
+ * up and the tags are the compose passes': here, what is asked of the codec
+ * and what comes back. */
+
+#define JP_W      35U   /* not a whole number of squares: the rows are cropped */
+#define JP_H      3U
+#define JP_STRIDE 40U
+#define JP_BLOCK  640U  /* 40 x 8 x 2 */
+#define JP_GW     99U   /* the gray picture's */
+#define JP_GRAY   896U  /* 104 x 8, whole units of the block's alignment */
+#define JP_NW     20U   /* a picture narrower than the decoder's block: 3 x 2 squares, */
+#define JP_NH     13U   /* told as 6 x 1 */
+#define JP_PX_MAX (JP_GW * JP_H)
+#define JP_AT     7U    /* where a file's size is, after its SOI and its header's first bytes */
+#define JP_WAIT   700U
+#define JP_RUN    3000U /* how long a codec that started is waited for, ms; repeated */
+
+static uint8_t       s_jp_file[23];
+static uint16_t      s_jp_px[JP_PX_MAX];
+static uint8_t       s_jp_out[64];
+static display_ask_t s_jp_ask;
+static uint8_t      *s_jp_block;      /* the block the driver was handed */
+static uint32_t      s_jp_bytes;
+static bool          s_jp_gray;
+
+/** @brief Make the test's file: a picture at 4:4:4, or gray. */
+static void jp_file(uint16_t w, uint16_t h, bool gray)
+{
+    static const uint8_t COLOUR[] = { 0xFFU, 0xD8U, 0xFFU, 0xC0U, 0U, 17U, 8U, 0U, 0U, 0U, 0U,
+                                      3U, 1U, 0x11U, 0U, 2U, 0x11U, 1U, 3U, 0x11U, 1U, 0xFFU, 0xD9U };
+
+    (void)memcpy(s_jp_file, COLOUR, sizeof(s_jp_file));
+    s_jp_file[JP_AT]      = (uint8_t)(h >> 8U);
+    s_jp_file[JP_AT + 1U] = (uint8_t)h;
+    s_jp_file[JP_AT + 2U] = (uint8_t)(w >> 8U);
+    s_jp_file[JP_AT + 3U] = (uint8_t)w;
+    if ( gray )
+    {
+        s_jp_file[JP_AT - 2U] = 11U;
+        s_jp_file[JP_AT + 4U] = 1U;
+    }
+}
+
+/** @brief A decode that paints what it was told: each pixel its own column and row. */
+static kode_status_t jp_paint(const uint8_t *jpeg, uint32_t len, bool gray, uint8_t *block, uint32_t bytes,
+                              int calls)
+{
+    uint32_t const told_h = ((uint32_t)jpeg[JP_AT] << 8U) | jpeg[JP_AT + 1U];
+    uint32_t const told_w = ((uint32_t)jpeg[JP_AT + 2U] << 8U) | jpeg[JP_AT + 3U];
+
+    (void)calls;
+    /* A copy of the file, whole but for its size. */
+    TEST_ASSERT_TRUE_MESSAGE(s_jp_file != jpeg, "the codec is handed the asker's own file");
+    TEST_ASSERT_EQUAL_UINT32(sizeof(s_jp_file), len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(s_jp_file, jpeg, JP_AT);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(&s_jp_file[JP_AT + 4U], &jpeg[JP_AT + 4U], sizeof(s_jp_file) - (JP_AT + 4U));
+    s_jp_block = block;
+    s_jp_bytes = bytes;
+    s_jp_gray  = gray;
+    for ( uint32_t y = 0U; told_h > y; y++ )
+    {
+        for ( uint32_t x = 0U; told_w > x; x++ )
+        {
+            if ( gray )
+            {
+                block[(y * told_w) + x] = (uint8_t)((y << 6U) | (x << 2U));
+            }
+            else
+            {
+                ((uint16_t *)(void *)block)[(y * told_w) + x] = (uint16_t)((y << 8U) | x);
+            }
+        }
+    }
+    return KODE_OK;
+}
+
+static display_jpeg_t jp_job(void)
+{
+    display_jpeg_t job;
+
+    (void)memset(&job, 0, sizeof(job));
+    job.src     = (const uint8_t *)(const void *)s_jp_px;
+    job.w       = JP_W;
+    job.h       = JP_H;
+    job.quality = 70U;
+    job.dst     = s_jp_out;
+    job.cap     = sizeof(s_jp_out);
+    return job;
+}
+
+static void jp_setup(void)
+{
+    cp_setup();
+    Mockkdrv_jpeg_Init();
+    fake_psram_reset();
+    fake_klog_reset();
+    (void)memset(&s_jp_ask, 0, sizeof(s_jp_ask));
+    s_jp_block = NULL;
+}
+
+static void jp_done(void)
+{
+    Mockkdrv_jpeg_Verify();
+    Mockkdrv_jpeg_Destroy();
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(fake_psram_alloc_count(), fake_psram_free_count(), "the block is given back");
+    cp_done();
+}
+
+/** @brief Decode the test's file with AO_Display answering. */
+static kode_status_t jp_decode(uint32_t cap, uint16_t *w, uint16_t *h)
+{
+    fake_sem_wait_hook(&cp_owner_runs);
+    return display_jpeg_decode(&s_jp_ask, s_jp_file, sizeof(s_jp_file), s_jp_px, cap, JP_WAIT, w, h);
+}
+
+TEST_CASE("an encode runs in its owner's step, into the asker's buffer", "[display_ao][jpeg]")
+{
+    static uint32_t made = 5U;
+    display_jpeg_t  job  = jp_job();
+    uint32_t        len  = UINT32_MAX;
+
+    static const kode_status_t SAYS[] = { KODE_NO_RESOURCES, KODE_DENIED, KODE_ERROR };
+
+    jp_setup();
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("AO_Display", kbsp_owner_name(KBSP_RES_JPEG), "the codec is AO_Display's");
+
+    kdrv_jpeg_encode_into_ExpectAndReturn(job.src, JP_W, JP_H, 70U, s_jp_out, sizeof(s_jp_out), NULL, KODE_OK);
+    kdrv_jpeg_encode_into_IgnoreArg_len();
+    kdrv_jpeg_encode_into_ReturnThruPtr_len(&made);
+    fake_sem_wait_hook(&cp_owner_runs);
+    TEST_ASSERT_EQUAL(KODE_OK, display_jpeg_encode(&s_jp_ask, &job, JP_WAIT, &len));
+    TEST_ASSERT_EQUAL_UINT32(5U, len);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(JP_WAIT, fake_sem_last_wait_ms(), "no longer than it was told");
+
+    /* What the codec says reaches the asker, with nothing made. */
+    for ( size_t i = 0U; (sizeof(SAYS) / sizeof(SAYS[0])) > i; i++ )
+    {
+        len = UINT32_MAX;
+        kdrv_jpeg_encode_into_ExpectAnyArgsAndReturn(SAYS[i]);
+        fake_sem_wait_hook(&cp_owner_runs);
+        TEST_ASSERT_EQUAL(SAYS[i], display_jpeg_encode(&s_jp_ask, &job, JP_WAIT, &len));
+        TEST_ASSERT_EQUAL_UINT32(0U, len);
+    }
+    jp_done();
+}
+
+TEST_CASE("an encode malformed, or with nobody to take it, is refused", "[display_ao][jpeg]")
+{
+    display_jpeg_t job = jp_job();
+    uint32_t       len = UINT32_MAX;
+
+    jp_setup();
+    TEST_ASSERT_EQUAL(KODE_DENIED, display_jpeg_encode(NULL, &job, JP_WAIT, &len));
+    TEST_ASSERT_EQUAL(KODE_DENIED, display_jpeg_encode(&s_jp_ask, NULL, JP_WAIT, &len));
+    TEST_ASSERT_EQUAL(KODE_DENIED, display_jpeg_encode(&s_jp_ask, &job, JP_WAIT, NULL));
+
+    /* Nobody took it: it is given up, and dropped unread when its turn comes. */
+    TEST_ASSERT_EQUAL(KODE_TIMEOUT, display_jpeg_encode(&s_jp_ask, &job, JP_WAIT, &len));
+    TEST_ASSERT_EQUAL_UINT32(0U, len);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Display, 1U));
+    TEST_ASSERT_TRUE(fake_klog_saw("stopped waiting"));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, fake_sem_signals(), "nobody is woken for a stale tag");
+
+    /* No room in AO_Display's queue past its margin: not asked, not waited for. */
+    while ( uxQueueSpacesAvailable(AO_Display->eQueue) > (UBaseType_t)KQP_DISPLAY_CMD_MARGIN )
+    {
+        display_state_request();
+    }
+    fake_sem_reset();
+    TEST_ASSERT_EQUAL(KODE_TIMEOUT, display_jpeg_encode(&s_jp_ask, &job, JP_WAIT, &len));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, fake_sem_last_wait_ms(), "a refused post is not waited for");
+    (void)qf_support_pump(AO_Display, 64U);
+    jp_done();
+}
+
+TEST_CASE("an encode that started is waited for, three seconds more", "[display_ao][jpeg]")
+{
+    display_jpeg_t job = jp_job();
+    uint32_t       len = UINT32_MAX;
+
+    jp_setup();
+    kdrv_jpeg_encode_into_ExpectAnyArgsAndReturn(KODE_OK);
+    fake_sem_wait_hook(&cp_owner_runs_never_heard);
+    TEST_ASSERT_EQUAL(KODE_IO_ERROR, display_jpeg_encode(&s_jp_ask, &job, JP_WAIT, &len));
+    TEST_ASSERT_EQUAL_UINT32(0U, len);
+    TEST_ASSERT_EQUAL_UINT32(JP_RUN, fake_sem_last_wait_ms());
+    TEST_ASSERT_TRUE(fake_klog_saw("may still be writing"));
+    jp_done();
+}
+
+TEST_CASE("a decode's rows are cropped to the picture", "[display_ao][jpeg]")
+{
+    uint16_t w = 0U;
+    uint16_t h = 0U;
+
+    jp_setup();
+    jp_file(JP_W, JP_H, false);
+    kdrv_jpeg_decode_Stub(&jp_paint);
+    TEST_ASSERT_EQUAL(KODE_OK, jp_decode(JP_W * JP_H, &w, &h));
+    TEST_ASSERT_EQUAL_UINT16(JP_W, w);
+    TEST_ASSERT_EQUAL_UINT16(JP_H, h);
+    TEST_ASSERT_FALSE(s_jp_gray);
+    TEST_ASSERT_EQUAL_UINT32(JP_BLOCK, s_jp_bytes);
+    for ( uint32_t y = 0U; JP_H > y; y++ )
+    {
+        for ( uint32_t x = 0U; JP_W > x; x++ )
+        {
+            TEST_ASSERT_EQUAL_HEX16((y << 8U) | x, s_jp_px[(y * JP_W) + x]);
+        }
+    }
+    jp_done();
+}
+
+TEST_CASE("a narrow picture's rows are taken from the one row of squares it was told as", "[display_ao][jpeg]")
+{
+    uint16_t w = 0U;
+    uint16_t h = 0U;
+
+    jp_setup();
+    jp_file(JP_NW, JP_NH, false);
+    kdrv_jpeg_decode_Stub(&jp_paint);
+    TEST_ASSERT_EQUAL(KODE_OK, jp_decode(JP_NW * JP_NH, &w, &h));
+    TEST_ASSERT_EQUAL_UINT16(JP_NW, w);
+    TEST_ASSERT_EQUAL_UINT16(JP_NH, h);
+    for ( uint32_t y = 0U; JP_NH > y; y++ )
+    {
+        for ( uint32_t x = 0U; JP_NW > x; x++ )
+        {
+            TEST_ASSERT_EQUAL_HEX16(((y % 8U) << 8U) | (((y / 8U) * 24U) + x), s_jp_px[(y * JP_NW) + x]);
+        }
+    }
+    jp_done();
+}
+
+TEST_CASE("a gray JPEG is made RGB565", "[display_ao][jpeg]")
+{
+    uint16_t w = 0U;
+    uint16_t h = 0U;
+
+    jp_setup();
+    jp_file(JP_GW, JP_H, true);
+    kdrv_jpeg_decode_Stub(&jp_paint);
+    TEST_ASSERT_EQUAL(KODE_OK, jp_decode(JP_GW * JP_H, &w, &h));
+    TEST_ASSERT_TRUE(s_jp_gray);
+    TEST_ASSERT_EQUAL_UINT32(JP_GRAY, s_jp_bytes);
+    for ( uint32_t y = 0U; JP_H > y; y++ )
+    {
+        for ( uint32_t x = 0U; JP_GW > x; x++ )
+        {
+            uint32_t const v = (uint8_t)((y << 6U) | (x << 2U));
+
+            TEST_ASSERT_EQUAL_HEX16(((v >> 3U) << 11U) | ((v >> 2U) << 5U) | (v >> 3U), s_jp_px[(y * JP_GW) + x]);
+        }
+    }
+    jp_done();
+}
+
+TEST_CASE("a decode that cannot be is refused before the codec is asked", "[display_ao][jpeg]")
+{
+    uint16_t       w   = 1U;
+    uint16_t       h   = 1U;
+    uint32_t const len = sizeof(s_jp_file);
+
+    jp_setup();
+    jp_file(JP_W, JP_H, false);
+    TEST_ASSERT_EQUAL(KODE_DENIED, display_jpeg_decode(NULL, s_jp_file, len, s_jp_px, 105U, JP_WAIT, &w, &h));
+    TEST_ASSERT_EQUAL(KODE_DENIED, display_jpeg_decode(&s_jp_ask, NULL, len, s_jp_px, 105U, JP_WAIT, &w, &h));
+    TEST_ASSERT_EQUAL(KODE_DENIED, display_jpeg_decode(&s_jp_ask, s_jp_file, len, NULL, 105U, JP_WAIT, &w, &h));
+    TEST_ASSERT_EQUAL(KODE_DENIED, display_jpeg_decode(&s_jp_ask, s_jp_file, len, s_jp_px, 105U, JP_WAIT, NULL, &h));
+    TEST_ASSERT_EQUAL(KODE_DENIED, display_jpeg_decode(&s_jp_ask, s_jp_file, len, s_jp_px, 105U, JP_WAIT, &w, NULL));
+
+    /* Not a JPEG the codec decodes: its size is not told. */
+    s_jp_file[0] = 0U;
+    TEST_ASSERT_EQUAL(KODE_ERROR, jp_decode(JP_W * JP_H, &w, &h));
+    TEST_ASSERT_EQUAL_UINT16(0U, w);
+    TEST_ASSERT_EQUAL_UINT16(0U, h);
+
+    /* A pixel more than there is room for: its size is told. */
+    jp_file(JP_W, JP_H, false);
+    TEST_ASSERT_EQUAL(KODE_NO_RESOURCES, jp_decode((JP_W * JP_H) - 1U, &w, &h));
+    TEST_ASSERT_EQUAL_UINT16(JP_W, w);
+    TEST_ASSERT_EQUAL_UINT16(JP_H, h);
+
+    /* No memory for the block. */
+    fake_psram_refuse(1U);
+    TEST_ASSERT_EQUAL(KODE_NO_RESOURCES, jp_decode(JP_W * JP_H, &w, &h));
+    fake_sem_wait_hook(NULL);
+    jp_done();
+}
+
+TEST_CASE("a decode the codec refuses leaves the pixels alone", "[display_ao][jpeg]")
+{
+    uint16_t w = 1U;
+    uint16_t h = 1U;
+
+    jp_setup();
+    jp_file(JP_W, JP_H, false);
+    (void)memset(s_jp_px, 0xA5, sizeof(s_jp_px));
+    kdrv_jpeg_decode_ExpectAnyArgsAndReturn(KODE_ERROR);
+    TEST_ASSERT_EQUAL(KODE_ERROR, jp_decode(JP_W * JP_H, &w, &h));
+    TEST_ASSERT_EQUAL_HEX16(0xA5A5U, s_jp_px[0]);
+
+    kdrv_jpeg_decode_ExpectAnyArgsAndReturn(KODE_DENIED);
+    TEST_ASSERT_EQUAL(KODE_DENIED, jp_decode(JP_W * JP_H, &w, &h));
+
+    /* Given up before it was taken: the block is nobody's, and goes back. */
+    TEST_ASSERT_EQUAL(KODE_TIMEOUT, display_jpeg_decode(&s_jp_ask, s_jp_file, sizeof(s_jp_file), s_jp_px,
+                                                        JP_W * JP_H, JP_WAIT, &w, &h));
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Display, 1U));
+    jp_done();
+}
+
+TEST_CASE("a decode that never ends keeps its block", "[display_ao][jpeg]")
+{
+    uint16_t w = 1U;
+    uint16_t h = 1U;
+
+    jp_setup();
+    jp_file(JP_W, JP_H, false);
+    kdrv_jpeg_decode_Stub(&jp_paint);
+    fake_sem_wait_hook(&cp_owner_runs_never_heard);
+    TEST_ASSERT_EQUAL(KODE_IO_ERROR, display_jpeg_decode(&s_jp_ask, s_jp_file, sizeof(s_jp_file), s_jp_px,
+                                                         JP_W * JP_H, JP_WAIT, &w, &h));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, fake_psram_free_count(), "memory the codec may use is not handed to anybody");
+    khal_free(s_jp_block);
+    jp_done();
+}
+
+/** @brief display_jpeg_none.c's, compiled beside the real ones under other names. */
+kode_status_t display_jpeg_encode_none(display_ask_t *ask, display_jpeg_t const *job, uint32_t timeout_ms,
+                                       uint32_t *len);
+kode_status_t display_jpeg_decode_none(display_ask_t *ask, const uint8_t *jpeg, uint32_t len, uint16_t *px,
+                                       uint32_t cap, uint32_t timeout_ms, uint16_t *w, uint16_t *h);
+
+TEST_CASE("a build without the codec refuses both, and says why", "[display_ao][jpeg]")
+{
+    display_jpeg_t job = jp_job();
+    uint32_t       len = 1U;
+    uint16_t       w   = 1U;
+    uint16_t       h   = 1U;
+
+    fake_klog_reset();
+    TEST_ASSERT_EQUAL(KODE_DENIED, display_jpeg_encode_none(&s_jp_ask, &job, JP_WAIT, &len));
+    TEST_ASSERT_EQUAL_UINT32(0U, len);
+    TEST_ASSERT_TRUE(fake_klog_saw("CONFIG_KODE_JPEG"));
+    fake_klog_reset();
+    TEST_ASSERT_EQUAL(KODE_DENIED,
+                      display_jpeg_decode_none(&s_jp_ask, s_jp_file, 6U, s_jp_px, 30U, JP_WAIT, &w, &h));
+    TEST_ASSERT_EQUAL_UINT16(0U, w);
+    TEST_ASSERT_EQUAL_UINT16(0U, h);
+    TEST_ASSERT_TRUE(fake_klog_saw("CONFIG_KODE_JPEG"));
 }

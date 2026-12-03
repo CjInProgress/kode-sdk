@@ -1,0 +1,429 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/**
+ * @file kode_look.c
+ * @brief How a screen is drawn from what it holds: the decisions, with no LVGL.
+ */
+#include "kode_look.h"
+
+#include <string.h>
+
+#define LOOK_COLON ':'  /**< Ends a name, and stands between a clock's digits. */
+#define LOOK_SPACE ' '  /**< Follows a name's colon, and parts a number from its unit. */
+#define LOOK_MINUS '-'  /**< A number's sign. */
+#define LOOK_POINT '.'  /**< A number's decimal point. */
+
+/** @brief What the 160 px face draws besides digits. */
+#define LOOK_FACE_160_SIGNS " %"
+
+/** @brief What the 80 px face draws besides digits. */
+#define LOOK_FACE_80_SIGNS " %+-./:"
+
+/** @brief Hex digits of a colour in a mark. */
+#define LOOK_RGB_DIGITS 6U
+
+/** @brief Bits of one hex digit. */
+#define LOOK_NIBBLE_BITS 4U
+
+/** @brief Mask of one hex digit. */
+#define LOOK_NIBBLE_MASK 0xFU
+
+/** @brief Bytes a mark puts before its number: the '#', the colour and the space. */
+#define LOOK_MARK_OPEN (LOOK_RGB_DIGITS + 2U)
+
+_Static_assert(KODE_LOOK_MARK_BYTES == (LOOK_MARK_OPEN + 1U),
+               "a mark is what opens it and the '#' that closes it");
+
+/** @brief What a label's recolour reads as its own. An object and not a macro: in a macro the sign reads
+ *         as the preprocessor's operator to the MISRA check. */
+static const char s_mark = '#';
+
+/** @brief Whether @p c is an ASCII digit. */
+static bool is_digit(char c)
+{
+    return (c >= '0') && (c <= '9');
+}
+
+/** @brief Whether @p c is of a word: an ASCII letter or the underscore that joins two. */
+static bool is_word(char c)
+{
+    return ((c >= 'a') && (c <= 'z')) || ((c >= 'A') && (c <= 'Z')) || ('_' == c);
+}
+
+/**
+ * @brief Whether a character is one of a set.
+ * @param c   The character; never the NUL.
+ * @param set The set, NUL terminated.
+ * @return true when it is.
+ */
+static bool in_set(char c, const char *set)
+{
+    bool in = false;
+
+    for ( size_t i = 0U; (!in) && ('\0' != set[i]); i++ )
+    {
+        in = (set[i] == c);
+    }
+    return in;
+}
+
+/**
+ * @brief Where a run of digits ends.
+ * @param text The text.
+ * @param at   Where to look from.
+ * @return The index after the last digit; @p at when none starts there.
+ */
+static size_t digits_end(const char *text, size_t at)
+{
+    size_t end = at;
+
+    while ( is_digit(text[end]) )
+    {
+        end++;
+    }
+    return end;
+}
+
+/**
+ * @brief Read a text as `name: number` or `name: number unit`.
+ * @param text The text.
+ * @param out  Filled when it is one.
+ * @return true when it is.
+ */
+static bool named_read(const char *text, kode_look_text_t *out)
+{
+    size_t colon = 0U;
+
+    while ( ('\0' != text[colon]) && (LOOK_COLON != text[colon]) )
+    {
+        colon++;
+    }
+
+    bool ok = (0U < colon) && (LOOK_COLON == text[colon]) && (LOOK_SPACE == text[colon + 1U]);
+
+    if ( ok )
+    {
+        const size_t from = colon + 2U;
+        size_t       at   = from;
+
+        if ( LOOK_MINUS == text[at] )
+        {
+            at++;
+        }
+
+        size_t end = digits_end(text, at);
+
+        ok = (end > at);
+        if ( ok && (LOOK_POINT == text[end]) )
+        {
+            const size_t frac = digits_end(text, end + 1U);
+
+            ok  = (frac > (end + 1U));
+            end = frac;
+        }
+        ok = ok && ((end - from) <= KODE_LOOK_NUMBER_MAX);
+
+        size_t unit_at  = end;
+        size_t unit_len = 0U;
+
+        if ( ok && ('\0' != text[end]) )
+        {
+            ok = (LOOK_SPACE == text[end]);
+            if ( ok )
+            {
+                unit_at = end + 1U;
+                while ( ('\0' != text[unit_at + unit_len]) && (LOOK_SPACE != text[unit_at + unit_len]) )
+                {
+                    unit_len++;
+                }
+                ok = (0U < unit_len) && (KODE_LOOK_UNIT_MAX >= unit_len)
+                     && ('\0' == text[unit_at + unit_len]);
+            }
+        }
+        if ( ok )
+        {
+            out->shape      = KODE_LOOK_NAMED;
+            out->name_len   = colon;
+            out->number_at  = from;
+            out->number_len = end - from;
+            out->unit_at    = unit_at;
+            out->unit_len   = unit_len;
+        }
+    }
+    return ok;
+}
+
+/**
+ * @brief Whether a text is only what the number faces draw, a digit among it.
+ * @param text The text.
+ * @return true when it is.
+ */
+static bool bare_number(const char *text)
+{
+    bool ok    = true;
+    bool digit = false;
+
+    for ( size_t i = 0U; ok && ('\0' != text[i]); i++ )
+    {
+        if ( is_digit(text[i]) )
+        {
+            digit = true;
+        }
+        else
+        {
+            ok = in_set(text[i], LOOK_FACE_80_SIGNS);
+        }
+    }
+    return ok && digit;
+}
+
+/**
+ * @brief Where the digits that start at a place of a text end, as a number is written.
+ *
+ * Digits, a point or a colon between digits, and a minus right before them
+ * that follows nothing of a word and no digit.
+ *
+ * @param text The text.
+ * @param at   The place.
+ * @return The index after them; @p at when none start there.
+ */
+static size_t digits_run_end(const char *text, size_t at)
+{
+    size_t from = at;
+    size_t end  = at;
+
+    if ( (LOOK_MINUS == text[at]) && is_digit(text[at + 1U])
+        && ((0U == at) || ((!is_word(text[at - 1U])) && (!is_digit(text[at - 1U])))) )
+    {
+        from = at + 1U;
+    }
+    if ( is_digit(text[from]) )
+    {
+        end = digits_end(text, from);
+        while ( ((LOOK_POINT == text[end]) || (LOOK_COLON == text[end])) && is_digit(text[end + 1U]) )
+        {
+            end = digits_end(text, end + 1U);
+        }
+    }
+    return end;
+}
+
+/**
+ * @brief Whether the digits between two places of a text are a number of their own.
+ *
+ * They are when no ASCII letter and no underscore touches them: the 8 of
+ * `IO8` and of `GPIO_8`, the digits of a serial and the 5 of `5V` are part of
+ * a word.
+ *
+ * @param text The text.
+ * @param at   Where they start.
+ * @param end  The index after them.
+ * @return true when they stand alone.
+ */
+static bool stands_alone(const char *text, size_t at, size_t end)
+{
+    return ((0U == at) || (!is_word(text[at - 1U]))) && (!is_word(text[end]));
+}
+
+/**
+ * @brief Write what opens a mark: the '#', the colour and the space.
+ * @param out Where it goes: LOOK_MARK_OPEN bytes of room.
+ * @param rgb The colour, 0xRRGGBB.
+ */
+static void mark_open(char *out, uint32_t rgb)
+{
+    static const char HEX[] = "0123456789ABCDEF";
+
+    out[0] = s_mark;
+    for ( uint32_t d = 0U; d < LOOK_RGB_DIGITS; d++ )
+    {
+        const uint32_t shift = (LOOK_RGB_DIGITS - 1U - d) * LOOK_NIBBLE_BITS;
+
+        out[1U + d] = HEX[(rgb >> shift) & LOOK_NIBBLE_MASK];
+    }
+    out[1U + LOOK_RGB_DIGITS] = LOOK_SPACE;
+}
+
+kode_look_mode_t kode_look_mode(uint32_t count, bool pixels)
+{
+    kode_look_mode_t mode = KODE_LOOK_MANY;
+
+    if ( pixels )
+    {
+        mode = KODE_LOOK_PLAIN;
+    }
+    else if ( 1U >= count )
+    {
+        mode = KODE_LOOK_ONE;
+    }
+    else if ( KODE_LOOK_FEW_MAX >= count )
+    {
+        mode = KODE_LOOK_FEW;
+    }
+    else
+    {
+        /* four or more: rows */
+    }
+    return mode;
+}
+
+void kode_look_read(const char *text, kode_look_text_t *out)
+{
+    out->shape      = KODE_LOOK_SENTENCE;
+    out->name_len   = 0U;
+    out->number_at  = 0U;
+    out->number_len = 0U;
+    out->unit_at    = 0U;
+    out->unit_len   = 0U;
+    if ( named_read(text, out) )
+    {
+        /* named_read() filled it */
+    }
+    else if ( bare_number(text) )
+    {
+        out->shape      = KODE_LOOK_NUMBER;
+        out->number_len = strlen(text);
+    }
+    else
+    {
+        /* a sentence */
+    }
+}
+
+kode_look_face_t kode_look_face_first(kode_look_mode_t mode)
+{
+    kode_look_face_t face = KODE_LOOK_FACE_64;
+
+    if ( KODE_LOOK_ONE == mode )
+    {
+        face = KODE_LOOK_FACE_160;
+    }
+    else if ( KODE_LOOK_FEW == mode )
+    {
+        face = KODE_LOOK_FACE_80;
+    }
+    else
+    {
+        /* rows, and a screen with a canvas: the face the room is counted for */
+    }
+    return face;
+}
+
+kode_look_fit_t kode_look_fit(kode_look_mode_t mode, const char *number, size_t len,
+                              const int32_t need[KODE_LOOK_FACE_COUNT], int32_t room)
+{
+    kode_look_fit_t  fit   = { KODE_LOOK_FACE_64, false };
+    kode_look_face_t face  = kode_look_face_first(mode);
+    bool             found = false;
+
+    while ( !found )
+    {
+        if ( kode_look_face_has(face, number, len) && (need[face] <= room) )
+        {
+            fit.face   = face;
+            fit.beside = true;
+            found      = true;
+        }
+        else if ( KODE_LOOK_FACE_160 == face )
+        {
+            face = KODE_LOOK_FACE_80;
+        }
+        else if ( KODE_LOOK_FACE_80 == face )
+        {
+            face = KODE_LOOK_FACE_64;
+        }
+        else
+        {
+            /* not even the smallest holds the two side by side */
+            found = true;
+        }
+    }
+    return fit;
+}
+
+bool kode_look_face_has(kode_look_face_t face, const char *number, size_t len)
+{
+    const char *signs = NULL;
+    bool        has   = true;
+
+    if ( KODE_LOOK_FACE_160 == face )
+    {
+        signs = LOOK_FACE_160_SIGNS;
+    }
+    else if ( KODE_LOOK_FACE_80 == face )
+    {
+        signs = LOOK_FACE_80_SIGNS;
+    }
+    else
+    {
+        /* the 64 px face draws anything */
+    }
+    if ( NULL != signs )
+    {
+        for ( size_t i = 0U; has && (i < len); i++ )
+        {
+            has = is_digit(number[i]) || (('\0' != number[i]) && in_set(number[i], signs));
+        }
+    }
+    return has;
+}
+
+size_t kode_look_mark(const char *text, uint32_t rgb, char *out, size_t cap)
+{
+    size_t   n       = 0U;
+    size_t   i       = 0U;
+    uint32_t numbers = 0U;
+    bool     marked  = (0U < cap);
+
+    while ( marked && ('\0' != text[i]) )
+    {
+        const size_t end = digits_run_end(text, i);
+
+        if ( s_mark == text[i] )
+        {
+            marked = false;
+        }
+        else if ( (end > i) && stands_alone(text, i, end) )
+        {
+            const size_t len = end - i;
+
+            marked = ((n + KODE_LOOK_MARK_BYTES + len) < cap);
+            if ( marked )
+            {
+                mark_open(&out[n], rgb);
+                n += LOOK_MARK_OPEN;
+                (void)memcpy(&out[n], &text[i], len);
+                n += len;
+                out[n] = s_mark;
+                n++;
+                numbers++;
+                i = end;
+            }
+        }
+        else
+        {
+            /* One character, or digits that are part of a word, whole. */
+            size_t len = 1U;
+
+            if ( end > i )
+            {
+                len = end - i;
+            }
+            marked = ((n + len) < cap);
+            if ( marked )
+            {
+                (void)memcpy(&out[n], &text[i], len);
+                n += len;
+                i += len;
+            }
+        }
+    }
+    if ( (!marked) || (0U == numbers) )
+    {
+        n = 0U;
+    }
+    if ( 0U < cap )
+    {
+        out[n] = '\0';
+    }
+    return n;
+}

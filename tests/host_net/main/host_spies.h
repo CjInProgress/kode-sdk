@@ -48,4 +48,11 @@ void log_stub_refuse_holds(bool refuse);
  */
 const unsigned char *psram_stub_block(size_t min_size, size_t *size);
 
+/**
+ * @brief Make every later khal_alloc_psram() fail, or work again.
+ *
+ * @param refuse true to refuse.
+ */
+void psram_stub_refuse(bool refuse);
+
 #endif /* HOST_SPIES_H_ */

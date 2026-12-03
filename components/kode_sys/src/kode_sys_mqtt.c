@@ -4,6 +4,7 @@
  * @brief The MQTT commands, posted to AO_Net, which owns the connection; without CONFIG_KODEOS_NET they link and refuse.
  */
 #include "kode_sys.h"
+#include "kode_sys_internal.h"
 #include "kode_sys_priv.h"
 
 #include "kaos.h"
@@ -98,6 +99,11 @@ bool kode_sys_mqtt_is_connected(void)
     return kdrv_net_mqtt_state() == KDRV_MQTT_UP;
 }
 
+bool kode_sys_net_online(void)
+{
+    return net_online();
+}
+
 #else  /* !CONFIG_KODEOS_NET: the surface links and refuses */
 
 kode_status_t kode_sys_mqtt_connect(const char *uri, const char *user,
@@ -135,5 +141,7 @@ kode_status_t kode_sys_mqtt_status(kode_sys_mqtt_status_t *out)
 }
 
 bool kode_sys_mqtt_is_connected(void)                          { return false; }
+
+bool kode_sys_net_online(void)                                 { return false; }
 
 #endif /* CONFIG_KODEOS_NET */

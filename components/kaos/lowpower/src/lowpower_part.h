@@ -26,8 +26,8 @@ typedef struct {
     bool    cable;       /**< A USB cable is in.                               */
     bool    wake_touch;  /**< The request wants a touch to end the CPU part.   */
     bool    wake_pin;    /**< The request names a line of the header.          */
-    bool    pin_known;   /**< That line is a position the header has.          */
-    bool    pin_free;    /**< Nothing drives that position and nobody has it on
+    bool    pin_known;   /**< That line is one of J3's pins, IO8 to IO21.     */
+    bool    pin_free;    /**< Nothing drives that pin and nobody has it on
                           *   loan: it is free, or a plain input.              */
 } lowpower_part_ask_t;
 

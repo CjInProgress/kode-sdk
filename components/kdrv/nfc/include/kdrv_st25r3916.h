@@ -41,13 +41,18 @@ extern "C" {
 /** @brief The largest APDU kdrv_st25r3916_apdu() will carry either way. */
 #define KDRV_ST25R3916_APDU_MAX   512U
 
+/** @brief RFAL's discovery cycle, ms: one poll, then the field off until the
+ *         cycle ends. A poll that misses the tag is tried again a cycle later. */
+#define KDRV_ST25R3916_DISC_CYCLE_MS  100U
+
 /**
  * @brief Bring the reader up: SPI, the interrupt line, and RFAL.
  *
- * Opens SPI2 at 1 MHz in mode 1 with CS driven by hand - RFAL chains several
- * transfers under one CS, so the peripheral cannot own it - attaches the
- * interrupt through khal_gpio, and calls rfalNfcInitialize(), which is what
- * reads IC_IDENTITY and refuses a chip that is not an ST25R3916B.
+ * Opens the reader's SPI host (KBSP_SPI_NFC) at 1 MHz in mode 1 with CS
+ * driven by hand - RFAL chains several transfers under one CS, so the
+ * peripheral cannot own it - attaches the interrupt through khal_gpio, and
+ * calls rfalNfcInitialize(), which is what reads IC_IDENTITY and refuses a
+ * chip that is not an ST25R3916B.
  *
  * Energises nothing. The field stays down until somebody asks for it.
  *
@@ -63,10 +68,11 @@ bool kdrv_st25r3916_present(void);
 /**
  * @brief Power the reader down, for a board with no owner for it.
  *
- * No RFAL: SPI2 is opened for two raw transfers - IC_IDENTITY, then the Set
- * Default command, which leaves the chip as a power-on does (power-down, the
- * oscillator and the field off) - and left open, the reader's alone. For
- * kaos_park_nfc() alone; never with AO_Nfc running.
+ * No RFAL: the reader's SPI host is opened for two raw transfers -
+ * IC_IDENTITY, then the Set Default command, which leaves the chip as a
+ * power-on does (power-down, the oscillator and the field off) - and left
+ * open, the reader's alone. For kaos_park_nfc() alone; never with AO_Nfc
+ * running.
  *
  * @return KODE_OK with the chip powered down; KODE_ERROR when no ST25R3916
  *         answered or the bus refused.
@@ -84,7 +90,8 @@ kode_status_t kdrv_st25r3916_identity(uint8_t *out);
 /**
  * @brief Energise the field and start looking for an NFC-A tag.
  *
- * Arms RFAL's discovery state machine. It does not advance on its own:
+ * Arms RFAL's discovery state machine, which polls once every
+ * KDRV_ST25R3916_DISC_CYCLE_MS. It does not advance on its own:
  * kdrv_st25r3916_worker() is what turns it, and nothing is found until it
  * has been called enough times.
  *
@@ -121,8 +128,39 @@ kode_status_t kdrv_st25r3916_active_tag(uint8_t *uid, uint8_t *uid_len,
  *
  * An open listen window is closed first, as kdrv_st25r3916_listen_end()
  * closes it, and its stats are discarded: off leaves nothing open behind it.
+ * After a poll that found a tag, RFAL keeps the field off until the discovery
+ * cycle ends, so this returns up to KDRV_ST25R3916_DISC_CYCLE_MS later.
  */
 void kdrv_st25r3916_field_off(void);
+
+/**
+ * @brief Watch the antenna with the field and the oscillator down.
+ *
+ * The chip's wake-up mode: every 100 ms it drives the antenna for
+ * microseconds, measures the amplitude and raises its interrupt when it has
+ * moved from the reference. The reference is the last measurement of the
+ * watch before: what came or went since wakes this one at once. The first
+ * watch takes its own first measurement, and what is already on the antenna is
+ * part of it.
+ *
+ * @return KODE_OK when the chip watches; KODE_DENIED with no chip, with the
+ *         field up, or while a listen window, an emulation window or a watch
+ *         is open; KODE_ERROR when RFAL refused.
+ */
+kode_status_t kdrv_st25r3916_wakeup_start(void);
+
+/**
+ * @brief Has the antenna changed since kdrv_st25r3916_wakeup_start()?
+ *
+ * Also what takes the reference: nothing is noticed until it has been called
+ * once after the chip's first measurement, 100 ms at the most.
+ *
+ * @return true from the first change on; false with no watch open.
+ */
+bool kdrv_st25r3916_wakeup_woke(void);
+
+/** @brief End the watch and leave the reader at rest. Safe with none open. */
+void kdrv_st25r3916_wakeup_stop(void);
 
 /**
  * @brief Raise a continuous 13.56 MHz field at maximum drive, for FCC bench use.
@@ -251,8 +289,9 @@ kode_status_t kdrv_st25r3916_listen_end(knfc_field_t *out);
  *
  * @param card What to present. Copied here; the pointer need not outlive the
  *             call.
- * @return KODE_OK with emulation running; KODE_DENIED with no chip fitted or
- *         while a field or listen window holds the reader; KODE_ERROR when
+ * @return KODE_OK with emulation running; KODE_DENIED with no chip fitted,
+ *         for a @c uid_len that is not 0, 4 or 7, or while a field or listen
+ *         window holds the reader; KODE_ERROR when
  *         RFAL refused listen mode or the worker would not start;
  *         KODE_NO_RESOURCES when the card's message does not fit the image.
  */

@@ -1,10 +1,8 @@
 # CMock over kdrv_jpeg.h: the P4's JPEG codec, without a P4.
 #
-# The encoder is hardware AO_Display drives; there is nothing here for a case
-# to assert on that the driver itself does not already prove on the board
-# (see kdrv_jpeg_selftest()). What this mock is for is display_ao.c's call to
-# kdrv_jpeg_init() in Display_initial - it has to resolve to *something* for
-# the host build to link, and "ignored, returns KODE_OK" is that something.
+# The codec is hardware AO_Display drives, and the driver proves itself on the
+# board (see kdrv_jpeg_selftest()). What this mock is for is AO_Display's side:
+# what it asks of the codec, and what it does with the answer.
 set(SDK_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../..")
 
 idf_component_mock(
@@ -20,7 +18,7 @@ idf_component_mock(
                  "${SDK_DIR}/components/kdrv/power/include"
                  "${SDK_DIR}/components/kdrv/storage/include"
                  "${SDK_DIR}/components/kdrv/apps/include"
-                 "${SDK_DIR}/components/kdrv/mirror/include"
+                 "${SDK_DIR}/components/kdrv/jpeg/include"
                  "${SDK_DIR}/components/kdrv/radio/include"
                  "${SDK_DIR}/components/kdefs/include"
-    MOCK_HEADER_FILES "${SDK_DIR}/components/kdrv/mirror/include/kdrv_jpeg.h")
+    MOCK_HEADER_FILES "${SDK_DIR}/components/kdrv/jpeg/include/kdrv_jpeg.h")

@@ -32,8 +32,27 @@
 #define T2T_RW_MASK    0x0FU      /**< CC[3] low nibble: write access.    */
 #define T2T_RW_OPEN    0x00U      /**< ...and zero is "anyone may".       */
 
-/** @brief The largest message this reads or writes, either tag type. */
-#define NDEF_MAX        480U
+/* ---- the message ------------------------------------------------------- */
+
+/** @brief How much of a tag is read: an NTAG215's area, and some over. */
+#define AREA_MAX        512U
+/** @brief The longest text or link this writes. */
+#define WRITE_TEXT_MAX  255U
+/** @brief That text's record. */
+#define WRITE_REC_MAX   (KNFC_NDEF_REC_HEAD_MAX + KNFC_NDEF_PAY_HEAD_MAX + WRITE_TEXT_MAX)
+
+/** @brief The message a read left in s_area. */
+typedef struct {
+    size_t        off;      /**< Where it starts.                            */
+    size_t        len;      /**< How much of it was read.                    */
+    size_t        claimed;  /**< How long the tag says it is.                */
+    bool          cut;      /**< The rest is past what this reads.           */
+    kode_status_t end;      /**< How the last exchange with the tag went.    */
+} area_msg_t;
+
+/** @brief What is read off a tag, or written to one. AO_Nfc alone calls this
+ *         module, one request at a time. */
+static uint8_t s_area[AREA_MAX];
 
 /* ---- Type-4 ------------------------------------------------------------ */
 
@@ -41,6 +60,8 @@
 #define SW_LEN            2U      /**< Every response ends in a status word. */
 #define SW1_OK         0x90U
 #define SW2_OK         0x00U
+#define T4T_PIECE       250U    /**< Of a file, in one APDU.              */
+#define T4T_HEADER        5U    /**< Bytes of an UPDATE before its data.  */
 
 /** @brief The NDEF application, selected by name. */
 static const uint8_t NDEF_AID[] = { 0xD2U, 0x76U, 0x00U, 0x00U,
@@ -183,48 +204,69 @@ static kode_status_t t2t_cc(size_t *size, bool *writable)
 }
 
 /**
- * @brief Read @p want bytes of the data area into @p buf.
+ * @brief How much of a tag's area is worth reading, by what was read so far.
  *
- * @param buf  Out: at least @p want bytes.
- * @param want How many to read; rounded up to whole reads.
- * @param got  Out: how many arrived.
+ * @param buf  The bytes read so far.
+ * @param done How many.
+ * @param look How far to read while no message has been found.
+ * @param cap  The most that can be read.
+ * @return Up to where the message ends, once its length is known.
+ */
+static size_t area_wanted(const uint8_t *buf, size_t done, size_t look, size_t cap)
+{
+    size_t off    = 0U;
+    size_t msg    = 0U;
+    size_t wanted = look;
+
+    if ( KODE_OK == knfc_ndef_span(buf, done, &off, &msg) )
+    {
+        wanted = off + msg;
+    }
+    if ( cap < wanted )
+    {
+        wanted = cap;
+    }
+    return wanted;
+}
+
+/**
+ * @brief Read the data area into @p buf, up to where the message ends.
+ *
+ * @param buf Out: at least @p cap bytes.
+ * @param cap How many to read at most.
+ * @param got Out: how many arrived, whatever the answer.
  * @return KODE_OK, or whatever the transport returned.
  */
-static kode_status_t t2t_read_area(uint8_t *buf, size_t want, size_t *got)
+static kode_status_t t2t_read_area(uint8_t *buf, size_t cap, size_t *got)
 {
-    size_t done = 0U;
-    while ( done < want )
+    kode_status_t rc   = KODE_OK;
+    size_t        done = 0U;
+
+    while ( (KODE_OK == rc) && (done < area_wanted(buf, done, cap, cap)) )
     {
         uint8_t  chunk[T2T_READ_LEN];
         uint16_t n     = 0U;
         uint8_t  block = (uint8_t)(T2T_DATA_BLOCK
                                    + (done / T2T_BLOCK_LEN));
 
-        kode_status_t rc = kdrv_st25r3916_t2t_read(block, chunk, sizeof(chunk),
-                                                   &n);
-        if ( KODE_OK != rc )
+        rc = kdrv_st25r3916_t2t_read(block, chunk, sizeof(chunk), &n);
+        if ( (KODE_OK == rc) && (0U == n) )
         {
-            if ( 0U < done )
+            rc = KODE_ERROR;
+        }
+        if ( KODE_OK == rc )
+        {
+            size_t take = (size_t)n;
+            if ( (cap - done) < take )
             {
-                break;   /* Keep what arrived; the walk may already have it. */
+                take = cap - done;
             }
-            return rc;
+            (void)memcpy(&buf[done], chunk, take);
+            done += take;
         }
-        if ( 0U == n )
-        {
-            break;
-        }
-
-        size_t take = (size_t)n;
-        if ( (want - done) < take )
-        {
-            take = want - done;
-        }
-        (void)memcpy(&buf[done], chunk, take);
-        done += take;
     }
     *got = done;
-    return KODE_OK;
+    return rc;
 }
 
 /**
@@ -387,14 +429,14 @@ static kode_status_t t4t_read(uint16_t off, uint8_t want, uint8_t *rx,
  *
  * @param off  Where to start.
  * @param data The bytes.
- * @param len  How many; at most 250, which leaves room for the header.
+ * @param len  How many; at most T4T_PIECE.
  * @return What t4t_apdu() returned.
  */
 static kode_status_t t4t_update(uint16_t off, const uint8_t *data, uint8_t len)
 {
-    uint8_t apdu[5U + 250U];
+    uint8_t apdu[T4T_HEADER + T4T_PIECE];
 
-    if ( 250U < len )
+    if ( T4T_PIECE < len )
     {
         return KODE_DENIED;
     }
@@ -403,9 +445,9 @@ static kode_status_t t4t_update(uint16_t off, const uint8_t *data, uint8_t len)
     apdu[2] = (uint8_t)(off >> 8);
     apdu[3] = (uint8_t)(off & 0xFFU);
     apdu[4] = len;
-    (void)memcpy(&apdu[5], data, len);
+    (void)memcpy(&apdu[T4T_HEADER], data, len);
 
-    return t4t_apdu(apdu, (uint16_t)(5U + len), NULL, 0U, NULL);
+    return t4t_apdu(apdu, (uint16_t)(T4T_HEADER + len), NULL, 0U, NULL);
 }
 
 /**
@@ -486,6 +528,9 @@ static kode_status_t t4t_open_ndef(size_t *max_len)
 #define MAD_BLOCK_2       2U     /**< Sectors 8..15.                       */
 #define MAD_AID_NDEF  0x03E1U
 #define MFC_DATA_BLOCKS   3U     /**< Blocks per sector that are not trailer. */
+#define MFC_SECTORS      16U     /**< A 1K's: what the directory speaks of. */
+/** @brief How much of a card is read looking for the message's start. */
+#define MFC_LOOK_BYTES   96U
 #define MFC_SECTOR_1_BLK  4U     /**< Where sector 1's data starts.        */
 
 /**
@@ -528,57 +573,57 @@ static kode_status_t mfc_ndef_sector(const uint8_t *uid, uint8_t *out)
 }
 
 /**
- * @brief Read the TLV area of a Mifare Classic into @p buf.
+ * @brief Read a Mifare Classic's TLV area into @p buf, up to where the message
+ *        ends.
  *
  * @param uid    The card's four-byte identifier.
  * @param sector Which sector the message starts in.
  * @param buf    Out: the bytes.
  * @param cap    How many @p buf holds.
- * @param got    Out: how many were read.
+ * @param got    Out: how many were read, whatever the answer.
  * @return KODE_OK, or whatever the card returned.
  */
 static kode_status_t mfc_read_area(const uint8_t *uid, uint8_t sector,
                                    uint8_t *buf, size_t cap, size_t *got)
 {
-    size_t done = 0U;
+    kode_status_t rc    = KODE_OK;
+    size_t        done  = 0U;
+    uint32_t      block = 0U;   /* Data blocks read; a trailer is stepped over. */
 
-    /* Two sectors is 96 bytes of message, which is more than a URI record
-     * and a Text record together ever need here. */
-    for ( uint8_t s = sector; ((sector + 2U) > s) && (done < cap); ++s )
+    while ( (KODE_OK == rc) && (done < area_wanted(buf, done, MFC_LOOK_BYTES, cap)) )
     {
-        kode_status_t rc = knfc_mfc_auth_any((uint8_t)(s * 4U), uid, NULL,
-                                             NULL);
-        if ( KODE_OK != rc )
+        const uint32_t s  = (uint32_t)sector + (block / MFC_DATA_BLOCKS);
+        const uint32_t b  = block % MFC_DATA_BLOCKS;
+        const uint32_t at = (s * MFC_SECTOR_1_BLK) + b;
+
+        if ( MFC_SECTORS <= s )
         {
-            if ( 0U < done )
-            {
-                break;
-            }
-            return rc;
+            break;
         }
-        for ( uint8_t b = 0U; (MFC_DATA_BLOCKS > b) && (done < cap); ++b )
+        if ( 0U == b )
+        {
+            rc = knfc_mfc_auth_any((uint8_t)at, uid, NULL, NULL);
+        }
+        if ( KODE_OK == rc )
         {
             uint8_t blk[KNFC_MFC_BLOCK_LEN];
-            rc = knfc_mfc_read((uint8_t)((s * 4U) + b), blk);
-            if ( KODE_OK != rc )
+
+            rc = knfc_mfc_read((uint8_t)at, blk);
+            if ( KODE_OK == rc )
             {
-                if ( 0U < done )
+                size_t take = KNFC_MFC_BLOCK_LEN;
+                if ( (cap - done) < take )
                 {
-                    break;
+                    take = cap - done;
                 }
-                return rc;
+                (void)memcpy(&buf[done], blk, take);
+                done += take;
+                ++block;
             }
-            size_t take = KNFC_MFC_BLOCK_LEN;
-            if ( (cap - done) < take )
-            {
-                take = cap - done;
-            }
-            (void)memcpy(&buf[done], blk, take);
-            done += take;
         }
     }
     *got = done;
-    return KODE_OK;
+    return rc;
 }
 
 /**
@@ -676,127 +721,254 @@ static kode_status_t mfc_where(const uint8_t *uid, uint8_t *out, bool *mapped)
  * What the caller sees
  * ========================================================================== */
 
+/**
+ * @brief Find the message in a TLV area that was read into s_area.
+ *
+ * @param got How many bytes were read.
+ * @param msg In: how the read ended. Out: where the message is.
+ * @return KODE_OK when there is one, however much of it was read; otherwise
+ *         what the read ended on, or KNFC_NDEF_NO_MESSAGE.
+ */
+static kode_status_t area_find(size_t got, area_msg_t *msg)
+{
+    if ( KODE_OK != knfc_ndef_span(s_area, got, &msg->off, &msg->claimed) )
+    {
+        if ( KODE_OK != msg->end )
+        {
+            return msg->end;
+        }
+        return KNFC_NDEF_NO_MESSAGE;
+    }
+    msg->len = msg->claimed;
+    if ( (got - msg->off) < msg->claimed )
+    {
+        msg->len = got - msg->off;
+    }
+    msg->cut = (sizeof(s_area) - msg->off) < msg->claimed;
+    return KODE_OK;
+}
+
+/**
+ * @brief Read a Type-2's message into s_area.
+ *
+ * @param msg Out: where it is.
+ * @return As area_find(), or what the capability container came to.
+ */
+static kode_status_t t2t_read_message(area_msg_t *msg)
+{
+    size_t        size     = 0U;
+    size_t        got      = 0U;
+    bool          writable = false;
+    kode_status_t rc       = t2t_cc(&size, &writable);
+
+    if ( KODE_OK != rc )
+    {
+        return rc;
+    }
+    if ( sizeof(s_area) < size )
+    {
+        size = sizeof(s_area);
+    }
+    msg->end = t2t_read_area(s_area, size, &got);
+    return area_find(got, msg);
+}
+
+/**
+ * @brief Read a Mifare Classic's message into s_area.
+ *
+ * @param tag The activated tag.
+ * @param msg Out: where it is.
+ * @return As area_find().
+ */
+static kode_status_t mfc_read_message(const knfc_tag_t *tag, area_msg_t *msg)
+{
+    const uint8_t *cuid   = cuid_of(tag);
+    uint8_t        sector = 1U;
+    bool           mapped = false;
+    size_t         got    = 0U;
+
+    (void)mfc_where(cuid, &sector, &mapped);
+    knfc_mfc_reset();
+    msg->end = mfc_read_area(cuid, sector, s_area, sizeof(s_area), &got);
+    return area_find(got, msg);
+}
+
+/**
+ * @brief Read a Type-4's message into s_area. Its file carries the message
+ *        bare, after two bytes of length.
+ *
+ * @param msg Out: where it is.
+ * @return KODE_OK when there is one, however much of it was read, or what the
+ *         card answered.
+ */
+static kode_status_t t4t_read_message(area_msg_t *msg)
+{
+    uint8_t       nlen[SW_LEN] = { 0U, 0U };
+    size_t        max_len      = 0U;
+    size_t        got          = 0U;
+    size_t        want         = 0U;
+    kode_status_t rc           = t4t_open_ndef(&max_len);
+
+    if ( KODE_OK == rc )
+    {
+        rc = t4t_read(0U, SW_LEN, nlen, sizeof(nlen), &got);
+    }
+    if ( KODE_OK != rc )
+    {
+        return rc;
+    }
+    msg->claimed = ((size_t)nlen[0] << 8) | (size_t)nlen[1];
+    if ( (SW_LEN > got) || (0U == msg->claimed) )
+    {
+        return KNFC_NDEF_NO_MESSAGE;
+    }
+    want     = msg->claimed;
+    msg->cut = sizeof(s_area) < want;
+    if ( msg->cut )
+    {
+        want = sizeof(s_area);
+    }
+
+    while ( (KODE_OK == msg->end) && (msg->len < want) )
+    {
+        size_t piece = want - msg->len;
+        size_t chunk = 0U;
+
+        if ( T4T_PIECE < piece )
+        {
+            piece = T4T_PIECE;
+        }
+        msg->end = t4t_read((uint16_t)(SW_LEN + msg->len), (uint8_t)piece,
+                            &s_area[msg->len], sizeof(s_area) - msg->len, &chunk);
+        if ( (KODE_OK == msg->end) && (0U == chunk) )
+        {
+            msg->end = KNFC_NDEF_NO_MESSAGE;
+        }
+        if ( KODE_OK == msg->end )
+        {
+            msg->len += chunk;
+        }
+    }
+    if ( 0U == msg->len )
+    {
+        return msg->end;
+    }
+    return KODE_OK;
+}
+
+/**
+ * @brief Read the activated tag's message into s_area, whatever its type.
+ *
+ * @param tag What knfc_tag_identify() returned.
+ * @param msg Out: where it is.
+ * @return KODE_OK when there is one, however much of it was read; KODE_DENIED
+ *         for a type this cannot read; what the tag came to otherwise.
+ */
+static kode_status_t tag_read_message(const knfc_tag_t *tag, area_msg_t *msg)
+{
+    kode_status_t rc = KNFC_NDEF_LOCKED;
+
+    (void)memset(msg, 0, sizeof(*msg));
+    msg->end = KODE_OK;
+    if ( KNFC_TAG_T2T == tag->type )
+    {
+        rc = t2t_read_message(msg);
+    }
+    else if ( KNFC_TAG_MIFARE == tag->type )
+    {
+        rc = mfc_read_message(tag, msg);
+    }
+    else if ( KNFC_TAG_T4T == tag->type )
+    {
+        rc = t4t_read_message(msg);
+    }
+    else
+    {
+        /* Not one this reads. */
+    }
+    return rc;
+}
+
+/**
+ * @brief Why a message that did not come whole did not.
+ *
+ * @param msg What was read of it.
+ * @return KNFC_NDEF_TOO_LONG when the rest is past what this reads, what the
+ *         tag's last exchange came to, or KNFC_NDEF_NO_MESSAGE when the tag
+ *         claims more than it holds.
+ */
+static kode_status_t message_short(const area_msg_t *msg)
+{
+    kode_status_t rc = KNFC_NDEF_NO_MESSAGE;
+
+    if ( KODE_OK != msg->end )
+    {
+        rc = msg->end;
+    }
+    else if ( msg->cut )
+    {
+        rc = KNFC_NDEF_TOO_LONG;
+    }
+    else
+    {
+        /* The length lies. */
+    }
+    return rc;
+}
+
 kode_status_t knfc_tag_ndef_read(const knfc_tag_t *tag, char *out, size_t cap,
                                  size_t *n, knfc_ndef_kind_t *kind)
 {
+    area_msg_t msg;
+
     if ( (NULL == tag) || (NULL == out) || (0U == cap) )
     {
         return KODE_DENIED;
     }
 
-    uint8_t       raw[NDEF_MAX];
-    size_t        len = 0U;
-    kode_status_t rc  = KODE_DENIED;
-
-    if ( KNFC_TAG_T2T == tag->type )
+    kode_status_t rc = tag_read_message(tag, &msg);
+    if ( KODE_OK != rc )
     {
-        size_t size     = 0U;
-        bool   writable = false;
-        rc = t2t_cc(&size, &writable);
-        if ( KODE_OK != rc )
-        {
-            return rc;
-        }
-        if ( sizeof(raw) < size )
-        {
-            size = sizeof(raw);
-        }
-        rc = t2t_read_area(raw, size, &len);
-        if ( KODE_OK != rc )
-        {
-            return rc;
-        }
+        return rc;
     }
-    else if ( KNFC_TAG_MIFARE == tag->type )
+    rc = knfc_ndef_first(&s_area[msg.off], msg.len, out, cap, kind);
+    if ( (KODE_ERROR == rc) && (msg.len < msg.claimed) )
     {
-        const uint8_t *cuid   = cuid_of(tag);
-        uint8_t        sector = 1U;
-        bool           mapped = false;
-
-        (void)mfc_where(cuid, &sector, &mapped);
-        knfc_mfc_reset();
-        rc = mfc_read_area(cuid, sector, raw, sizeof(raw), &len);
-        if ( KODE_OK != rc )
-        {
-            return rc;
-        }
+        rc = message_short(&msg);
     }
-    else if ( KNFC_TAG_T4T == tag->type )
-    {
-        size_t max_len = 0U;
-        rc = t4t_open_ndef(&max_len);
-        if ( KODE_OK != rc )
-        {
-            return rc;
-        }
-
-        /* The file's first two bytes are the message length. */
-        uint8_t nlen[2];
-        size_t  got = 0U;
-        rc = t4t_read(0U, SW_LEN, nlen, sizeof(nlen), &got);
-        if ( KODE_OK != rc )
-        {
-            return rc;
-        }
-        if ( SW_LEN > got )
-        {
-            return KNFC_NDEF_NO_MESSAGE;
-        }
-
-        size_t msg = ((size_t)nlen[0] << 8) | (size_t)nlen[1];
-        if ( 0U == msg )
-        {
-            return KNFC_NDEF_NO_MESSAGE;
-        }
-        if ( sizeof(raw) < msg )
-        {
-            msg = sizeof(raw);
-        }
-
-        /* A Type-4 file carries the bare message, with no TLV around it, so
-         * one is put back on for the shared parser. Two bytes of header and
-         * one of terminator have to fit. */
-        if ( (msg + 3U) > sizeof(raw) )
-        {
-            msg = sizeof(raw) - 3U;
-        }
-        raw[0] = (uint8_t)KNFC_TLV_NDEF;
-        raw[1] = (uint8_t)msg;
-
-        while ( len < msg )
-        {
-            size_t  want = msg - len;
-            if ( 250U < want )
-            {
-                want = 250U;
-            }
-            size_t chunk = 0U;
-            rc = t4t_read((uint16_t)(SW_LEN + len), (uint8_t)want,
-                          &raw[2U + len], sizeof(raw) - 2U - len, &chunk);
-            if ( KODE_OK != rc )
-            {
-                return rc;
-            }
-            if ( 0U == chunk )
-            {
-                break;
-            }
-            len += chunk;
-        }
-        raw[2U + len] = (uint8_t)KNFC_TLV_TERMINATOR;
-        len += 3U;
-    }
-    else
-    {
-        return KNFC_NDEF_LOCKED;
-    }
-
-    rc = knfc_ndef_parse(raw, len, out, cap, kind);
     if ( (KODE_OK == rc) && (NULL != n) )
     {
         *n = strlen(out);
     }
     return rc;
+}
+
+kode_status_t knfc_tag_ndef_message(const knfc_tag_t *tag, uint8_t *out,
+                                    size_t cap, size_t *n)
+{
+    area_msg_t msg;
+
+    if ( (NULL == tag) || (NULL == out) || (0U == cap) || (NULL == n) )
+    {
+        return KODE_DENIED;
+    }
+
+    kode_status_t rc = tag_read_message(tag, &msg);
+    if ( KODE_OK != rc )
+    {
+        return rc;
+    }
+    if ( msg.len < msg.claimed )
+    {
+        return message_short(&msg);
+    }
+    if ( cap < msg.len )
+    {
+        return KNFC_NDEF_TOO_LONG;
+    }
+    (void)memcpy(out, &s_area[msg.off], msg.len);
+    *n = msg.len;
+    return KODE_OK;
 }
 
 kode_status_t knfc_tag_ndef_write(const knfc_tag_t *tag, const char *text,
@@ -807,7 +979,7 @@ kode_status_t knfc_tag_ndef_write(const knfc_tag_t *tag, const char *text,
         return KODE_DENIED;
     }
 
-    uint8_t       rec[NDEF_MAX];
+    uint8_t       rec[WRITE_REC_MAX];
     size_t        rec_len = 0U;
     kode_status_t rc      = KODE_DENIED;
 
@@ -839,9 +1011,8 @@ kode_status_t knfc_tag_ndef_write(const knfc_tag_t *tag, const char *text,
             return KNFC_NDEF_LOCKED;
         }
 
-        uint8_t tlv[NDEF_MAX];
-        size_t  tlv_len = 0U;
-        rc = knfc_ndef_wrap_tlv(rec, rec_len, tlv, sizeof(tlv), &tlv_len);
+        size_t tlv_len = 0U;
+        rc = knfc_ndef_wrap_tlv(rec, rec_len, s_area, sizeof(s_area), &tlv_len);
         if ( KODE_OK != rc )
         {
             return rc;
@@ -855,7 +1026,7 @@ kode_status_t knfc_tag_ndef_write(const knfc_tag_t *tag, const char *text,
                    (unsigned)tlv_len, (unsigned)size);
             return KNFC_NDEF_TOO_LONG;
         }
-        return t2t_write_area(tlv, tlv_len);
+        return t2t_write_area(s_area, tlv_len);
     }
 
     if ( KNFC_TAG_MIFARE == tag->type )
@@ -876,15 +1047,14 @@ kode_status_t knfc_tag_ndef_write(const knfc_tag_t *tag, const char *text,
                         "written to sector 1 and a phone will not see it");
         }
 
-        uint8_t tlv[NDEF_MAX];
-        size_t  tlv_len = 0U;
-        rc = knfc_ndef_wrap_tlv(rec, rec_len, tlv, sizeof(tlv), &tlv_len);
+        size_t tlv_len = 0U;
+        rc = knfc_ndef_wrap_tlv(rec, rec_len, s_area, sizeof(s_area), &tlv_len);
         if ( KODE_OK != rc )
         {
             return rc;
         }
         knfc_mfc_reset();
-        return mfc_write_area(cuid, sector, tlv, tlv_len);
+        return mfc_write_area(cuid, sector, s_area, tlv_len);
     }
 
     if ( KNFC_TAG_T4T == tag->type )
@@ -916,9 +1086,9 @@ kode_status_t knfc_tag_ndef_write(const knfc_tag_t *tag, const char *text,
         while ( done < rec_len )
         {
             size_t take = rec_len - done;
-            if ( 250U < take )
+            if ( T4T_PIECE < take )
             {
-                take = 250U;
+                take = T4T_PIECE;
             }
             rc = t4t_update((uint16_t)(SW_LEN + done), &rec[done],
                             (uint8_t)take);

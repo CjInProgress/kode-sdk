@@ -260,22 +260,28 @@ static void fill_credit_window(void)
     }
 }
 
-/** @brief Arrange "nothing changed": dirty_take answers empty, and nothing
- *         downstream is ever called - the whole point of the credit and
- *         dirty-band checks running before any hardware is touched.
+/** @brief Arrange one read of the dirty rows, answering @p y1 to @p y2.
  *
  * Static for the same reason expect_frame()'s locals are - see its comment. */
-static void expect_nothing_dirty(void)
+static void expect_dirty(int32_t y1, int32_t y2)
 {
     static int32_t s_y1;
     static int32_t s_y2;
 
-    s_y1 = (int32_t)KBSP_LCD_V_RES;
-    s_y2 = 0;
+    s_y1 = y1;
+    s_y2 = y2;
 
     kdrv_display_dirty_take_ExpectAnyArgs();
     kdrv_display_dirty_take_ReturnThruPtr_y1(&s_y1);
     kdrv_display_dirty_take_ReturnThruPtr_y2(&s_y2);
+}
+
+/** @brief Arrange "nothing changed": dirty_take answers empty, and nothing
+ *         downstream is ever called - the whole point of the credit and
+ *         dirty-band checks running before any hardware is touched. */
+static void expect_nothing_dirty(void)
+{
+    expect_dirty((int32_t)KBSP_LCD_V_RES, 0);
 }
 
 /**
@@ -737,8 +743,7 @@ TEST_CASE("a quality above the measured ceiling is clamped, not trusted verbatim
     kdrv_display_band_ReturnThruPtr_rows(&s_rows);
     kdrv_display_band_ReturnThruPtr_len(&s_band_len);
 
-    /* 70, not 100 - display_ao.c's KMIRROR_QUALITY_MAX, the only quality
-     * this hardware has ever been measured at (kdrv_jpeg.h). */
+    /* 70, not 100: KMIRROR_QUALITY_MAX caps the console's mirror. */
     kdrv_jpeg_encode_ExpectAndReturn(NULL, 0U, 0U, 70U, NULL, NULL, KODE_OK);
     kdrv_jpeg_encode_IgnoreArg_rgb565();
     kdrv_jpeg_encode_IgnoreArg_w();
@@ -1317,6 +1322,41 @@ static uint8_t shot_ask(uint32_t *len)
     return st;
 }
 
+/** @brief The glass's rows as the driver lends them; never read. */
+static uint8_t s_glass[4];
+
+/** @brief Arrange the whole-glass read a shot or a frame makes. */
+static void expect_glass(void)
+{
+    static const uint8_t *s_rows = s_glass;
+    static size_t         s_glass_len = sizeof(s_glass);
+
+    kdrv_display_band_ExpectAndReturn(0U, (uint32_t)KBSP_LCD_V_RES, NULL, NULL,
+                                      KODE_OK);
+    kdrv_display_band_IgnoreArg_rows();
+    kdrv_display_band_IgnoreArg_len();
+    kdrv_display_band_ReturnThruPtr_rows(&s_rows);
+    kdrv_display_band_ReturnThruPtr_len(&s_glass_len);
+}
+
+/** @brief Arrange one encode of @p pixels, its size and quality pinned. */
+static void expect_encode(uint8_t *pixels, uint32_t w, uint32_t h,
+                          uint32_t quality, const uint8_t *jpeg, uint32_t jlen,
+                          kode_status_t rc)
+{
+    static uint8_t  *s_jpg;
+    static uint32_t  s_jlen;
+
+    s_jpg  = (uint8_t *)jpeg;
+    s_jlen = jlen;
+
+    kdrv_jpeg_encode_ExpectAndReturn(pixels, w, h, quality, NULL, NULL, rc);
+    kdrv_jpeg_encode_IgnoreArg_out();
+    kdrv_jpeg_encode_IgnoreArg_out_len();
+    kdrv_jpeg_encode_ReturnThruPtr_out(&s_jpg);
+    kdrv_jpeg_encode_ReturnThruPtr_out_len(&s_jlen);
+}
+
 /**
  * @brief Arrange the whole-glass read and the encode a shot makes.
  *
@@ -1326,31 +1366,9 @@ static uint8_t shot_ask(uint32_t *len)
  */
 static void expect_shot(const uint8_t *jpeg, uint32_t jlen, kode_status_t rc)
 {
-    static uint8_t        s_band[4];
-    static const uint8_t *s_rows;
-    static size_t         s_band_len;
-    static uint8_t       *s_jpg;
-    static uint32_t       s_jlen;
-
-    s_rows     = s_band;
-    s_band_len = sizeof(s_band);
-    s_jpg      = (uint8_t *)jpeg;
-    s_jlen     = jlen;
-
-    kdrv_display_band_ExpectAndReturn(0U, (uint32_t)KBSP_LCD_V_RES, NULL, NULL,
-                                      KODE_OK);
-    kdrv_display_band_IgnoreArg_rows();
-    kdrv_display_band_IgnoreArg_len();
-    kdrv_display_band_ReturnThruPtr_rows(&s_rows);
-    kdrv_display_band_ReturnThruPtr_len(&s_band_len);
-
-    kdrv_jpeg_encode_ExpectAndReturn(s_band, (uint32_t)KBSP_LCD_H_RES,
-                                     (uint32_t)KBSP_LCD_V_RES,
-                                     TEST_SHOT_QUALITY, NULL, NULL, rc);
-    kdrv_jpeg_encode_IgnoreArg_out();
-    kdrv_jpeg_encode_IgnoreArg_out_len();
-    kdrv_jpeg_encode_ReturnThruPtr_out(&s_jpg);
-    kdrv_jpeg_encode_ReturnThruPtr_out_len(&s_jlen);
+    expect_glass();
+    expect_encode(s_glass, (uint32_t)KBSP_LCD_H_RES, (uint32_t)KBSP_LCD_V_RES,
+                  TEST_SHOT_QUALITY, jpeg, jlen, rc);
 }
 
 /* This case is first on purpose: the shot buffer is taken once and kept, so
@@ -1537,79 +1555,358 @@ TEST_CASE("a shot never touches the mirror's credit or dirty range",
     mocks_done();
 }
 
-/* ---- A worker's encode, asked of the engine's owner ------------------------
- * AO_TestDot's worker never calls the encoder: it asks AO_Display, which
- * encodes in its own step and copies the JPEG into the asker's buffer before
- * it answers. The copy is what this case pins: the asker never holds a
- * pointer into the engine's buffer, which the next mirror frame overwrites.
- * A request its asker stopped waiting for is dropped unread and unanswered. */
-TEST_CASE("a worker's encode is copied into its own buffer; a stale one is dropped",
-          "[display_mirror]")
-{
-    static uint16_t src[4];
-    static uint8_t  *s_jpg  = (uint8_t *)JPEG_SMALL;
-    static uint32_t  s_jlen = (uint32_t)sizeof(JPEG_SMALL);
-    uint8_t          dst[sizeof(JPEG_SMALL)];
-    display_jpeg_t   job;
-    uint32_t         len = 0U;
-    uint32_t         rc  = 0U;
-    uint32_t         cur = 1U;
-    uint32_t         ack = 0U;
-    khal_sem_t const sem = khal_sem_create();
+/* ---- A frame: a shot asked for only when the glass changed -----------------
+ * The loan, the buffer and the encode are the shot's. What a frame adds is the
+ * dirty range, read at every ask and owed until a frame is lent or refused as
+ * too big, and the halving.
+ */
 
+/** @brief The quality the frame cases ask for. */
+#define TEST_FRAME_QUALITY 70U
+
+/** @brief The glass halved. */
+#define TEST_HALF_W 205U
+#define TEST_HALF_H 251U
+
+/** @brief Set up a case with nothing lent. */
+static void frame_begin(void)
+{
     mocks_init();
     display_mirror_up_once();
-    TEST_ASSERT_NOT_NULL(sem);
+    shot_release();
+}
 
-    (void)memset(dst, 0, sizeof(dst));
-    (void)memset(&job, 0, sizeof(job));
-    job.src     = (const uint8_t *)(const void *)src;
-    job.w       = 2U;
-    job.h       = 2U;
-    job.quality = 70U;
-    job.dst     = dst;
-    job.cap     = (uint32_t)sizeof(dst);
-    kdrv_jpeg_encode_ExpectAnyArgsAndReturn(KODE_OK);
-    kdrv_jpeg_encode_ReturnThruPtr_out(&s_jpg);
-    kdrv_jpeg_encode_ReturnThruPtr_out_len(&s_jlen);
-    display_jpeg_request(&job, &len, &rc, sem, 1U, &cur, &ack);
+/** @brief Take the one frame answer the spy received. */
+static DisplayFrameRspEvt frame_answered(void)
+{
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1U, ao_spy_count(),
+        "a frame request is always answered, even by a refusal");
+    const DisplayFrameRspEvt *rsp = (const DisplayFrameRspEvt *)ao_spy_take();
+    TEST_ASSERT_NOT_NULL(rsp);
+    TEST_ASSERT_EQUAL_INT(DISPLAY_FRAME_RSP_SIG, rsp->super.sig);
+    DisplayFrameRspEvt const out = *rsp;
+    ao_spy_drain();
+    return out;
+}
+
+/**
+ * @brief Ask for a frame through its door and take the answer the spy received.
+ * @return A copy of the answer.
+ */
+static DisplayFrameRspEvt frame_ask(uint8_t scale, uint8_t quality, bool always)
+{
+    display_frame_request(ao_spy(), scale, quality, always);
     TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Display, 1U));
-    TEST_ASSERT_TRUE_MESSAGE(khal_sem_wait_timeout(sem, 0U), "the asker is woken");
-    TEST_ASSERT_EQUAL_UINT32(1U, ack);
-    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_OK, rc);
-    TEST_ASSERT_EQUAL_UINT32((uint32_t)sizeof(JPEG_SMALL), len);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY_MESSAGE(JPEG_SMALL, dst, sizeof(JPEG_SMALL), "copied, not pointed at");
+    return frame_answered();
+}
 
-    /* Bigger than the asker's buffer: refused, nothing copied. */
-    (void)memset(dst, 0, sizeof(dst));
-    job.cap = (uint32_t)sizeof(JPEG_SMALL) - 1U;
-    cur     = 2U;
-    kdrv_jpeg_encode_ExpectAnyArgsAndReturn(KODE_OK);
-    kdrv_jpeg_encode_ReturnThruPtr_out(&s_jpg);
-    kdrv_jpeg_encode_ReturnThruPtr_out_len(&s_jlen);
-    display_jpeg_request(&job, &len, &rc, sem, 2U, &cur, &ack);
-    (void)qf_support_pump(AO_Display, 1U);
-    TEST_ASSERT_TRUE(khal_sem_wait_timeout(sem, 0U));
-    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_NO_RESOURCES, rc);
-    TEST_ASSERT_EQUAL_UINT32(0U, len);
-    TEST_ASSERT_EQUAL_UINT8(0U, dst[0]);
+/** @brief Assert that @p rsp is an unchanged glass: no frame and no loan. */
+static void assert_unchanged(DisplayFrameRspEvt rsp)
+{
+    TEST_ASSERT_FALSE(rsp.changed);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KODE_OK, rsp.status);
+    TEST_ASSERT_EQUAL_UINT32(0U, rsp.len);
+    TEST_ASSERT_NULL(display_shot_buf());
+}
 
-    /* The engine mid-encode for the mirror: the answer says so. */
-    job.cap = (uint32_t)sizeof(dst);
-    cur     = 3U;
-    kdrv_jpeg_encode_ExpectAnyArgsAndReturn(KODE_DENIED);
-    display_jpeg_request(&job, &len, &rc, sem, 3U, &cur, &ack);
-    (void)qf_support_pump(AO_Display, 1U);
-    TEST_ASSERT_TRUE(khal_sem_wait_timeout(sem, 0U));
-    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_DENIED, rc);
+/** @brief Assert that @p rsp lends JPEG_SOI. */
+static void assert_lent(DisplayFrameRspEvt rsp)
+{
+    TEST_ASSERT_TRUE(rsp.changed);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KODE_OK, rsp.status);
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)sizeof(JPEG_SOI), rsp.len);
+    TEST_ASSERT_NOT_NULL(display_shot_buf());
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(JPEG_SOI, display_shot_buf(), sizeof(JPEG_SOI));
+}
 
-    /* The asker gave up on tag 4 and moved on: no encode, no answer. */
-    cur = 5U;
-    display_jpeg_request(&job, &len, &rc, sem, 4U, &cur, &ack);
-    (void)qf_support_pump(AO_Display, 1U);
-    TEST_ASSERT_FALSE_MESSAGE(khal_sem_wait_timeout(sem, 0U), "nobody is woken for a stale tag");
-    TEST_ASSERT_EQUAL_UINT32(3U, ack);
+/** @brief Assert that @p rsp is a frame refused with @p st, nothing lent. */
+static void assert_refused(DisplayFrameRspEvt rsp, kode_status_t st)
+{
+    TEST_ASSERT_TRUE(rsp.changed);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)st, rsp.status);
+    TEST_ASSERT_EQUAL_UINT32(0U, rsp.len);
+    TEST_ASSERT_NULL(display_shot_buf());
+}
 
-    khal_sem_delete(sem);
+/** @brief Ask for a frame at scale 1, only if the glass changed. */
+static DisplayFrameRspEvt frame_ask_changed(void)
+{
+    return frame_ask(1U, TEST_FRAME_QUALITY, false);
+}
+
+/** @brief Arrange the read and the encode of a whole frame at scale 1. */
+static void expect_whole(const uint8_t *jpeg, uint32_t jlen, kode_status_t rc)
+{
+    expect_glass();
+    expect_encode(s_glass, (uint32_t)KBSP_LCD_H_RES, (uint32_t)KBSP_LCD_V_RES,
+                  TEST_FRAME_QUALITY, jpeg, jlen, rc);
+}
+
+/** @brief Arrange a whole frame at scale 1 that works. */
+static void expect_whole_ok(void)
+{
+    expect_whole(JPEG_SOI, (uint32_t)sizeof(JPEG_SOI), KODE_OK);
+}
+
+TEST_CASE("a frame of a glass that did not change lends nothing", "[display][frame]")
+{
+    frame_begin();
+
+    expect_nothing_dirty();
+    assert_unchanged(frame_ask_changed());
+    mocks_done();
+}
+
+TEST_CASE("an unconditional frame is made of a glass that did not change", "[display][frame]")
+{
+    frame_begin();
+
+    expect_nothing_dirty();
+    expect_whole_ok();
+    assert_lent(frame_ask(1U, TEST_FRAME_QUALITY, true));
+    shot_release();
+
+    /* Any scale but 2 is 1, and the quality reaches the encoder as given. */
+    expect_dirty(50, 60);
+    expect_shot(JPEG_SOI, (uint32_t)sizeof(JPEG_SOI), KODE_OK);
+    assert_lent(frame_ask(3U, TEST_SHOT_QUALITY, true));
+    shot_release();
+
+    /* The lent frame had the change: nothing is owed. */
+    expect_nothing_dirty();
+    assert_unchanged(frame_ask_changed());
+    mocks_done();
+}
+
+TEST_CASE("a frame at scale 2 is the glass halved", "[display][frame]")
+{
+    static uint8_t   s_half[4];
+    static uint8_t  *s_out = s_half;
+    static uint32_t  s_w   = TEST_HALF_W;
+    static uint32_t  s_h   = TEST_HALF_H;
+
+    frame_begin();
+
+    expect_dirty(50, 60);
+    expect_glass();
+    kdrv_ppa_prepare_ExpectAndReturn(s_glass, (uint32_t)KBSP_LCD_H_RES,
+                                     (uint32_t)KBSP_LCD_V_RES, 2U, NULL, NULL,
+                                     NULL, KODE_OK);
+    kdrv_ppa_prepare_IgnoreArg_dst();
+    kdrv_ppa_prepare_IgnoreArg_dst_w();
+    kdrv_ppa_prepare_IgnoreArg_dst_h();
+    kdrv_ppa_prepare_ReturnThruPtr_dst(&s_out);
+    kdrv_ppa_prepare_ReturnThruPtr_dst_w(&s_w);
+    kdrv_ppa_prepare_ReturnThruPtr_dst_h(&s_h);
+    expect_encode(s_half, TEST_HALF_W, TEST_HALF_H, TEST_FRAME_QUALITY,
+                  JPEG_SOI, (uint32_t)sizeof(JPEG_SOI), KODE_OK);
+    assert_lent(frame_ask(2U, TEST_FRAME_QUALITY, false));
+    shot_release();
+    mocks_done();
+}
+
+TEST_CASE("a change whose frame could not be made is still owed", "[display][frame]")
+{
+    frame_begin();
+
+    expect_dirty(50, 60);
+    expect_whole(NULL, 0U, KODE_DENIED);
+    assert_refused(frame_ask_changed(), KODE_DENIED);
+
+    /* The accelerator refuses: DENIED, whatever it answered. */
+    expect_nothing_dirty();
+    expect_glass();
+    kdrv_ppa_prepare_ExpectAnyArgsAndReturn(KODE_ERROR);
+    assert_refused(frame_ask(2U, TEST_FRAME_QUALITY, false), KODE_DENIED);
+
+    /* No framebuffer. */
+    expect_nothing_dirty();
+    kdrv_display_band_ExpectAnyArgsAndReturn(KODE_NO_RESOURCES);
+    assert_refused(frame_ask_changed(), KODE_NO_RESOURCES);
+
+    expect_nothing_dirty();
+    expect_whole_ok();
+    assert_lent(frame_ask_changed());
+    shot_release();
+    mocks_done();
+}
+
+TEST_CASE("a frame past KSHOT_JPEG_CAP is refused and owes nothing", "[display][frame]")
+{
+    frame_begin();
+
+    expect_dirty(50, 60);
+    expect_whole(JPEG_PAST_CAP, KSHOT_JPEG_CAP + 1U, KODE_OK);
+    assert_refused(frame_ask_changed(), KODE_ERROR);
+
+    expect_nothing_dirty();
+    assert_unchanged(frame_ask_changed());
+
+    /* Past the encoder's own output buffer is too big just the same. */
+    expect_dirty(50, 60);
+    expect_whole(NULL, 0U, KODE_NO_RESOURCES);
+    assert_refused(frame_ask_changed(), KODE_ERROR);
+
+    expect_nothing_dirty();
+    assert_unchanged(frame_ask_changed());
+    mocks_done();
+}
+
+TEST_CASE("a picture leaves the mirror's owed change alone", "[display][frame]")
+{
+    uint32_t len = 0U;
+
+    frame_begin();
+
+    /* The change is owed in the AO, its frame refused. */
+    expect_dirty(50, 60);
+    expect_whole(NULL, 0U, KODE_DENIED);
+    assert_refused(frame_ask_changed(), KODE_DENIED);
+
+    /* The picture reads no dirty range: the mock refuses a call. */
+    expect_shot(JPEG_SOI, (uint32_t)sizeof(JPEG_SOI), KODE_OK);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KODE_OK, shot_ask(&len));
+    shot_release();
+
+    expect_nothing_dirty();
+    expect_whole_ok();
+    assert_lent(frame_ask_changed());
+    shot_release();
+    mocks_done();
+}
+
+TEST_CASE("a frame and a picture share one loan", "[display][frame]")
+{
+    uint32_t len = 0U;
+
+    frame_begin();
+
+    /* A picture is lent: the frame is refused and its change stays owed. */
+    expect_shot(JPEG_SOI, (uint32_t)sizeof(JPEG_SOI), KODE_OK);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KODE_OK, shot_ask(&len));
+    expect_dirty(50, 60);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KODE_DENIED, frame_ask_changed().status);
+    TEST_ASSERT_NOT_NULL_MESSAGE(display_shot_buf(), "the picture is still lent");
+    shot_release();
+
+    expect_nothing_dirty();
+    expect_whole_ok();
+    assert_lent(frame_ask_changed());
+
+    /* A frame is lent: the picture is refused, and the frame stays lent. */
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KODE_DENIED, shot_ask(&len));
+    TEST_ASSERT_NOT_NULL(display_shot_buf());
+    shot_release();
+    TEST_ASSERT_NULL(display_shot_buf());
+    mocks_done();
+}
+
+TEST_CASE("a frame whose answer has no event is let go and still owed", "[display][frame]")
+{
+    static qf_support_dry_t dry;
+
+    frame_begin();
+
+    /* One block is left, and the request takes it. */
+    expect_dirty(50, 60);
+    expect_whole_ok();
+    uint16_t const left = qf_support_pool_dry_second(&dry, (uint16_t)sizeof(DisplayFrameReqEvt),
+                                                     (uint16_t)sizeof(DisplayFrameRspEvt));
+    if ( 0U != left )
+    {
+        display_frame_request(ao_spy(), 1U, TEST_FRAME_QUALITY, false);
+        (void)qf_support_pump(AO_Display, 1U);
+    }
+    qf_support_pool_give_back(&dry);
+    TEST_ASSERT_NOT_EQUAL_UINT16(0U, left);
+    TEST_ASSERT_EQUAL_UINT(0U, ao_spy_count());
+    TEST_ASSERT_NULL(display_shot_buf());
+
+    expect_nothing_dirty();
+    expect_whole_ok();
+    assert_lent(frame_ask_changed());
+    shot_release();
+    mocks_done();
+}
+
+TEST_CASE("a start of the console's mirror forgets what a frame owed", "[display][frame]")
+{
+    frame_begin();
+
+    expect_dirty(50, 60);
+    expect_whole(NULL, 0U, KODE_DENIED);
+    assert_refused(frame_ask_changed(), KODE_DENIED);
+
+    mirror_start(1U, 70U);
+    mirror_stop();
+
+    expect_nothing_dirty();
+    assert_unchanged(frame_ask_changed());
+    mocks_done();
+}
+
+/** @brief Ask for a frame with no tick of the clock, so the mirror takes no
+ *         step of its own: it is refused unlooked at, nothing lent. */
+static void assert_refused_unread(uint8_t scale, bool always)
+{
+    display_frame_request(ao_spy(), scale, TEST_FRAME_QUALITY, always);
+    (void)qf_support_settle(AO_Display);
+    DisplayFrameRspEvt const rsp = frame_answered();
+
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KODE_DENIED, rsp.status);
+    TEST_ASSERT_FALSE(rsp.changed);
+    TEST_ASSERT_EQUAL_UINT32(0U, rsp.len);
+    TEST_ASSERT_NULL(display_shot_buf());
+}
+
+/* The changed rows are the console's: its viewer sees a stale band if a frame
+ * takes them. The mocks refuse a read of the rows and an encode nobody expects. */
+TEST_CASE("a frame asked while the console's mirror is on is refused and takes no row",
+          "[display][frame]")
+{
+    frame_begin();
+
+    mirror_start(1U, 70U);
+    assert_refused_unread(1U, false);
+    expect_frame(0, 0, JPEG_SMALL, (uint32_t)sizeof(JPEG_SMALL));
+    mirror_tick();
+    mirror_tick();
+
+    /* Between two of its frames, asked for always too. */
+    assert_refused_unread(1U, false);
+    assert_refused_unread(2U, true);
+    expect_frame(50, 60, JPEG_SMALL, (uint32_t)sizeof(JPEG_SMALL));
+    mirror_tick();
+    mirror_tick();
+    mirror_stop();
+
+    /* Off: the refusals owe nothing, and a change is a frame again. */
+    expect_nothing_dirty();
+    assert_unchanged(frame_ask_changed());
+    expect_dirty(50, 60);
+    expect_whole_ok();
+    assert_lent(frame_ask_changed());
+    shot_release();
+    mocks_done();
+}
+
+TEST_CASE("a frame asked while the console's mirror is paused is refused too", "[display][frame]")
+{
+    frame_begin();
+
+    mirror_start(1U, 70U);
+    fill_credit_window();
+    for ( unsigned i = 0U; 500U > i; ++i )
+    {
+        mirror_tick();
+    }
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(MIRROR_PAUSE_LINE, fake_klog_line(TEST_MIRROR_WINDOW + 1U),
+                                     "the mirror is not paused");
+    assert_refused_unread(1U, false);
+    assert_refused_unread(2U, true);
+    mirror_stop();
+
+    expect_nothing_dirty();
+    assert_unchanged(frame_ask_changed());
     mocks_done();
 }

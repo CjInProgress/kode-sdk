@@ -53,6 +53,14 @@ static void apps_ready(void)
     kdrv_apps_write_abort();
 }
 
+/** @brief apps_ready(), with an image where the request cases name one. */
+static void req_ready(void)
+{
+    apps_ready();
+    fake_app_image(KAPPS_DATA_OFF);
+    fake_app_image(KAPPS_DATA_OFF + KAPPS_ALIGN);
+}
+
 /* ---- The region as it describes itself ------------------------------------- */
 
 /* The table's own arithmetic, read back through the driver. The region takes
@@ -190,7 +198,7 @@ TEST_CASE("a power cut anywhere in a boot request write never points a boot else
     kode_status_t st  = KODE_ERROR;
     uint32_t      cut = 0U;
 
-    apps_ready();
+    req_ready();
     for ( cut = 0U; (CUT_STEPS_MAX > cut) && (KODE_OK != st); ++cut )
     {
         esp_partition_fail_after(cut, ESP_PARTITION_FAIL_AFTER_MODE_BOTH);
@@ -381,7 +389,7 @@ TEST_CASE("a fresh request is NEW, and NEW is not TRIED", "[apps_region]")
     kapps_req_t                   req;
     uint32_t                      off = 0xFFFFFFFFU;
 
-    apps_ready();
+    req_ready();
 
     TEST_ASSERT_EQUAL_INT(KODE_OK,
         kdrv_apps_req_set(KAPPS_DATA_OFF, 0x8000U, KAPPS_REQ_STATE_NEW));
@@ -408,7 +416,7 @@ TEST_CASE("a request the bootloader marked TRIED is reported with its offset",
     uint32_t                      off = 0U;
     static const uint32_t         tried = KAPPS_REQ_STATE_TRIED;
 
-    apps_ready();
+    req_ready();
 
     TEST_ASSERT_EQUAL_INT(KODE_OK,
         kdrv_apps_req_set(KAPPS_DATA_OFF + KAPPS_ALIGN, 0x8000U,
@@ -439,7 +447,7 @@ TEST_CASE("an ALWAYS request is written, and TRIED is recognised from it",
     uint32_t                      off = 0U;
     static const uint32_t         tried = KAPPS_REQ_STATE_TRIED;
 
-    apps_ready();
+    req_ready();
 
     TEST_ASSERT_EQUAL_INT(KODE_OK,
         kdrv_apps_req_set(KAPPS_DATA_OFF, 0x8000U, KAPPS_REQ_STATE_ALWAYS));
@@ -469,7 +477,7 @@ TEST_CASE("a standing request that is not TRIED reads present, so it can be clea
     static const uint32_t         armed = KAPPS_REQ_STATE_ARMED;
     static const uint32_t         tried = KAPPS_REQ_STATE_TRIED;
 
-    apps_ready();
+    req_ready();
 
     /* Erased flash: nothing standing. */
     TEST_ASSERT_FALSE(kdrv_apps_req_present());
@@ -514,7 +522,7 @@ TEST_CASE("an ARMED request reports its offset, and no other state does",
     static const uint32_t         armed = KAPPS_REQ_STATE_ARMED;
     static const uint32_t         tried = KAPPS_REQ_STATE_TRIED;
 
-    apps_ready();
+    req_ready();
 
     TEST_ASSERT_FALSE_MESSAGE(kdrv_apps_req_armed(&off), "erased flash is no request");
 
@@ -538,6 +546,75 @@ TEST_CASE("an ARMED request reports its offset, and no other state does",
         esp_partition_write(p, KAPPS_REQ_OFF + offsetof(kapps_req_t, state),
                             &tried, sizeof(tried)));
     TEST_ASSERT_FALSE(kdrv_apps_req_armed(&off));
+
+    kdrv_apps_req_clear();
+}
+
+/* An app on its way home does what the bootloader does when it retires a
+ * sticky run: the state word is written over, so kodeOS reads "back from an
+ * app" with the same offset and the next reset no longer starts the app. */
+TEST_CASE("an ARMED request is retired to TRIED, with its offset",
+          "[apps_region]")
+{
+    const esp_partition_t * const p = region();
+    uint32_t                      off = 0U;
+    static const uint32_t         armed = KAPPS_REQ_STATE_ARMED;
+
+    req_ready();
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+        kdrv_apps_req_set(KAPPS_DATA_OFF + KAPPS_ALIGN, 0x8000U,
+                          KAPPS_REQ_STATE_ALWAYS));
+    TEST_ASSERT_EQUAL_INT(ESP_OK,
+        esp_partition_write(p, KAPPS_REQ_OFF + offsetof(kapps_req_t, state),
+                            &armed, sizeof(armed)));
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_apps_req_retire());
+    TEST_ASSERT_FALSE(kdrv_apps_req_armed(&off));
+    TEST_ASSERT_TRUE(kdrv_apps_req_tried(&off));
+    TEST_ASSERT_EQUAL_HEX32(KAPPS_DATA_OFF + KAPPS_ALIGN, off);
+
+    /* Retired once: there is nothing left to retire. */
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kdrv_apps_req_retire());
+    TEST_ASSERT_TRUE(kdrv_apps_req_tried(&off));
+
+    kdrv_apps_req_clear();
+}
+
+/* Only a launched sticky run is retired. A request nobody launched yet (NEW,
+ * ALWAYS) still has to be launched, and erased flash or a TRIED record has
+ * nothing to retire: none of them is written. */
+TEST_CASE("a request that is not ARMED is left as it stands", "[apps_region]")
+{
+    const esp_partition_t * const p = region();
+    kapps_req_t                   req;
+    static const uint32_t         tried = KAPPS_REQ_STATE_TRIED;
+
+    req_ready();
+
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_DENIED, kdrv_apps_req_retire(),
+                                  "erased flash is no request");
+    TEST_ASSERT_FALSE(kdrv_apps_req_present());
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+        kdrv_apps_req_set(KAPPS_DATA_OFF, 0x8000U, KAPPS_REQ_STATE_NEW));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_DENIED, kdrv_apps_req_retire(), "NEW");
+    TEST_ASSERT_EQUAL_INT(ESP_OK,
+        esp_partition_read(p, KAPPS_REQ_OFF, &req, sizeof(req)));
+    TEST_ASSERT_EQUAL_HEX32(KAPPS_REQ_STATE_NEW, req.state);
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+        kdrv_apps_req_set(KAPPS_DATA_OFF, 0x8000U, KAPPS_REQ_STATE_ALWAYS));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_DENIED, kdrv_apps_req_retire(), "ALWAYS");
+    TEST_ASSERT_EQUAL_INT(ESP_OK,
+        esp_partition_read(p, KAPPS_REQ_OFF, &req, sizeof(req)));
+    TEST_ASSERT_EQUAL_HEX32(KAPPS_REQ_STATE_ALWAYS, req.state);
+
+    TEST_ASSERT_EQUAL_INT(ESP_OK,
+        esp_partition_write(p, KAPPS_REQ_OFF + offsetof(kapps_req_t, state),
+                            &tried, sizeof(tried)));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_DENIED, kdrv_apps_req_retire(), "TRIED");
+    TEST_ASSERT_TRUE(kdrv_apps_req_tried(NULL));
 
     kdrv_apps_req_clear();
 }
@@ -572,7 +649,7 @@ TEST_CASE("a request with a broken CRC is ignored, TRIED or not",
     kapps_req_t                   req;
     uint32_t                      off = 0U;
 
-    apps_ready();
+    req_ready();
 
     TEST_ASSERT_EQUAL_INT(KODE_OK,
         kdrv_apps_req_set(KAPPS_DATA_OFF, 0x8000U, KAPPS_REQ_STATE_NEW));
@@ -1078,6 +1155,50 @@ TEST_CASE("a write session does not close on an image that claims more than it h
     TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_apps_write_begin(KAPPS_DATA_OFF, sizeof(img)));
     TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_apps_write(img, sizeof(img)));
     TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_apps_write_end());
+}
+
+/* The bootloader hashes the image it is asked for before it marks the request
+ * as tried, and it hashes every segment by the length its header declares. A
+ * header that declares more than the flash holds keeps it reading until its
+ * watchdog resets it, with the request still standing: the next boot does the
+ * same, and no reset comes home. The chain is walked before the request. */
+TEST_CASE("a request for an image whose segments leave its bytes is refused, and writes nothing",
+          "[apps_region]")
+{
+    const esp_partition_t * const p = region();
+    kapps_req_t                   before;
+    kapps_req_t                   after;
+
+    apps_ready();
+    kdrv_apps_req_clear();
+    TEST_ASSERT_EQUAL_INT(ESP_OK,
+        esp_partition_read(p, KAPPS_REQ_OFF, &before, sizeof(before)));
+
+    claim_image(1U, 0x5A000100U);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_ERROR,
+        kdrv_apps_req_set(KAPPS_DATA_OFF, CLAIM_IMG_LEN, KAPPS_REQ_STATE_NEW),
+        "a segment of 1.5 GB");
+
+    claim_image(1U, CLAIM_IMG_LEN);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_ERROR,
+        kdrv_apps_req_set(KAPPS_DATA_OFF, CLAIM_IMG_LEN, KAPPS_REQ_STATE_ALWAYS),
+        "a segment that leaves the size asked for");
+
+    TEST_ASSERT_EQUAL_INT(ESP_OK,
+        esp_partition_erase_range(p, KAPPS_DATA_OFF, 0x1000U));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_ERROR,
+        kdrv_apps_req_set(KAPPS_DATA_OFF, CLAIM_IMG_LEN, KAPPS_REQ_STATE_NEW),
+        "no image at all");
+
+    TEST_ASSERT_EQUAL_INT(ESP_OK,
+        esp_partition_read(p, KAPPS_REQ_OFF, &after, sizeof(after)));
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&before, &after, sizeof(after),
+        "a refused request must not have erased the sector on its way out");
+
+    claim_image(1U, 256U);
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+        kdrv_apps_req_set(KAPPS_DATA_OFF, CLAIM_IMG_LEN, KAPPS_REQ_STATE_NEW));
+    kdrv_apps_req_clear();
 }
 
 /* A write longer than a bounce reaches the flash in pieces, and each piece

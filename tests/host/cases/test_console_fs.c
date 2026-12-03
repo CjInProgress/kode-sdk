@@ -522,7 +522,11 @@ TEST_CASE("ls with no path lists the working directory", "[console_fs]")
 /** @brief The words of a listed record around its name, with the terminator. */
 #define LS_RECORD_WORDS  48U
 /** @brief Room for one listed record, quoted name and all, whatever the name's length. */
-#define LS_RECORD_MAX    (KODE_APP_FILE_MAX + LS_RECORD_WORDS)
+#define LS_RECORD_MAX    (KODE_STORAGE_NAME_MAX + LS_RECORD_WORDS)
+/** @brief A name of 64 characters: the shortest the 64-byte entry left out. */
+#define LS_NAME_64       64U
+/** @brief The longest name an entry holds, its NUL aside. */
+#define LS_NAME_LONGEST  (KODE_STORAGE_NAME_MAX - 1U)
 
 /**
  * @brief The index of the first reply that ENDS with @p needle, as
@@ -588,6 +592,44 @@ TEST_CASE("ls lists a folder longer than a page whole, then says ok",
         TEST_ASSERT_TRUE_MESSAGE(0 <= at, name);
         TEST_ASSERT_TRUE_MESSAGE(at < ok, name);
     }
+}
+
+/* Every name an entry holds is listed. The entry once held 64 bytes and `ls`
+ * left a name of 64 characters or more out, still saying `>ok`. A name longer
+ * than an entry holds, which FAT allows, is listed cut and its record ends
+ * `cut=yes`. */
+TEST_CASE("ls lists a name of 64 characters and one as long as an entry holds",
+          "[console_fs]")
+{
+    char name_64[LS_NAME_64 + 1U];
+    char longest[LS_NAME_LONGEST + 1U];
+    char too_long[KODE_STORAGE_NAME_MAX + 1U];
+    char want[LS_RECORD_MAX];
+
+    console_up_once();
+    (void)memset(name_64, 'a', LS_NAME_64);
+    name_64[LS_NAME_64] = '\0';
+    (void)memset(longest, 'b', LS_NAME_LONGEST);
+    longest[LS_NAME_LONGEST] = '\0';
+    (void)memset(too_long, 'c', KODE_STORAGE_NAME_MAX);
+    too_long[KODE_STORAGE_NAME_MAX] = '\0';
+    fake_media_put_fs_file(name_64, "x");
+    fake_media_put_fs_dir(longest);
+    fake_media_put_fs_file(too_long, "x");
+
+    type_line("ls path=\"/storage\"");
+    settle();
+    settle();
+
+    (void)snprintf(want, sizeof(want), ">|name=\"%s\" type=file size=1 medium=fs", name_64);
+    TEST_ASSERT_TRUE_MESSAGE(replied_line(want), "the 64-character name");
+    (void)snprintf(want, sizeof(want), ">|name=\"%s\" type=dir size=0 medium=fs", longest);
+    TEST_ASSERT_TRUE_MESSAGE(replied_line(want), "the longest name an entry holds");
+    too_long[LS_NAME_LONGEST] = '\0';
+    (void)snprintf(want, sizeof(want), ">|name=\"%s\" type=file size=1 medium=fs cut=yes", too_long);
+    TEST_ASSERT_TRUE_MESSAGE(replied_line(want), "the name longer than an entry holds, cut");
+    TEST_ASSERT_FALSE(replied("name longer than"));
+    TEST_ASSERT_TRUE(replied_line(">ok"));
 }
 
 /* A listing that cannot go on says so. The folder goes between the STAT and
@@ -871,6 +913,27 @@ TEST_CASE("mkdir whose parent is missing is refused", "[console_fs]")
     type_line("mkdir path=\"/storage/a/b\"");
     settle();
     TEST_ASSERT_TRUE(replied_line(">err code=5 msg=noparent"));
+}
+
+/* FatFs takes names in UTF-8 and answers a name that is not with
+ * FR_INVALID_NAME, which reads as a failed card. The path is refused before
+ * the volume is asked, the same word as any other bad path. */
+TEST_CASE("mkdir of a name that is not UTF-8 is refused before the volume is asked",
+          "[console_fs]")
+{
+    unsigned asked;
+
+    console_up_once();
+    asked = fake_fs_mount_calls();
+    type_line("mkdir path=\"/storage/caf\xE9\"");
+    settle();
+    TEST_ASSERT_TRUE(replied_line(">err code=3 msg=path"));
+    TEST_ASSERT_EQUAL_UINT(asked, fake_fs_mount_calls());
+
+    fake_klog_reset();
+    type_line("mkdir path=\"/storage/caf\xC3\xA9\"");
+    settle();
+    TEST_ASSERT_TRUE(replied_line(">ok"));
 }
 
 /* fake_sdmmc_fail_file_writes() fails the real mkdir() inside
@@ -1684,6 +1747,45 @@ TEST_CASE("write line= against a zero-byte file answers noline, not path",
     settle();
     TEST_ASSERT_TRUE(replied_line(
         ">|path=\"/storage/empty.txt\" type=file size=0 medium=fs"));
+}
+
+/* kode-sdk#222: on the board FatFs refuses such a name, and `stat` answered
+ * `volume` and `write` `iofail` for it, blaming a healthy volume. The name
+ * is the value that is wrong, so every verb says `path`; `write line=`
+ * included, which must not read the refusal as an empty file. */
+TEST_CASE("a name FAT will not take is a bad path for every verb",
+          "[console_fs]")
+{
+    static const char *const lines[] = {
+        "stat path=\"/storage/a\\\"b\"",
+        "write path=\"/storage/a\\\"b\" text=\"x\"",
+        "write path=\"/storage/a\\\"b\" line=1 text=\"x\"",
+        "mkdir path=\"/storage/a:b\"",
+        "mv src=\"/storage/notes.txt\" dst=\"/storage/a?b\"",
+        "cp src=\"/storage/a|b\" dst=\"/storage/c.txt\"",
+        "cat path=\"/storage/a*b\"",
+        "rm path=\"/storage/a<b\"",
+        "ls path=\"/storage/a>b\"",
+    };
+
+    console_up_once();
+    fake_media_put_fs_file("notes.txt", "hello");
+
+    for ( size_t i = 0U; (sizeof(lines) / sizeof(lines[0])) > i; ++i )
+    {
+        fake_klog_reset();
+        type_line(lines[i]);
+        settle();
+        settle();
+        TEST_ASSERT_TRUE_MESSAGE(replied_line(">err code=3 msg=path"), lines[i]);
+    }
+
+    /* Nothing was moved: the file the refused `mv` named is still there. */
+    fake_klog_reset();
+    type_line("stat path=\"/storage/notes.txt\"");
+    settle();
+    TEST_ASSERT_TRUE(replied_line(
+        ">|path=\"/storage/notes.txt\" type=file size=5 medium=fs"));
 }
 
 /* A line replaced with something longer than the line it stood for can push

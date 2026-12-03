@@ -21,7 +21,9 @@
 #include "kode_sys.h"
 #include "kode_sys_internal.h"
 #include "kode_cert.h"
+#include "kode_sys_priv.h"
 #include "knfc_field.h"
+#include "knfc_ndef.h"
 #include "kqp.h"
 #include "lowpower_cases.h"
 #include "qf_support.h"
@@ -583,6 +585,64 @@ TEST_CASE("kode_block_nfc_read_tag is KODE_TIMEOUT when the window closes empty"
     Mockkdrv_st25r3916_Verify();
 }
 
+/* ---- The pace of a discovery -------------------------------------------------- */
+
+/** @brief Turns of the reader's state machine a tag on the antenna takes to be found, as counted on a board. */
+#define TAG_TURNS      28U
+
+/** @brief A wait a tag that is there must be named in, ms. */
+#define TAG_WINDOW_MS  100U
+
+static uint32_t s_turns;   /**< Turns the reader's state machine has been given. */
+
+/** @brief One turn of the reader's state machine. */
+static void turn_stub(int calls)
+{
+    (void)calls;
+    s_turns++;
+}
+
+/** @brief The tag is found once the reader has had its turns. */
+static bool found_stub(int calls)
+{
+    (void)calls;
+    return TAG_TURNS <= s_turns;
+}
+
+TEST_CASE("a tag on the antenna is named inside a 100 ms window", "[nfc_ao]")
+{
+    static knfc_tag_t s_tag;
+    static uint8_t    uid[KDRV_ST25R3916_UID_MAX] = { 0x04U, 0x4BU, 0x4FU, 0x44U };
+    static uint8_t    uid_len = 4U;
+    static uint16_t   atqa    = 0x0044U;
+    static uint8_t    sak     = 0x00U;
+    uint32_t          rc      = RC_UNWRITTEN;
+
+    nfc_up();
+    s_turns = 0U;
+    kdrv_st25r3916_discover_start_ExpectAndReturn(KODE_OK);
+    kdrv_st25r3916_worker_StubWithCallback(&turn_stub);
+    kdrv_st25r3916_activated_StubWithCallback(&found_stub);
+    kdrv_st25r3916_active_tag_ExpectAnyArgsAndReturn(KODE_OK);
+    kdrv_st25r3916_active_tag_ReturnArrayThruPtr_uid(uid, KDRV_ST25R3916_UID_MAX);
+    kdrv_st25r3916_active_tag_ReturnThruPtr_uid_len(&uid_len);
+    kdrv_st25r3916_active_tag_ReturnThruPtr_atqa(&atqa);
+    kdrv_st25r3916_active_tag_ReturnThruPtr_sak(&sak);
+    kdrv_st25r3916_field_off_Expect();
+    nfc_read_request(&s_tag, &rc, khal_sem_create(), TAG_WINDOW_MS, 9U, &s_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+
+    for ( uint32_t ms = 0U; TAG_WINDOW_MS > ms; ++ms )
+    {
+        (void)qf_support_tick_1ms(AO_Nfc);
+    }
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE((uint32_t)KODE_OK, rc,
+                                     "the window closed before the reader had its turns");
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(uid, s_tag.uid, uid_len);
+    TEST_ASSERT_EQUAL_UINT(0U, qf_support_tick(AO_Nfc, 30U));
+    Mockkdrv_st25r3916_Verify();
+}
+
 TEST_CASE("kode_block_nfc_read_tag is KODE_DENIED with no reader fitted", "[nfc_ao]")
 {
     nfc_up();
@@ -795,7 +855,7 @@ TEST_CASE("a driver that refuses to emulate passes the status back and frees",
 /** @brief Blocks 0..3 of a formatted Type-2 tag: the CC opens the data area. */
 static const uint8_t s_t2t_head[16] = {
     0x04U, 0x4BU, 0x4FU, 0x44U, 0x00U, 0x00U, 0x00U, 0x00U,
-    0x00U, 0x00U, 0x00U, 0x00U, 0xE1U, 0x10U, 0x12U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0xE1U, 0x10U, 0x3EU, 0x00U,
 };
 
 /** @brief The data area of a tag carrying the URI "https://a.io". */
@@ -815,7 +875,7 @@ static const uint8_t *s_t2t_area;   /**< What the tag in front answers with. */
 /** @brief Bytes of a Type-2 block, the unit the reader writes. */
 #define T2T_BLOCK_BYTES  4U
 /** @brief Bytes of the tag image the write stub keeps: the head and a data area. */
-#define T2T_IMAGE_BYTES  256U
+#define T2T_IMAGE_BYTES  540U
 /** @brief The block the data area starts at, after the UID, lock and CC blocks. */
 #define T2T_AREA_BLOCK   4U
 
@@ -1237,16 +1297,25 @@ TEST_CASE("a window that closes with no tag answers an NDEF read KODE_TIMEOUT wi
     ask_down();
 }
 
-/** @brief Bytes of the long data area the read cases serve: past the CC's 144, and one READ more. */
-#define T2T_LONG_IMAGE_BYTES  176U
-/** @brief The bytes of a Text record of "en" around its message: TLV, record head, status, language. */
-#define T2T_TEXT_HEAD_BYTES   9U
-/** @brief A Text record's TLV length over its message: record head, status and language. */
-#define T2T_TEXT_TLV_EXTRA    7U
-/** @brief A Text record's payload over its message: status and language. */
-#define T2T_TEXT_PAYLOAD_EXTRA 3U
+/** @brief Bytes of the long data area the read cases serve: an NTAG215's, and one READ more. */
+#define T2T_LONG_IMAGE_BYTES  512U
+/** @brief Where a Text record's message starts in the area when both lengths are long. */
+#define T2T_TEXT_LONG_AT  14U
 
 static uint8_t s_t2t_long[T2T_LONG_IMAGE_BYTES];   /**< A long message's data area. */
+
+/**
+ * @brief Put a message in s_t2t_long, with its TLV.
+ * @param msg The message.
+ * @param len Its length.
+ */
+static void t2t_long_message(const uint8_t *msg, size_t len)
+{
+    size_t used = 0U;
+
+    (void)memset(s_t2t_long, 0, sizeof(s_t2t_long));
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_wrap_tlv(msg, len, s_t2t_long, sizeof(s_t2t_long), &used));
+}
 
 /**
  * @brief Put a Text record of "en" and @p len letters in s_t2t_long.
@@ -1255,15 +1324,14 @@ static uint8_t s_t2t_long[T2T_LONG_IMAGE_BYTES];   /**< A long message's data ar
  */
 static void t2t_long_text(size_t len, char c)
 {
-    const uint8_t head[T2T_TEXT_HEAD_BYTES] = {
-        0x03U, (uint8_t)(len + T2T_TEXT_TLV_EXTRA), 0xD1U, 0x01U,
-        (uint8_t)(len + T2T_TEXT_PAYLOAD_EXTRA), 'T', 0x02U, 'e', 'n',
-    };
+    char    text[T2T_LONG_IMAGE_BYTES];
+    uint8_t rec[T2T_LONG_IMAGE_BYTES];
+    size_t  n = 0U;
 
-    (void)memset(s_t2t_long, 0, sizeof(s_t2t_long));
-    (void)memcpy(s_t2t_long, head, sizeof(head));
-    (void)memset(&s_t2t_long[sizeof(head)], (int)c, len);
-    s_t2t_long[sizeof(head) + len] = 0xFEU;
+    (void)memset(text, (int)c, len);
+    text[len] = '\0';
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_make_text(text, "en", rec, sizeof(rec), &n));
+    t2t_long_message(rec, n);
 }
 
 TEST_CASE("an NDEF read of the longest message answers it whole, and a failed one answers no fragment",
@@ -1282,6 +1350,7 @@ TEST_CASE("an NDEF read of the longest message answers it whole, and a failed on
     a = (const kode_sys_nfc_ndef_answer_t *)ask_take(NFC_NDEF_RSP_SIG);
     (void)memset(want, 'r', longest);
     want[longest] = '\0';
+    TEST_ASSERT_EQUAL_UINT(255U, longest);
     TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_OK, a->rc);
     TEST_ASSERT_EQUAL_UINT((uint32_t)longest, (uint32_t)a->len);
     TEST_ASSERT_EQUAL_STRING(want, a->text);
@@ -1352,9 +1421,8 @@ TEST_CASE("an NDEF message of the longest length is written whole, and one longe
 {
     char                              text[KODE_SYS_NFC_TEXT_MAX + 1U];
     size_t const                      longest = (size_t)KODE_SYS_NFC_TEXT_MAX - 1U;
-    const uint8_t                     head[T2T_TEXT_HEAD_BYTES] = {
-        0x03U, (uint8_t)(longest + T2T_TEXT_TLV_EXTRA), 0xD1U, 0x01U,
-        (uint8_t)(longest + T2T_TEXT_PAYLOAD_EXTRA), 'T', 0x02U, 'e', 'n',
+    const uint8_t                     head[T2T_TEXT_LONG_AT] = {
+        0x03U, 0xFFU, 0x01U, 0x09U, 0xC1U, 0x01U, 0x00U, 0x00U, 0x01U, 0x02U, 'T', 0x02U, 'e', 'n',
     };
     const kode_sys_nfc_ndef_answer_t *a;
 
@@ -1387,6 +1455,143 @@ TEST_CASE("an NDEF message of the longest length is written whole, and one longe
     ask_down();
 }
 
+/** @brief A message of @p len bytes, one long record of a type of its own. */
+static void counting_message(uint8_t *msg, size_t len)
+{
+    for ( size_t i = 0U; len > i; ++i )
+    {
+        msg[i] = (uint8_t)(i * 3U);
+    }
+    msg[0] = 0xC4U;
+    msg[1] = 1U;
+    msg[2] = 0U;
+    msg[3] = 0U;
+    msg[4] = (uint8_t)((len - 7U) >> 8);
+    msg[5] = (uint8_t)((len - 7U) & 0xFFU);
+}
+
+TEST_CASE("kode_sys_nfc_ndef_read_message fills the asker's buffer with the whole message",
+          "[nfc_ao][ask]")
+{
+    static uint8_t                    s_got[KODE_SYS_NFC_MESSAGE_MAX];
+    uint8_t                           msg[KODE_SYS_NFC_MESSAGE_MAX];
+    const kode_sys_nfc_ndef_answer_t *a;
+
+    ask_up();
+    TEST_ASSERT_EQUAL_UINT(491U, KODE_SYS_NFC_MESSAGE_MAX);
+    counting_message(msg, sizeof(msg));
+    t2t_long_message(msg, sizeof(msg));
+    s_t2t_image = s_t2t_long;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_nfc_ndef_read_message(ao_spy(), s_got, sizeof(s_got), WIN_MS));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(KODE_DENIED, kode_sys_nfc_ndef_read(ao_spy(), WIN_MS),
+                                  "the NDEF reads share one door");
+    tag_window_opens();
+    tag_turns_up();
+    a = (const kode_sys_nfc_ndef_answer_t *)ask_take(NFC_NDEF_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_OK, a->rc);
+    TEST_ASSERT_TRUE(a->have_tag);
+    TEST_ASSERT_EQUAL_UINT(sizeof(msg), a->len);
+    TEST_ASSERT_EQUAL_UINT8(0U, (uint8_t)a->text[0]);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(msg, s_got, sizeof(msg));
+    ao_spy_release();
+
+    /* One byte less of room: refused, and the buffer is left as it was. */
+    (void)memset(s_got, 0xA5, sizeof(s_got));
+    TEST_ASSERT_EQUAL_INT(KODE_OK,
+        kode_sys_nfc_ndef_read_message(ao_spy(), s_got, sizeof(s_got) - 1U, WIN_MS));
+    tag_window_opens();
+    tag_turns_up();
+    a = (const kode_sys_nfc_ndef_answer_t *)ask_take(NFC_NDEF_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_SYS_NFC_NDEF_TOO_LONG, a->rc);
+    TEST_ASSERT_EQUAL_UINT(0U, a->len);
+    TEST_ASSERT_EACH_EQUAL_UINT8(0xA5U, s_got, sizeof(s_got));
+    s_t2t_image = NULL;
+    ask_down();
+}
+
+TEST_CASE("a message read that finds no tag answers KODE_TIMEOUT, and one badly asked is refused",
+          "[nfc_ao][ask]")
+{
+    static uint8_t                    s_got[32];
+    const kode_sys_nfc_ndef_answer_t *a;
+
+    ask_up();
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_nfc_ndef_read_message(ao_spy(), NULL, sizeof(s_got), WIN_MS));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_nfc_ndef_read_message(ao_spy(), s_got, 0U, WIN_MS));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_nfc_ndef_read_message(ao_spy(), s_got, sizeof(s_got), 0U));
+    TEST_ASSERT_EQUAL_UINT32(0U, (uint32_t)uxQueueMessagesWaiting(AO_Nfc->eQueue));
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_nfc_ndef_read_message(ao_spy(), s_got, sizeof(s_got), WIN_MS));
+    tag_window_opens();
+    tag_window_closes_empty();
+    a = (const kode_sys_nfc_ndef_answer_t *)ask_take(NFC_NDEF_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_TIMEOUT, a->rc);
+    TEST_ASSERT_FALSE(a->have_tag);
+    ask_down();
+}
+
+TEST_CASE("kode_block_nfc_ndef_message gives the message whole", "[nfc_ao]")
+{
+    static uint8_t s_got[KODE_SYS_NFC_MESSAGE_MAX];
+    uint8_t        msg[300];
+    size_t         n = 0U;
+
+    nfc_up();
+    counting_message(msg, sizeof(msg));
+    t2t_long_message(msg, sizeof(msg));
+    s_t2t_image = s_t2t_long;
+    fake_sem_wait_hook(&nfc_t2t_arrives_while_asleep);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_nfc_ndef_message(s_got, sizeof(s_got), &n, WIN_MS));
+    TEST_ASSERT_EQUAL_UINT(sizeof(msg), n);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(msg, s_got, sizeof(msg));
+
+    n = 77U;
+    nfc_up();
+    fake_sem_wait_hook(&nfc_t2t_arrives_while_asleep);
+    TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, kode_block_nfc_ndef_message(s_got, 299U, &n, WIN_MS));
+    TEST_ASSERT_EQUAL_UINT(77U, n);
+    s_t2t_image = NULL;
+
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_block_nfc_ndef_message(NULL, 10U, &n, WIN_MS));
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_block_nfc_ndef_message(s_got, 0U, &n, WIN_MS));
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_block_nfc_ndef_message(s_got, 10U, NULL, WIN_MS));
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_block_nfc_ndef_message(s_got, 10U, &n, 0U));
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("kode_sys_nfc_record gives each record of a message", "[nfc_ao]")
+{
+    const uint8_t         msg[] = { 0x91U, 1U, 5U, 'U', 4U, 'a', '.', 'i', 'o',
+                                    0x11U, 1U, 5U, 'T', 2U, 'e', 'n', 'h', 'i',
+                                    0x52U, 3U, 2U, 'a', '/', 'b', 7U, 8U };
+    kode_sys_nfc_record_t r;
+    uint32_t              pos = 0U;
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_nfc_record(msg, sizeof(msg), &pos, &r));
+    TEST_ASSERT_EQUAL_UINT8(KODE_SYS_NFC_RECORD_URI, r.kind);
+    TEST_ASSERT_EQUAL_STRING("https://", r.prefix);
+    TEST_ASSERT_EQUAL_UINT32(4U, r.len);
+    TEST_ASSERT_EQUAL_MEMORY("a.io", r.data, 4U);
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_nfc_record(msg, sizeof(msg), &pos, &r));
+    TEST_ASSERT_EQUAL_UINT8(KODE_SYS_NFC_RECORD_TEXT, r.kind);
+    TEST_ASSERT_EQUAL_MEMORY("hi", r.data, 2U);
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_nfc_record(msg, sizeof(msg), &pos, &r));
+    TEST_ASSERT_EQUAL_UINT8(KODE_SYS_NFC_RECORD_OTHER, r.kind);
+    TEST_ASSERT_EQUAL_UINT8(2U, r.tnf);
+    TEST_ASSERT_EQUAL_UINT32(3U, r.type_len);
+    TEST_ASSERT_EQUAL_MEMORY("a/b", r.type, 3U);
+    TEST_ASSERT_EQUAL_UINT32(2U, r.len);
+    TEST_ASSERT_EQUAL_UINT8(7U, r.data[0]);
+
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_sys_nfc_record(msg, sizeof(msg), &pos, &r));
+    TEST_ASSERT_EQUAL_UINT32(sizeof(msg), pos);
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_nfc_record(NULL, 4U, &pos, &r));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_nfc_record(msg, 4U, NULL, &r));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_nfc_record(msg, 4U, &pos, NULL));
+}
+
 /** @brief The card the driver was last asked to present. */
 static knfc_emu_card_t s_emu_seen;
 
@@ -1396,6 +1601,13 @@ static kode_status_t emu_start_records(const knfc_emu_card_t *card, int calls)
     (void)calls;
     s_emu_seen = *card;
     return KODE_OK;
+}
+
+/** @brief The same, from a driver that then refuses. */
+static kode_status_t emu_start_records_refuses(const knfc_emu_card_t *card, int calls)
+{
+    (void)emu_start_records(card, calls);
+    return KODE_ERROR;
 }
 
 TEST_CASE("kode_sys_nfc_emulate_start presents a copy of the card and _stop answers the READs served",
@@ -1441,6 +1653,65 @@ TEST_CASE("kode_sys_nfc_emulate_start presents a copy of the card and _stop answ
     TEST_ASSERT_EQUAL_UINT(3U, a->reads);
     TEST_ASSERT_FALSE(kode_sys_nfc_is_emulating());
     TEST_ASSERT_EQUAL_UINT(0U, qf_support_tick(AO_Nfc, 30U));
+    ask_down();
+}
+
+TEST_CASE("the longest ready-made message reaches the driver, and its copy is given back",
+          "[nfc_ao][ask]")
+{
+    kode_sys_nfc_card_t              card;
+    const unsigned                   held = fake_psram_alloc_count() - fake_psram_free_count();
+    const kode_sys_nfc_emu_answer_t *a;
+
+    ask_up();
+    (void)memset(&card, 0, sizeof(card));
+    (void)memset(card.raw, 0x55, sizeof(card.raw));
+    card.raw[490] = 0x66U;
+    card.raw_len  = 491U;
+    TEST_ASSERT_EQUAL_UINT(491U, sizeof(card.raw));
+
+    /* A driver that refuses, so nothing is left playing. */
+    kdrv_st25r3916_emulate_start_StubWithCallback(&emu_start_records_refuses);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_sys_nfc_emulate_start(ao_spy(), &card));
+    (void)memset(&card, 0, sizeof(card));
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    a = (const kode_sys_nfc_emu_answer_t *)ask_take(NFC_EMU_RSP_SIG);
+    TEST_ASSERT_EQUAL_UINT((uint32_t)KODE_ERROR, a->rc);
+    TEST_ASSERT_EQUAL_UINT16(491U, s_emu_seen.raw_len);
+    TEST_ASSERT_EQUAL_HEX8(0x55U, s_emu_seen.raw[0]);
+    TEST_ASSERT_EQUAL_HEX8(0x66U, s_emu_seen.raw[490]);
+    TEST_ASSERT_EQUAL_UINT(held, fake_psram_alloc_count() - fake_psram_free_count());
+    ask_down();
+}
+
+TEST_CASE("an emulation start the queue or the memory refuses leaves no copy behind", "[nfc_ao][ask]")
+{
+    kode_sys_nfc_card_t card;
+    knfc_emu_card_t     own;
+    const unsigned      held = fake_psram_alloc_count() - fake_psram_free_count();
+    uint32_t            rc   = RC_UNWRITTEN;
+    const QEvt         *e;
+
+    ask_up();
+    (void)memset(&card, 0, sizeof(card));
+    (void)memset(&own, 0, sizeof(own));
+    fake_psram_refuse(1U);
+    TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, kode_sys_nfc_emulate_start(ao_spy(), &card));
+    TEST_ASSERT_EQUAL_UINT32(0U, (uint32_t)uxQueueMessagesWaiting(AO_Nfc->eQueue));
+
+    fake_psram_refuse(1U);
+    nfc_emulate_request(&own, &rc, khal_sem_create(), 9U, &s_ack, NULL);
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_NO_RESOURCES, rc);
+    TEST_ASSERT_EQUAL_UINT32(9U, s_ack);
+    TEST_ASSERT_EQUAL_UINT32(0U, (uint32_t)uxQueueMessagesWaiting(AO_Nfc->eQueue));
+
+    TEST_ASSERT_TRUE_MESSAGE(qf_support_queue_stuff(AO_Nfc, &s_nfc_filler), "the queue never filled");
+    TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, kode_sys_nfc_emulate_start(ao_spy(), &card));
+    TEST_ASSERT_EQUAL_UINT(held, fake_psram_alloc_count() - fake_psram_free_count());
+    while ( xQueueReceive(AO_Nfc->eQueue, &e, 0U) == pdTRUE )
+    {
+        QF_gc(e);
+    }
     ask_down();
 }
 
@@ -1923,6 +2194,394 @@ TEST_CASE("an app AO's stop of a card the console opened is refused, and the con
     TEST_ASSERT_FALSE(kode_sys_nfc_is_emulating());
     TEST_ASSERT_EQUAL_UINT(0U, qf_support_tick(AO_Nfc, 30U));
     ask_down();
+}
+
+/* ---- The key sweep: every answer is an event, and every event goes back ------ */
+
+/** @brief The block a sweep is asked to open. */
+#define SWEEP_BLOCK  4U
+
+/** @brief Ticks that outlast the window in which a sweep or a dump finds its card. */
+#define SWEEP_TICKS  (QF_SUPPORT_STEPS(KODE_NFC_TEST_FIELD_MS) + 2U)
+
+/** @brief The free blocks of the pool a sweep's and a dump's answers come from. */
+static uint16_t answers_free(void)
+{
+    return QF_getPoolFree(1U);
+}
+
+/** @brief The spy's next event, which says the sweep tried no key of no card; then it goes back. */
+static void sweep_found_no_card(void)
+{
+    const NfcKeysRspEvt *const a = (const NfcKeysRspEvt *)ask_take(NFC_KEYS_RSP_SIG);
+
+    TEST_ASSERT_FALSE(a->found);
+    TEST_ASSERT_FALSE(a->have_tag);
+    TEST_ASSERT_EQUAL_UINT8(SWEEP_BLOCK, a->block);
+    TEST_ASSERT_EQUAL_UINT32(0U, a->tried);
+    ao_spy_drain();
+}
+
+TEST_CASE("a sweep refused, or with no card to sweep, gives its answer's block back",
+          "[nfc_ao][sweep]")
+{
+    uint16_t before;
+
+    ask_up();
+    before = answers_free();
+
+    /* The chip refuses the field. */
+    kdrv_st25r3916_discover_start_ExpectAndReturn(KODE_ERROR);
+    nfc_keys_request(ao_spy(), SWEEP_BLOCK);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    sweep_found_no_card();
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(before, answers_free(), "a refusal by the chip kept a block");
+
+    /* A card never comes: one sweep is under way, and a second is refused. */
+    kdrv_st25r3916_discover_start_ExpectAndReturn(KODE_OK);
+    nfc_keys_request(ao_spy(), SWEEP_BLOCK);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_settle(AO_Nfc));
+    nfc_keys_request(ao_spy(), SWEEP_BLOCK);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_settle(AO_Nfc));
+    sweep_found_no_card();
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(before, answers_free(), "a refusal by the reader kept a block");
+
+    kdrv_st25r3916_worker_Ignore();
+    kdrv_st25r3916_activated_IgnoreAndReturn(false);
+    kdrv_st25r3916_field_off_Expect();
+    (void)qf_support_tick(AO_Nfc, SWEEP_TICKS);
+    sweep_found_no_card();
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(before, answers_free(), "a sweep of no card kept a block");
+    ask_down();
+}
+
+/* ---- The watch: a touch waited for with the field down ---------------------- */
+
+/** @brief A watch's window, and the ticks it has. */
+#define WATCH_MS     200U
+#define WATCH_TICKS  20U
+
+/** @brief Ticks from one look at the chip to the next. */
+#define WATCH_LOOK_TICKS  5U
+
+static uint32_t s_watch_rc;
+static uint32_t s_watch_ack;
+
+/** @brief Open a watch of WATCH_MS, unanswered. */
+static void watch_open(void)
+{
+    s_watch_rc  = RC_UNWRITTEN;
+    s_watch_ack = 0U;
+    kdrv_st25r3916_wakeup_start_ExpectAndReturn(KODE_OK);
+    nfc_watch_request(&s_watch_rc, khal_sem_create(), WATCH_MS, 31U, &s_watch_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0U, fake_sem_signals(), "the watch answered as it opened");
+}
+
+/** @brief The watch is over and answered @p rc, once. */
+static void watch_answered(kode_status_t rc)
+{
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)rc, s_watch_rc);
+    TEST_ASSERT_EQUAL_UINT32(31U, s_watch_ack);
+}
+
+TEST_CASE("a watch answers when the chip says the antenna changed", "[nfc_ao][watch]")
+{
+    nfc_up();
+    watch_open();
+
+    /* A look every 50 ms, and nothing else in between. */
+    kdrv_st25r3916_wakeup_woke_ExpectAndReturn(false);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_tick(AO_Nfc, WATCH_LOOK_TICKS));
+    kdrv_st25r3916_wakeup_woke_ExpectAndReturn(true);
+    kdrv_st25r3916_wakeup_stop_Expect();
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_tick(AO_Nfc, WATCH_LOOK_TICKS));
+    watch_answered(KODE_OK);
+    TEST_ASSERT_EQUAL_UINT(1U, fake_sem_signals());
+    TEST_ASSERT_EQUAL_UINT(0U, qf_support_tick(AO_Nfc, 30U));
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a watch nothing wakes ends at its deadline", "[nfc_ao][watch]")
+{
+    nfc_up();
+    watch_open();
+
+    kdrv_st25r3916_wakeup_woke_IgnoreAndReturn(false);
+    (void)qf_support_tick(AO_Nfc, WATCH_TICKS - 1U);
+    TEST_ASSERT_EQUAL_UINT(0U, fake_sem_signals());
+    kdrv_st25r3916_wakeup_stop_Expect();
+    (void)qf_support_tick(AO_Nfc, 1U);
+    watch_answered(KODE_TIMEOUT);
+    TEST_ASSERT_EQUAL_UINT(1U, fake_sem_signals());
+    TEST_ASSERT_EQUAL_UINT(0U, qf_support_tick(AO_Nfc, 30U));
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a watch the chip refuses, or with no reader, is answered at once", "[nfc_ao][watch]")
+{
+    nfc_up();
+    s_watch_rc = RC_UNWRITTEN;
+    kdrv_st25r3916_wakeup_start_ExpectAndReturn(KODE_ERROR);
+    nfc_watch_request(&s_watch_rc, khal_sem_create(), WATCH_MS, 31U, &s_watch_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_ERROR);
+    TEST_ASSERT_EQUAL_UINT(1U, fake_sem_signals());
+
+    nfc_restart(false);
+    s_watch_rc = RC_UNWRITTEN;
+    nfc_watch_request(&s_watch_rc, khal_sem_create(), WATCH_MS, 31U, &s_watch_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_IO_ERROR);
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a watch asked while another request holds the reader is refused and disturbs nothing",
+          "[nfc_ao][watch]")
+{
+    knfc_field_t stats = { .min = 1U, .mean = 1U, .peak = 1U, .mod = 0U, .ext = false, .n = 16U };
+
+    nfc_up();
+    open_window(5U, NULL);
+    s_watch_rc = RC_UNWRITTEN;
+    kdrv_st25r3916_listen_end_ExpectAnyArgsAndReturn(KODE_OK);
+    kdrv_st25r3916_listen_end_ReturnThruPtr_out(&stats);
+    nfc_watch_request(&s_watch_rc, khal_sem_create(), WATCH_MS, 31U, &s_watch_ack);
+    /* An end with no watch touches nobody's window. */
+    nfc_watch_end_request();
+    (void)qf_support_tick(AO_Nfc, 1U);
+    watch_answered(KODE_DENIED);
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_OK, s_rc);
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a read takes the reader from a watch and is served", "[nfc_ao][watch]")
+{
+    static knfc_tag_t s_tag;
+    uint32_t          rc = RC_UNWRITTEN;
+
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_discover_start_ExpectAndReturn(KODE_OK);
+    nfc_read_request(&s_tag, &rc, khal_sem_create(), WIN_MS, 8U, &s_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+    TEST_ASSERT_EQUAL_UINT(1U, fake_sem_signals());
+
+    /* The read has its whole window: the watch's deadline went with it. */
+    tag_window_closes_empty();
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_TIMEOUT, rc);
+    TEST_ASSERT_EQUAL_UINT32(8U, s_ack);
+    TEST_ASSERT_EQUAL_UINT(2U, fake_sem_signals());
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a read of no time is refused and leaves the watch", "[nfc_ao][watch]")
+{
+    static knfc_tag_t s_tag;
+    uint32_t          rc = RC_UNWRITTEN;
+
+    nfc_up();
+    watch_open();
+    nfc_read_request(&s_tag, &rc, khal_sem_create(), 0U, 8U, &s_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_DENIED, rc);
+    TEST_ASSERT_EQUAL_UINT32(RC_UNWRITTEN, s_watch_rc);
+    kdrv_st25r3916_wakeup_stop_Expect();
+    nfc_watch_end_request();
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("every other request takes the reader from a watch", "[nfc_ao][watch]")
+{
+    knfc_field_t    stats = { .min = 1U, .mean = 1U, .peak = 1U, .mod = 0U, .ext = false, .n = 16U };
+    knfc_emu_stat_t gone  = { .active = false, .field = false, .selected = false,
+                              .sessions = 0U, .reads = 0U };
+    uint32_t        rc    = RC_UNWRITTEN;
+
+    /* A listen window. */
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_listen_begin_ExpectAndReturn(KODE_OK);
+    kdrv_st25r3916_listen_step_ExpectAndReturn(KODE_OK);
+    nfc_field_request(&s_out, &s_rc, khal_sem_create(), 5U, 7U, &s_ack, NULL);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+    kdrv_st25r3916_listen_end_ExpectAnyArgsAndReturn(KODE_OK);
+    kdrv_st25r3916_listen_end_ReturnThruPtr_out(&stats);
+    (void)qf_support_tick(AO_Nfc, 1U);
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_OK, s_rc);
+
+    /* A card to present. */
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    emu_start_link();
+    watch_answered(KODE_DENIED);
+    kdrv_st25r3916_emulate_snapshot_ExpectAnyArgs();
+    kdrv_st25r3916_emulate_snapshot_ReturnThruPtr_out(&gone);
+    kdrv_st25r3916_emulate_stop_ExpectAndReturn(KODE_OK);
+    kdrv_st25r3916_emulate_snapshot_ExpectAnyArgs();
+    kdrv_st25r3916_emulate_snapshot_ReturnThruPtr_out(&gone);
+    nfc_emulate_stop_request(NULL, NULL, NULL, 0U, NULL, ao_spy());
+    (void)qf_support_tick(AO_Nfc, 1U);
+    ao_spy_drain();
+
+    /* A certification carrier. */
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_cert_carrier_ExpectAndReturn(false, KODE_OK);
+    nfc_cert_request(1U, &rc, khal_sem_create(), 22U, &s_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_OK, rc);
+    kdrv_st25r3916_field_off_Expect();
+    nfc_cert_request(0U, &rc, khal_sem_create(), 23U, &s_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+
+    /* The production row. */
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_identity_ExpectAnyArgsAndReturn(KODE_ERROR);
+    nfc_test_request();
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+
+    /* A dictionary sweep and a dump, whose field the chip refuses. */
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_discover_start_ExpectAndReturn(KODE_ERROR);
+    nfc_keys_request(ao_spy(), 4U);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+    ao_spy_drain();
+
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_discover_start_ExpectAndReturn(KODE_ERROR);
+    nfc_dump_request(ao_spy());
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+    ao_spy_drain();
+
+    /* And another watch. */
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_wakeup_start_ExpectAndReturn(KODE_OK);
+    nfc_watch_request(&rc, khal_sem_create(), WATCH_MS, 32U, &s_ack);
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    watch_answered(KODE_DENIED);
+    kdrv_st25r3916_wakeup_stop_Expect();
+    nfc_watch_end_request();
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)KODE_DENIED, rc);
+    TEST_ASSERT_EQUAL_UINT32(32U, s_ack);
+    TEST_ASSERT_EQUAL_UINT(0U, qf_support_tick(AO_Nfc, 30U));
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a watch is not a busy reader: nfc says free, and a round ends it and is answered ready",
+          "[nfc_ao][watch][lowpower]")
+{
+    const QEvt *e;
+
+    nfc_up();
+    watch_open();
+    kdrv_st25r3916_emulate_snapshot_ExpectAnyArgs();
+    nfc_info_request(ao_spy());
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    e = ao_spy_take();
+    TEST_ASSERT_NOT_NULL(e);
+    TEST_ASSERT_FALSE(((const NfcInfoEvt *)e)->busy);
+    TEST_ASSERT_FALSE(((const NfcInfoEvt *)e)->field);
+
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kdrv_st25r3916_field_off_Expect();
+    lp_round(AO_Nfc, KODE_LP_ASLEEP);
+    lp_expect_answer(false, NULL);
+    watch_answered(KODE_DENIED);
+    TEST_ASSERT_EQUAL_UINT(0U, qf_support_tick(AO_Nfc, 30U));
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a dry pool answers a watch at once and posts nothing", "[nfc_ao][watch]")
+{
+    static NfcWatchEvt *held[DRY_MAX];
+    uint32_t            n = 0U;
+
+    nfc_up();
+    while ( DRY_MAX > n )
+    {
+        held[n] = Q_NEW_X(NfcWatchEvt, 0U, NFC_WATCH_REQ_SIG);
+        if ( NULL == held[n] )
+        {
+            break;
+        }
+        n++;
+    }
+    TEST_ASSERT_LESS_THAN_UINT32_MESSAGE(DRY_MAX, n, "the pool never ran dry");
+    s_watch_rc = RC_UNWRITTEN;
+    nfc_watch_request(&s_watch_rc, khal_sem_create(), WATCH_MS, 31U, &s_watch_ack);
+    nfc_watch_end_request();
+    for ( uint32_t i = 0U; i < n; i++ )
+    {
+        QF_gc(&held[i]->super);
+    }
+    watch_answered(KODE_NO_RESOURCES);
+    TEST_ASSERT_EQUAL_UINT(1U, fake_sem_signals());
+    TEST_ASSERT_EQUAL_UINT32(0U, (uint32_t)uxQueueMessagesWaiting(AO_Nfc->eQueue));
+    Mockkdrv_st25r3916_Verify();
+}
+
+/** @brief The wait's hook: AO_Nfc opens the watch and the chip wakes at its first look. */
+static void watch_wakes_while_asleep(void)
+{
+    uint32_t gen = 0U;
+
+    kdrv_st25r3916_wakeup_start_ExpectAndReturn(KODE_OK);
+    (void)qf_support_pump(AO_Nfc, 4U);
+    /* The doors are nobody's while it watches. */
+    if ( kode_sys_nfc_claim(&gen) )
+    {
+        kode_sys_nfc_release();
+    }
+    s_rc = gen;
+    kdrv_st25r3916_wakeup_woke_ExpectAndReturn(true);
+    kdrv_st25r3916_wakeup_stop_Expect();
+    (void)qf_support_tick(AO_Nfc, WATCH_LOOK_TICKS);
+}
+
+TEST_CASE("kode_block_nfc_wait_touch answers a touch and holds the doors from nobody", "[nfc_ao][watch]")
+{
+    nfc_up();
+    if ( NULL == kode_sys_nfc_watch_sem )
+    {
+        kode_sys_nfc_watch_sem = khal_sem_create();
+    }
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kode_block_nfc_wait_touch(0U));
+    s_rc = 0U;
+    fake_sem_wait_hook(&watch_wakes_while_asleep);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_nfc_wait_touch(WATCH_MS));
+    TEST_ASSERT_NOT_EQUAL_UINT32_MESSAGE(0U, s_rc, "the watch held the NFC doors");
+    Mockkdrv_st25r3916_Verify();
+
+    /* Nobody answers: the wait ends by itself. */
+    TEST_ASSERT_EQUAL_INT(KODE_TIMEOUT, kode_block_nfc_wait_touch(WATCH_MS));
+    kdrv_st25r3916_wakeup_start_ExpectAndReturn(KODE_OK);
+    (void)qf_support_pump(AO_Nfc, 4U);
+    kdrv_st25r3916_wakeup_stop_Expect();
+    kode_block_nfc_wait_touch_end();
+    TEST_ASSERT_EQUAL_UINT(1U, qf_support_pump(AO_Nfc, 4U));
+    Mockkdrv_st25r3916_Verify();
 }
 
 /* ---- The board's rest ------------------------------------------------------- */

@@ -45,17 +45,19 @@ bool         g_fail_data_if;
 bool         g_fail_codec_new;
 bool         g_fail_dev_new;
 bool         g_fail_vol_curve;
+bool         g_fail_i2c;
 uint32_t     g_viol_pad;
 uint32_t     g_viol_ctrl;
 bool         g_psram;
 uint32_t     g_time_ms;
+uint32_t     g_reads;
 
 static uint8_t s_tx_obj;                 /**< The address is the transmit handle. */
 static uint8_t s_rx_obj;                 /**< The address is the receive handle.  */
 static uint8_t s_data_obj;               /**< The data interface.                 */
 static uint8_t s_gpio_obj;               /**< The codec's pin interface.          */
 static uint8_t s_dev_obj;                /**< The codec device.                   */
-static uint8_t s_bus_obj;                /**< The I2C bus.                        */
+static uint8_t s_i2c_obj;                /**< The chip on the I2C bus.            */
 static i2s_std_gpio_config_t s_pins;     /**< What the channels were last given.  */
 
 static void log_add(fake_ev_t ev, int arg)
@@ -83,8 +85,13 @@ void fake_reset(void)
     g_fail_codec_new = false;
     g_fail_dev_new   = false;
     g_fail_vol_curve = false;
+    g_fail_i2c       = false;
     g_viol_pad     = 0U;
     g_viol_ctrl    = 0U;
+    g_reads        = 0U;
+    g_read_hook    = NULL;
+    g_read_result  = ESP_CODEC_DEV_OK;
+    g_sem_signals  = 0U;
     (void)memset(&s_pins, 0, sizeof(s_pins));
 }
 
@@ -195,53 +202,25 @@ static void ctrl_witness(void)
     }
 }
 
-static int ctrl_read(const audio_codec_ctrl_if_t *ctrl, int reg, int reg_len,
-                     void *data, int data_len)
-{
-    (void)ctrl; (void)reg_len; (void)data_len;
-    uint8_t *out = (uint8_t *)data;
-
-    ctrl_witness();
-    *out = 0U;
-    if ( 0xFD == reg )
-    {
-        *out = (uint8_t)KDRV_ES8311_ID1;
-    }
-    if ( 0xFE == reg )
-    {
-        *out = (uint8_t)KDRV_ES8311_ID2;
-    }
-    return 0;
-}
-
-static int ctrl_write(const audio_codec_ctrl_if_t *ctrl, int reg, int reg_len,
-                      void *data, int data_len)
-{
-    (void)ctrl; (void)reg; (void)reg_len; (void)data; (void)data_len;
-    ctrl_witness();
-    return 0;
-}
-
 static int chip_enable(const audio_codec_if_t *h, bool enable)
 {
     (void)h; (void)enable;
     return ESP_CODEC_DEV_OK;
 }
 
-static const audio_codec_ctrl_if_t s_ctrl = { .read_reg = ctrl_read, .write_reg = ctrl_write };
-static const audio_codec_if_t      s_chip = { .enable = chip_enable };
+static const audio_codec_if_t       s_chip = { .enable = chip_enable };
+static const audio_codec_ctrl_if_t *s_ctrl;    /**< The control interface the driver gave. */
+
+const audio_codec_ctrl_if_t *fake_ctrl(void)
+{
+    return s_ctrl;
+}
 
 void fake_ctrl_poke(void)
 {
     uint8_t v = 0U;
 
-    (void)s_ctrl.write_reg(&s_ctrl, 0, 1, &v, 1);
-}
-
-const audio_codec_ctrl_if_t *audio_codec_new_i2c_ctrl(audio_codec_i2c_cfg_t *cfg)
-{
-    (void)cfg;
-    return &s_ctrl;
+    (void)s_ctrl->write_reg(s_ctrl, 0, 1, &v, 1);
 }
 
 const audio_codec_data_if_t *audio_codec_new_i2s_data(audio_codec_i2s_cfg_t *cfg)
@@ -261,11 +240,11 @@ const audio_codec_gpio_if_t *audio_codec_new_gpio(void)
 
 const audio_codec_if_t *es8311_codec_new(es8311_codec_cfg_t *cfg)
 {
-    (void)cfg;
-    if ( g_fail_codec_new )
+    if ( g_fail_codec_new || (NULL == cfg->ctrl_if) || !cfg->ctrl_if->is_open(cfg->ctrl_if) )
     {
         return NULL;
     }
+    s_ctrl = cfg->ctrl_if;
     return &s_chip;
 }
 
@@ -305,10 +284,27 @@ int esp_codec_dev_write(esp_codec_dev_handle_t dev, void *data, int len)
     return ESP_CODEC_DEV_OK;
 }
 
+void (*g_read_hook)(void);
+int  g_read_result;
+
 int esp_codec_dev_read(esp_codec_dev_handle_t dev, void *data, int len)
 {
+    int16_t *const samples = (int16_t *)data;
+
     (void)dev;
-    (void)memset(data, 0, (size_t)len);
+    if ( ESP_CODEC_DEV_OK != g_read_result )
+    {
+        return g_read_result;
+    }
+    for ( size_t i = 0U; ((size_t)len / sizeof(int16_t)) > i; ++i )
+    {
+        samples[i] = (int16_t)g_reads;
+    }
+    ++g_reads;
+    if ( NULL != g_read_hook )
+    {
+        g_read_hook();
+    }
     return ESP_CODEC_DEV_OK;
 }
 
@@ -395,11 +391,6 @@ kode_status_t khal_i2c_init(void)
     return KODE_OK;
 }
 
-struct i2c_master_bus_t *khal_i2c_bus(void)
-{
-    return (struct i2c_master_bus_t *)&s_bus_obj;
-}
-
 bool khal_i2c_probe(uint16_t addr, uint32_t timeout_ms)
 {
     (void)addr; (void)timeout_ms;
@@ -408,8 +399,9 @@ bool khal_i2c_probe(uint16_t addr, uint32_t timeout_ms)
 
 kode_status_t khal_i2c_add(uint16_t addr, khal_i2c_dev_t *out)
 {
-    (void)addr; (void)out;
-    return KODE_ERROR;
+    (void)addr;
+    *out = (khal_i2c_dev_t)&s_i2c_obj;
+    return KODE_OK;
 }
 
 kode_status_t khal_i2c_remove(khal_i2c_dev_t dev)
@@ -420,14 +412,38 @@ kode_status_t khal_i2c_remove(khal_i2c_dev_t dev)
 
 kode_status_t khal_i2c_read_reg(khal_i2c_dev_t dev, uint8_t reg, uint8_t *buf, size_t len)
 {
-    (void)dev; (void)reg; (void)buf; (void)len;
-    return KODE_ERROR;
+    (void)dev; (void)len;
+    ctrl_witness();
+    if ( g_fail_i2c )
+    {
+        return KODE_ERROR;
+    }
+    *buf = 0U;
+    if ( 0xFDU == reg )
+    {
+        *buf = (uint8_t)KDRV_ES8311_ID1;
+    }
+    if ( 0xFEU == reg )
+    {
+        *buf = (uint8_t)KDRV_ES8311_ID2;
+    }
+    return KODE_OK;
 }
 
 kode_status_t khal_i2c_write_reg(khal_i2c_dev_t dev, uint8_t reg, uint8_t val)
 {
-    (void)dev; (void)reg; (void)val;
-    return KODE_ERROR;
+    return khal_i2c_write_regs(dev, reg, &val, sizeof(val));
+}
+
+kode_status_t khal_i2c_write_regs(khal_i2c_dev_t dev, uint8_t reg, const uint8_t *buf, size_t len)
+{
+    (void)dev; (void)reg; (void)buf; (void)len;
+    ctrl_witness();
+    if ( g_fail_i2c )
+    {
+        return KODE_ERROR;
+    }
+    return KODE_OK;
 }
 
 khal_sem_t khal_sem_create(void)
@@ -453,9 +469,12 @@ bool khal_sem_wait_timeout(khal_sem_t s, uint32_t ms)
     return false;
 }
 
+uint32_t g_sem_signals;
+
 void khal_sem_signal(khal_sem_t s)
 {
     (void)s;
+    ++g_sem_signals;
 }
 
 void *khal_alloc_psram(size_t align, size_t size)

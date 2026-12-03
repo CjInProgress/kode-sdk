@@ -7,6 +7,7 @@
 
 #include <inttypes.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "khal_once.h"
@@ -65,6 +66,12 @@ struct kode_canvasbuf {
     atomic_bool       dirty;   /**< Drawn on since the screen last looked.            */
 };
 
+/** @brief A block of pixels the app holds. */
+typedef struct {
+    const uint16_t *px;      /**< Its rows, RGB565.                                */
+    size_t          stride;  /**< Pixels from one row to the next.                 */
+} pixel_block_t;
+
 /** @brief What a draw call asks of the rasterizer. */
 typedef struct {
     int32_t  x;       /**< A point, a corner or a centre: column.              */
@@ -74,6 +81,7 @@ typedef struct {
     uint16_t color;   /**< RGB565.                                             */
     bool     filled;  /**< A rectangle or circle: the whole shape.             */
     const kode_png_t *png;  /**< A picture to blend at (x, y), else NULL.      */
+    const pixel_block_t *block;   /**< Pixels to copy at (x, y), p by q, else NULL.  */
 } shape_t;
 
 /** @brief How a shape lands on a grid. */
@@ -501,6 +509,25 @@ void kode_raster_blend_mask(const kode_raster_t *r, int32_t x, int32_t y,
     }
 }
 
+void kode_raster_copy(const kode_raster_t *r, int32_t x, int32_t y, const uint16_t *px,
+                      size_t stride, uint32_t w, uint32_t h)
+{
+    uint32_t c0;
+    uint32_t c1;
+    uint32_t r0;
+    uint32_t r1;
+
+    block_clip(r, x, y, w, h, &c0, &c1, &r0, &r1);
+    for ( uint32_t row = r0; row < r1; row++ )
+    {
+        const int64_t at_x = (int64_t)x + (int64_t)c0;
+        const int64_t at_y = (int64_t)y + (int64_t)row;
+
+        (void)memcpy(&r->px[((uint32_t)at_y * r->w) + (uint32_t)at_x], &px[(row * stride) + c0],
+                     (size_t)(c1 - c0) * sizeof(*px));
+    }
+}
+
 /* ---- The canvases kept for the screen ------------------------------------------------ */
 
 /** @brief Make the mutex: what the first call runs. */
@@ -868,9 +895,25 @@ static bool shape_in_range(const shape_t *s)
     return ok;
 }
 
+/**
+ * @brief Whether a block's width and height are 0 or more.
+ * @param s The block: p by q.
+ * @return true when they are; false with the task's error set.
+ */
+static bool size_ok(const shape_t *s)
+{
+    const bool ok = (0 <= s->p) && (0 <= s->q);
+
+    if ( !ok )
+    {
+        kode_err_set("a width or height is negative");
+    }
+    return ok;
+}
+
 bool kode_draw_coords_ok(int32_t x, int32_t y)
 {
-    const shape_t s = { x, y, 0, 0, 0U, true, NULL };
+    const shape_t s = { x, y, 0, 0, 0U, true, NULL, NULL };
 
     return shape_in_range(&s);
 }
@@ -907,7 +950,7 @@ static void shape_circle(const kode_raster_t *r, const shape_t *s)
 
 bool kode_canvas_fill(kode_canvas_t c, kode_color_t color)
 {
-    const shape_t s  = { 0, 0, 0, 0, kode_raster_rgb565(color), true, NULL };
+    const shape_t s  = { 0, 0, 0, 0, kode_raster_rgb565(color), true, NULL, NULL };
     bool          ok = kode_enter("kode_canvas_fill");
 
     if ( ok )
@@ -919,7 +962,7 @@ bool kode_canvas_fill(kode_canvas_t c, kode_color_t color)
 
 bool kode_draw_pixel(kode_canvas_t c, int32_t x, int32_t y, kode_color_t color)
 {
-    const shape_t s  = { x, y, 0, 0, kode_raster_rgb565(color), true, NULL };
+    const shape_t s  = { x, y, 0, 0, kode_raster_rgb565(color), true, NULL, NULL };
     bool          ok = kode_enter("kode_draw_pixel") && shape_in_range(&s);
 
     if ( ok )
@@ -932,7 +975,7 @@ bool kode_draw_pixel(kode_canvas_t c, int32_t x, int32_t y, kode_color_t color)
 bool kode_draw_line(kode_canvas_t c, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
                     kode_color_t color)
 {
-    const shape_t s  = { x0, y0, x1, y1, kode_raster_rgb565(color), true, NULL };
+    const shape_t s  = { x0, y0, x1, y1, kode_raster_rgb565(color), true, NULL, NULL };
     bool          ok = kode_enter("kode_draw_line") && shape_in_range(&s);
 
     if ( ok )
@@ -957,14 +1000,9 @@ bool kode_draw_line(kode_canvas_t c, int32_t x0, int32_t y0, int32_t x1, int32_t
 static bool rect_draw(const char *call, kode_canvas_t c, int32_t x, int32_t y, int32_t w,
                       int32_t h, kode_color_t color, bool filled)
 {
-    const shape_t s  = { x, y, w, h, kode_raster_rgb565(color), filled, NULL };
-    bool          ok = kode_enter(call) && shape_in_range(&s);
+    const shape_t s  = { x, y, w, h, kode_raster_rgb565(color), filled, NULL, NULL };
+    bool          ok = kode_enter(call) && shape_in_range(&s) && size_ok(&s);
 
-    if ( ok && ((0 > w) || (0 > h)) )
-    {
-        kode_err_set("a width or height is negative");
-        ok = false;
-    }
     if ( ok )
     {
         ok = draw_run(c, &shape_rect, &s);
@@ -986,7 +1024,7 @@ static bool rect_draw(const char *call, kode_canvas_t c, int32_t x, int32_t y, i
 static bool circle_draw(const char *call, kode_canvas_t c, int32_t x, int32_t y, int32_t r,
                         kode_color_t color, bool filled)
 {
-    const shape_t s  = { x, y, r, 0, kode_raster_rgb565(color), filled, NULL };
+    const shape_t s  = { x, y, r, 0, kode_raster_rgb565(color), filled, NULL, NULL };
     bool          ok = kode_enter(call) && shape_in_range(&s);
 
     if ( ok && (0 > r) )
@@ -1046,10 +1084,42 @@ bool kode_draw_png(kode_canvas_t c, int32_t x, int32_t y, const char *path)
     ok = ok && kode_png_load("kode_draw_png", path, &png);
     if ( ok )
     {
-        const shape_t s = { x, y, 0, 0, 0U, true, &png };
+        const shape_t s = { x, y, 0, 0, 0U, true, &png, NULL };
 
         ok = draw_run(c, &shape_png, &s);
     }
     kode_png_free(&png);
+    return ok;
+}
+
+/** @brief A block of pixels, copied with its top-left corner at (x, y). */
+static void shape_block(const kode_raster_t *r, const shape_t *s)
+{
+    kode_raster_copy(r, s->x, s->y, s->block->px, s->block->stride, (uint32_t)s->p, (uint32_t)s->q);
+}
+
+/* cppcheck-suppress misra-c2012-8.7 ; a facade call: the apps outside this tree call it */
+bool kode_draw_pixels(kode_canvas_t c, int32_t x, int32_t y, int32_t w, int32_t h,
+                      const uint16_t *rgb565, size_t stride_px)
+{
+    const pixel_block_t block = { rgb565, stride_px };
+    const shape_t s     = { x, y, w, h, 0U, true, NULL, &block };
+    bool          ok    = kode_enter("kode_draw_pixels");
+
+    if ( ok && (NULL == rgb565) )
+    {
+        kode_err_set("rgb565 is NULL");
+        ok = false;
+    }
+    ok = ok && shape_in_range(&s) && size_ok(&s);
+    if ( ok && (stride_px < (size_t)w) )
+    {
+        kode_err_set("stride_px is less than the width");
+        ok = false;
+    }
+    if ( ok )
+    {
+        ok = draw_run(c, &shape_block, &s);
+    }
     return ok;
 }

@@ -120,6 +120,7 @@ static void loop_past_margin(QActive *ao, cmd_fn cmd, uint32_t margin)
 static kode_status_t led_set(void)      { return kode_sys_led_set(true); }
 static kode_status_t led_toggle(void)   { return kode_sys_led_toggle(); }
 static kode_status_t led_rgb(void)      { return kode_sys_led_set_rgb(1U, 2U, 3U); }
+static kode_status_t led_current(void)  { return kode_sys_led_set_max_current(KODE_SYS_LED_MA_MAX); }
 static kode_status_t ir_nec(void)       { return kode_sys_ir_send_nec(0x00FFU, 0x0001U); }
 static kode_status_t tone(void)         { return kode_sys_audio_tone(KODE_SYS_AUDIO_HZ_MIN, 10U, 50U); }
 static kode_status_t boost(void)        { return kode_sys_power_boost(false); }
@@ -158,6 +159,16 @@ TEST_CASE("the LED commands in a loop are refused past the margin, then taken ag
     loop_past_margin(AO_LedMgr, &led_set, KQP_LEDMGR_CMD_MARGIN);
     loop_past_margin(AO_LedMgr, &led_toggle, KQP_LEDMGR_CMD_MARGIN);
     loop_past_margin(AO_LedMgr, &led_rgb, KQP_LEDMGR_CMD_MARGIN);
+    loop_past_margin(AO_LedMgr, &led_current, KQP_LEDMGR_CMD_MARGIN);
+}
+
+TEST_CASE("an LED current out of the chip's range is refused before any event", "[kode_sys_cmd]")
+{
+    qf_support_margin_queue(AO_LedMgr);
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_led_set_max_current(0U));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_led_set_max_current(KODE_SYS_LED_MA_MAX + 1U));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kode_sys_led_set_max_current(UINT32_MAX));
+    TEST_ASSERT_EQUAL_UINT(0U, (unsigned)uxQueueMessagesWaiting(AO_LedMgr->eQueue));
 }
 
 TEST_CASE("the infrared NEC command in a loop is refused past the margin, then taken again",
@@ -303,6 +314,7 @@ TEST_CASE("a command with the pools dry is KODE_NO_RESOURCES and posts nothing",
     TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, kode_sys_led_set(true));
     TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, kode_sys_led_toggle());
     TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, kode_sys_led_set_rgb(1U, 2U, 3U));
+    TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, kode_sys_led_set_max_current(1U));
     TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, kode_sys_ir_send_nec(0U, 0U));
     TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, kode_sys_audio_tone(KODE_SYS_AUDIO_HZ_MIN, 10U, 50U));
     TEST_ASSERT_EQUAL_INT(KODE_NO_RESOURCES, kode_sys_audio_volume(10U));

@@ -141,6 +141,10 @@ CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 # among them, send GTS Root R1 signed by GlobalSign Root CA, which is no
 # longer in the bundle. Costs about 700 bytes of heap per handshake. (ESP-IDF)
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY=y
+# Check a server certificate's dates against the wall clock; without it an
+# expired certificate is accepted. Until the clock is set, every certificate
+# is not valid yet and a TLS connection fails. (ESP-IDF)
+CONFIG_MBEDTLS_HAVE_TIME_DATE=y
 # Silent bootloader. (ESP-IDF)
 CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y
 # DEBUG logs stay compiled, for `log_level`. (ESP-IDF)
@@ -150,6 +154,11 @@ CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
 # (ESP-IDF)
 # CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
 # CONFIG_ESP32P4_REV_MIN_100=y
+
+# ---- Files ------------------------------------------------------------------
+# File names in UTF-8 on the card and on the internal volume: the bytes an app
+# writes are the name a computer reads. (ESP-IDF)
+CONFIG_FATFS_API_ENCODING_UTF_8=y
 
 # ---- LVGL -------------------------------------------------------------------
 # LVGL allocates from PSRAM through kui_mem.c, with no fallback. (LVGL)

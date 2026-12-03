@@ -36,11 +36,11 @@ static char *s_fs_buf;
 _Static_assert(KODE_SYS_FILE_LIST_MAX == KODE_STORAGE_LIST_MAX,
                "kode_sys.h's listing ceiling and AO_Storage's have drifted apart");
 
-/** @brief Where a listing lands before any callback runs. */
-static StorageRow s_fs_rows[KODE_SYS_FILE_LIST_MAX];
+/** @brief Where a listing lands before any callback runs; PSRAM, taken by fs_enter() once. */
+static StorageRow *s_fs_rows;
 
-/** @brief Where AO_Storage writes its answers; @c done is set by kode_sys_files_init(), @c text by fs_enter(). */
-static StorageWaiter s_fs_wait = { .rows = s_fs_rows };
+/** @brief Where AO_Storage writes its answers; @c done is set by kode_sys_files_init(), @c text and @c rows by fs_enter(). */
+static StorageWaiter s_fs_wait;
 
 /** @brief How long a blocking file call waits for AO_Storage: a liveness bound, past the worst SD mount. */
 #define KODE_FS_WAIT_MS  5000U
@@ -79,7 +79,7 @@ static void fs_release(void)
  * predecessor did not time out pays nothing. When the stale answer never lands
  * this refuses with KODE_DENIED, nothing having been posted.
  * @return KODE_OK when the claim is held and fs_release() is owed; KODE_DENIED
- *         or KODE_NO_RESOURCES (no PSRAM for the buffer) when it is not.
+ *         or KODE_NO_RESOURCES (no PSRAM for the buffers) when it is not.
  */
 static kode_status_t fs_enter(void)
 {
@@ -95,17 +95,24 @@ static kode_status_t fs_enter(void)
     stale     = s_fs_stale;
     khal_mutex_unlock(s_fs_lock);
 
-    /* Kept for the boot: an abandoned request holds a pointer into it. */
+    /* Kept for the boot: an abandoned request holds a pointer into them. */
     if ( NULL == s_fs_buf )
     {
         /* cppcheck-suppress misra-c2012-11.5 ; khal_alloc_psram() answers void *: PSRAM is taken by name (rule 8) */
-        s_fs_buf = (char *)khal_alloc_psram(sizeof(uint32_t), (size_t)KODE_SYS_FILE_READ_MAX);
-        if ( NULL == s_fs_buf )
-        {
-            fs_release();
-            return KODE_NO_RESOURCES;
-        }
+        s_fs_buf       = (char *)khal_alloc_psram(sizeof(uint32_t), (size_t)KODE_SYS_FILE_READ_MAX);
         s_fs_wait.text = s_fs_buf;
+    }
+    if ( NULL == s_fs_rows )
+    {
+        /* cppcheck-suppress misra-c2012-11.5 ; khal_alloc_psram() answers void *: PSRAM is taken by name (rule 8) */
+        s_fs_rows      = (StorageRow *)khal_alloc_psram(sizeof(uint32_t),
+                                                       sizeof(StorageRow) * KODE_SYS_FILE_LIST_MAX);
+        s_fs_wait.rows = s_fs_rows;
+    }
+    if ( (NULL == s_fs_buf) || (NULL == s_fs_rows) )
+    {
+        fs_release();
+        return KODE_NO_RESOURCES;
     }
 
     if ( 0U == stale )
@@ -243,14 +250,15 @@ kode_status_t kode_block_file_space(const char *path, kode_sys_file_space_t *out
 }
 
 kode_status_t kode_block_file_list_each(const char *path, uint32_t skip, kode_sys_file_entry_cb cb,
-                                        void *ctx)
+                                        void *ctx, bool *more)
 {
     kode_sys_file_status_t st;
 
-    if ( (NULL == path) || (NULL == cb) )
+    if ( (NULL == path) || (NULL == cb) || (NULL == more) )
     {
         return KODE_ERROR;
     }
+    *more = false;
     kode_status_t const claimed = fs_enter();
     if ( KODE_OK != claimed )
     {
@@ -289,19 +297,15 @@ kode_status_t kode_block_file_list_each(const char *path, uint32_t skip, kode_sy
     for ( uint32_t i = 0U; i < rows; ++i )
     {
         if ( !cb(s_fs_rows[i].name, s_fs_rows[i].is_dir, s_fs_rows[i].size,
-                ctx) )
+                s_fs_rows[i].name_cut, ctx) )
         {
             break;
         }
     }
 
-    bool const cut = s_fs_wait.cut;
+    /* Every row that fitted was offered; the rest is said, not swallowed. */
+    *more = s_fs_wait.cut;
     fs_release();
-    if ( cut )
-    {
-        /* Every row that fitted was offered; say the rest was cut instead of swallowing it. */
-        return KODE_NO_RESOURCES;
-    }
     return KODE_OK;
 }
 
@@ -356,7 +360,14 @@ kode_status_t kode_block_file_delete(const char *path)
     return rc;
 }
 
-kode_status_t kode_block_file_rename_path(const char *from, const char *to)
+/**
+ * @brief The body of rename and replace: one two-path request whose whole answer is its status.
+ * @param op   storage_pair_op_t.
+ * @param from Absolute, virtual.
+ * @param to   Absolute, virtual.
+ * @return As the calling public function.
+ */
+static kode_status_t fs_pair_op(uint8_t op, const char *from, const char *to)
 {
     if ( (NULL == from) || (NULL == to) )
     {
@@ -369,12 +380,21 @@ kode_status_t kode_block_file_rename_path(const char *from, const char *to)
     }
 
     uint32_t const gen = fs_next_gen();
-    storage_pair_request_wait(&s_fs_wait, gen, (uint8_t)STORAGE_PAIR_MOVE,
-                              from, to);
+    storage_pair_request_wait(&s_fs_wait, gen, op, from, to);
 
     kode_status_t const rc = fs_await(gen);
     fs_release();
     return rc;
+}
+
+kode_status_t kode_block_file_rename_path(const char *from, const char *to)
+{
+    return fs_pair_op((uint8_t)STORAGE_PAIR_MOVE, from, to);
+}
+
+kode_status_t kode_block_file_replace_path(const char *from, const char *to)
+{
+    return fs_pair_op((uint8_t)STORAGE_PAIR_REPLACE, from, to);
 }
 
 kode_status_t kode_block_file_read_part(const char *path, uint32_t offset, void *buf,
@@ -418,19 +438,18 @@ kode_status_t kode_block_file_read_part(const char *path, uint32_t offset, void 
     return KODE_OK;
 }
 
-kode_status_t kode_block_file_write_buffer(const char *path, const void *data, uint32_t len,
-                            bool append)
+/**
+ * @brief Post a write through s_fs_buf and wait for its answer.
+ * @param path   Absolute, virtual.
+ * @param data   The bytes.
+ * @param len    How many, at most KODE_SYS_FILE_READ_MAX.
+ * @param append Add at the end; truncate otherwise.
+ * @param start  Write over the start of a file that is there; @p append says nothing then.
+ * @return As kode_block_file_write_buffer().
+ */
+static kode_status_t fs_write(const char *path, const void *data, uint32_t len, bool append,
+                              bool start)
 {
-    if ( (NULL == path) || ((NULL == data) && (0U < len)) )
-    {
-        return KODE_ERROR;
-    }
-    if ( (uint32_t)KODE_SYS_FILE_READ_MAX < len )
-    {
-        /* Refused whole, not cut to fit. */
-        return KODE_NO_RESOURCES;
-    }
-
     kode_status_t const claimed = fs_enter();
     if ( KODE_OK != claimed )
     {
@@ -450,11 +469,46 @@ kode_status_t kode_block_file_write_buffer(const char *path, const void *data, u
     {
         payload = s_fs_buf;
     }
-    storage_text_request_wait(&s_fs_wait, gen, path, payload, len, append);
+    if ( start )
+    {
+        storage_start_request_wait(&s_fs_wait, gen, path, payload, len);
+    }
+    else
+    {
+        storage_text_request_wait(&s_fs_wait, gen, path, payload, len, append);
+    }
 
     kode_status_t const rc = fs_await(gen);
     fs_release();
     return rc;
+}
+
+kode_status_t kode_block_file_write_buffer(const char *path, const void *data, uint32_t len,
+                            bool append)
+{
+    if ( (NULL == path) || ((NULL == data) && (0U < len)) )
+    {
+        return KODE_ERROR;
+    }
+    if ( (uint32_t)KODE_SYS_FILE_READ_MAX < len )
+    {
+        /* Refused whole, not cut to fit. */
+        return KODE_NO_RESOURCES;
+    }
+    return fs_write(path, data, len, append, false);
+}
+
+kode_status_t kode_block_file_write_start(const char *path, const void *data, uint32_t len)
+{
+    if ( (NULL == path) || (NULL == data) || (0U == len) )
+    {
+        return KODE_ERROR;
+    }
+    if ( (uint32_t)KODE_SYS_FILE_READ_MAX < len )
+    {
+        return KODE_NO_RESOURCES;
+    }
+    return fs_write(path, data, len, false, true);
 }
 
 /* ---- kode_sys's requests: AO_Storage answers the asking AO ---- */

@@ -24,8 +24,8 @@
 /** @brief The most listeners and waits one pin counts (s_listen_n's cell). */
 #define PIN_LISTEN_N_MAX UINT8_MAX
 
-_Static_assert(KODE_PIN_FIRST == KODE_SYS_EXP_POS_MIN, "the first pin is the header's");
-_Static_assert(KODE_PIN_LAST == KODE_SYS_EXP_POS_MAX, "the last pin is the header's");
+_Static_assert(KODE_PIN_FIRST == KODE_SYS_EXP_IO_FIRST, "the first pin is the header's");
+_Static_assert(KODE_PIN_LAST == KODE_SYS_EXP_IO_LAST, "the last pin is the header's");
 _Static_assert(KODE_PIN_PWM_HZ_MIN == KODE_SYS_EXP_PWM_HZ_MIN, "the lowest frequency is the header's");
 _Static_assert(KODE_PIN_PWM_HZ_MAX == KODE_SYS_EXP_PWM_HZ_MAX, "the highest frequency is the header's");
 _Static_assert((PIN_DUTY_PCT_MAX * PIN_DUTY_X10_PER_PCT) == KODE_SYS_EXP_PWM_DUTY_MAX,
@@ -101,7 +101,8 @@ static bool pin_valid(uint8_t pin)
 
     if ( !ok )
     {
-        kode_err_set("pin %" PRIu32 " does not exist: use %" PRIu32 " to %" PRIu32, (uint32_t)pin,
+        kode_err_set("pin %" PRIu32 " does not exist: use %" PRIu32 " to %" PRIu32
+                     ", the IO numbers printed on the case", (uint32_t)pin,
                      (uint32_t)KODE_PIN_FIRST, (uint32_t)KODE_PIN_LAST);
     }
     return ok;

@@ -21,10 +21,21 @@ struct kode_file_state;
  * @param out  Receives the volume path.
  * @param cap  Bytes of @p out, NUL included.
  * @return true on success; false with the task's error set for a NULL or empty
- *         path, a leading "/", another volume, an empty, "." or ".." part, or
- *         a path too long for KODE_FILE_PATH_MAX or @p cap.
+ *         path, a leading "/", another volume, an empty, "." or ".." part, a
+ *         name FAT does not take, or a path too long for KODE_FILE_PATH_MAX or
+ *         @p cap.
  */
 bool kode_file_path(const char *user, char *out, uint32_t cap);
+
+/**
+ * @brief As kode_file_path(), for a path a whole-file write will take.
+ * @param user What the caller typed.
+ * @param out  Receives the volume path.
+ * @param cap  Bytes of @p out, NUL included.
+ * @return true on success; false with the task's error set, as
+ *         kode_file_path() fails or for a path over KODE_FILE_WRITE_PATH_MAX.
+ */
+bool kode_file_write_path(const char *user, char *out, uint32_t cap);
 
 /**
  * @brief The calling task's files state, taken from PSRAM on first use.
@@ -70,6 +81,11 @@ kode_status_t kode_file_window(const char *vol, uint32_t size, uint32_t offset, 
 
 /**
  * @brief Write or append bytes to a typed path, in parts, in its turn among the file calls.
+ *
+ * A write goes to `<path>.tmp` and takes the file's place once all of it is
+ * there; a failure leaves what kode_file_write()'s leaves. Its path takes at
+ * most KODE_FILE_WRITE_PATH_MAX bytes. An append goes onto the file itself.
+ *
  * @param user   The path as typed.
  * @param data   The bytes; NULL is refused.
  * @param len    How many; 0 creates or empties the file.
@@ -77,6 +93,40 @@ kode_status_t kode_file_window(const char *vol, uint32_t size, uint32_t offset, 
  * @return true when all of it is written; false with the task's error set.
  */
 bool kode_file_put_bytes(const char *user, const uint8_t *data, uint32_t len, bool append);
+
+/**
+ * @brief Write or append bytes to a volume path, in parts, in its turn among the file calls.
+ *
+ * Straight onto the file, with no copy first: a failure leaves the parts that
+ * went in.
+ *
+ * @param user   The path as typed, for the error text.
+ * @param vol    Its volume path.
+ * @param data   The bytes.
+ * @param len    How many.
+ * @param append Add at the end rather than replace.
+ * @param done   Out: the bytes of the parts that went in.
+ * @return KODE_OK when all of it is written; the last storage answer, with the
+ *         task's error set, otherwise. KODE_NO_RESOURCES if the lock cannot be made.
+ */
+kode_status_t kode_file_put_vol(const char *user, const char *vol, const uint8_t *data, uint32_t len,
+                                bool append, uint32_t *done);
+
+/**
+ * @brief Write bytes over a file's first ones, in its turn among the file calls.
+ * @param vol  The volume path of a file that is there.
+ * @param data The bytes.
+ * @param len  How many, 1 to KODE_SYS_FILE_READ_MAX.
+ * @return The last storage answer, after at most KODE_FILE_BUSY_MS; KODE_NO_RESOURCES if the lock cannot be made.
+ */
+kode_status_t kode_file_put_start(const char *vol, const uint8_t *data, uint32_t len);
+
+/**
+ * @brief Whether a volume path is on the internal flash.
+ * @param vol A path kode_file_path() made.
+ * @return true on the flash; false on the card.
+ */
+bool kode_file_on_flash(const char *vol);
 
 /**
  * @brief A short phrase for a failed status.

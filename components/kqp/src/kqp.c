@@ -144,8 +144,9 @@ _Static_assert(sizeof(NfcTagEvt) <= KQP_BLOCK_MEDIUM,
                "NfcTagEvt must fit the medium pool");
 _Static_assert(sizeof(NfcReadEvt) <= KQP_BLOCK_MEDIUM,
                "NfcReadEvt must fit the medium pool");
-_Static_assert(sizeof(NfcNdefEvt) <= KQP_BLOCK_MEDIUM,
-               "NfcNdefEvt must fit the medium pool");
+/* The request carries an ask's text by value, KQP_NFC_TEXT_MAX of it. */
+_Static_assert(sizeof(NfcNdefEvt) <= KQP_BLOCK_LARGE,
+               "NfcNdefEvt must fit the large pool");
 _Static_assert(sizeof(NfcInfoEvt) <= KQP_BLOCK_MEDIUM,
                "NfcInfoEvt must fit the medium pool");
 /* The console's answer carries KQP_NFC_TEXT_MAX of message on top of the
@@ -157,6 +158,8 @@ _Static_assert(sizeof(NfcNdefRspEvt) <= KQP_BLOCK_LARGE,
                "NfcNdefRspEvt must fit the large pool");
 _Static_assert(sizeof(LedBlinkEvt) <= KQP_BLOCK_SMALL,
                "LedBlinkEvt must fit the small pool");
+_Static_assert(sizeof(LedCurrentEvt) <= KQP_BLOCK_SMALL,
+               "LedCurrentEvt must fit the small pool");
 _Static_assert(sizeof(LedRgbEvt) <= KQP_BLOCK_SMALL,
                "LedRgbEvt must fit the small pool");
 _Static_assert(sizeof(AppProgressEvt) <= KQP_BLOCK_MEDIUM,
@@ -458,12 +461,24 @@ _Static_assert(sizeof(DisplayShotReqEvt) <= KQP_BLOCK_SMALL,
                "DisplayShotReqEvt must fit the small pool");
 _Static_assert(sizeof(DisplayShotRspEvt) <= KQP_BLOCK_SMALL,
                "DisplayShotRspEvt must fit the small pool");
+_Static_assert(sizeof(DisplayFrameReqEvt) <= KQP_BLOCK_SMALL,
+               "DisplayFrameReqEvt must fit the small pool");
+_Static_assert(sizeof(DisplayFrameRspEvt) <= KQP_BLOCK_SMALL,
+               "DisplayFrameRspEvt must fit the small pool");
 _Static_assert(sizeof(NetShotReqEvt) <= KQP_BLOCK_MEDIUM,
                "NetShotReqEvt must fit the medium pool");
 _Static_assert(sizeof(NetShotRspEvt) <= KQP_BLOCK_MEDIUM,
                "NetShotRspEvt must fit the medium pool");
-_Static_assert(sizeof(NetShotStopEvt) <= KQP_BLOCK_SMALL,
-               "NetShotStopEvt must fit the small pool");
+_Static_assert(sizeof(NetMirrorReqEvt) <= KQP_BLOCK_MEDIUM,
+               "NetMirrorReqEvt must fit the medium pool");
+_Static_assert(sizeof(NetMirrorStopEvt) <= KQP_BLOCK_SMALL,
+               "NetMirrorStopEvt must fit the small pool");
+_Static_assert(sizeof(NetMirrorInfoReqEvt) <= KQP_BLOCK_SMALL,
+               "NetMirrorInfoReqEvt must fit the small pool");
+_Static_assert(sizeof(NetMirrorRspEvt) <= KQP_BLOCK_SMALL,
+               "NetMirrorRspEvt must fit the small pool");
+_Static_assert(sizeof(NetMirrorInfoEvt) <= KQP_BLOCK_MEDIUM,
+               "NetMirrorInfoEvt must fit the medium pool");
 _Static_assert(sizeof(ButtonsStateEvt) <= KQP_BLOCK_LARGE,
                "ButtonsStateEvt must not reach the jumbo pool");
 _Static_assert(sizeof(BootStateEvt) <= KQP_BLOCK_LARGE,
@@ -493,9 +508,9 @@ _Static_assert(sizeof(NfcReadRspEvt) <= KQP_BLOCK_MEDIUM,
                "NfcReadRspEvt must fit the medium pool");
 _Static_assert(sizeof(RfidEmuRspEvt) <= KQP_BLOCK_SMALL,
                "RfidEmuRspEvt must fit the small pool");
-/* An emulation request carries its card by value, which puts it in the large tier. */
-_Static_assert(sizeof(NfcEmuReqEvt) <= KQP_BLOCK_LARGE,
-               "NfcEmuReqEvt must not reach the jumbo pool");
+/* An emulation request names its card, a block of its own. */
+_Static_assert(sizeof(NfcEmuReqEvt) <= KQP_BLOCK_MEDIUM,
+               "NfcEmuReqEvt must fit the medium pool");
 _Static_assert(sizeof(RfidWriteReqEvt) <= KQP_BLOCK_MEDIUM,
                "RfidWriteReqEvt must fit the medium pool");
 _Static_assert(sizeof(IrInfoReqEvt) <= KQP_BLOCK_LARGE,

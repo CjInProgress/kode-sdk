@@ -25,6 +25,7 @@
 #include "khal_crc32.h"
 #include "khal_system.h"
 #include "khal_time.h"
+#include "khal_utf8.h"
 #include "kode_log.h"
 #include "krows.h"
 #include "storage_fetch.h"
@@ -180,8 +181,8 @@ typedef enum {
 
 /** @brief What a call was for: where the AO goes on when it returns. */
 typedef enum {
-    SD_THEN_MOUNT,         /**< A mount command: say where, answer.           */
-    SD_THEN_UNMOUNT,       /**< An unmount command: answer.                   */
+    SD_THEN_MOUNT,         /**< A mount command: say where.                   */
+    SD_THEN_UNMOUNT,       /**< An unmount command.                           */
     SD_THEN_REMOUNT,       /**< The remount after a write on the card failed. */
     SD_THEN_SCRIPT,        /**< The remount that starts a card script.        */
     SD_THEN_READ4,         /**< One chunk of the four-line read.              */
@@ -220,7 +221,6 @@ typedef struct {
                              *   been told; the guard stays until it returns. */
     uint16_t       seq;     /**< The call's sequence number.                 */
     SdThen         then;    /**< What it was for.                            */
-    QActive       *who;     /**< A command's asker; NULL for none.           */
 } SdJob;
 
 /**
@@ -390,6 +390,9 @@ typedef struct {
                                                 *   write: a copy's temporary waits
                                                 *   there for its move, and the sweep
                                                 *   leaves it alone. */
+    char           by_path[KODE_PATH_MAX];     /**< The file the last write by path went to, which
+                                                *   the sweep leaves alone too: a copy of a file
+                                                *   being written waits there for its move. */
 
     /* The card's mount, as STORAGE_CARD_SIG last told it. */
     bool           card_told;                  /**< A mounted card was the last news. */
@@ -577,11 +580,10 @@ static QState Storage_active(Storage * const me, QEvt const * const e);
  * @param op          What to do.
  * @param images_only LIST: only files that could be booted.
  * @param last        LIST: publish STORAGE_LIST_END_SIG afterwards.
- * @param who         Who is told the command has run; NULL for nobody.
  * @return true when it was posted; false when the event pool was empty.
  */
 static bool storage_cmd(kdrv_medium_t medium, storage_op_t op,
-                        bool images_only, bool last, QActive *who)
+                        bool images_only, bool last)
 {
     StorageCmdEvt *e = Q_NEW_X(StorageCmdEvt, 0U, STORAGE_CMD_SIG);
     if ( NULL == e )
@@ -592,20 +594,13 @@ static bool storage_cmd(kdrv_medium_t medium, storage_op_t op,
     e->op          = (uint8_t)op;
     e->images_only = images_only;
     e->last        = last;
-    e->who         = who;
     QACTIVE_POST(AO_Storage, &e->super, NULL);
     return true;
 }
 
 void storage_request(kdrv_medium_t medium, storage_op_t op)
 {
-    (void)storage_cmd(medium, op, false, false, NULL);
-}
-
-bool storage_request_answered(kdrv_medium_t medium, storage_op_t op,
-                              QActive *who)
-{
-    return storage_cmd(medium, op, false, false, who);
+    (void)storage_cmd(medium, op, false, false);
 }
 
 void storage_field_request(QActive *who, uint8_t op, uint16_t field,
@@ -794,24 +789,6 @@ static void wake_waiter(StorageWaiter *wait, uint32_t gen, kode_status_t rc,
     khal_sem_signal(wait->done);
 }
 
-/**
- * @brief Tell a command's asker the command has run.
- *
- * Whatever became of it - done, refused, dropped for the card test: the asker
- * is waiting on when, not on what.
- *
- * @param who The asker, or NULL for nobody.
- */
-static void cmd_answer(QActive *who)
-{
-    static const QEvt rsp = QEVT_INITIALIZER(STORAGE_CMD_RSP_SIG);
-
-    if ( NULL != who )
-    {
-        QACTIVE_POST(who, &rsp, &l_storage.super);
-    }
-}
-
 void storage_path_request(QActive *who, uint8_t op, const char *path)
 {
     StoragePathEvt *e = Q_NEW_X(StoragePathEvt, 0U, STORAGE_PATH_REQ_SIG);
@@ -956,6 +933,7 @@ void storage_text_request(QActive *who, const char *path, const char *text,
         return;
     }
     e->append = append;
+    e->over   = false;
     e->line   = line;
     (void)snprintf(e->path, sizeof(e->path), "%s", path);
 
@@ -984,9 +962,18 @@ void storage_text_request(QActive *who, const char *path, const char *text,
     QACTIVE_POST(AO_Storage, &e->super, NULL);
 }
 
-void storage_text_request_wait(StorageWaiter *wait, uint32_t gen,
-                               const char *path, const void *data,
-                               uint32_t len, bool append)
+/**
+ * @brief Post a waiter's write, carrying its bytes by pointer.
+ * @param wait   Where the answer goes.
+ * @param gen    The request's tag.
+ * @param path   The path; copied.
+ * @param data   The bytes; lent.
+ * @param len    How many.
+ * @param append Keep what is there and add after it.
+ * @param over   Write over the start of a file that is there.
+ */
+static void text_request_wait(StorageWaiter *wait, uint32_t gen, const char *path,
+                              const void *data, uint32_t len, bool append, bool over)
 {
     if ( (uint32_t)UINT16_MAX < len )
     {
@@ -1007,6 +994,7 @@ void storage_text_request_wait(StorageWaiter *wait, uint32_t gen,
         return;
     }
     e->append = append;
+    e->over   = over;
     e->line   = 0U;
     (void)snprintf(e->path, sizeof(e->path), "%s", path);
 
@@ -1020,6 +1008,19 @@ void storage_text_request_wait(StorageWaiter *wait, uint32_t gen,
     e->gen     = gen;
     e->rsp     = NULL;
     QACTIVE_POST(AO_Storage, &e->super, NULL);
+}
+
+void storage_text_request_wait(StorageWaiter *wait, uint32_t gen,
+                               const char *path, const void *data,
+                               uint32_t len, bool append)
+{
+    text_request_wait(wait, gen, path, data, len, append, false);
+}
+
+void storage_start_request_wait(StorageWaiter *wait, uint32_t gen, const char *path,
+                                const void *data, uint32_t len)
+{
+    text_request_wait(wait, gen, path, data, len, false, true);
 }
 
 /**
@@ -1186,6 +1187,7 @@ kode_status_t storage_write_ask(QActive *who, const char *path, const void *data
         return kaos_ask_cancel(&s_storage_doors[STORAGE_ASK_WRITE], who, &a->super);
     }
     e->append  = append;
+    e->over    = false;
     e->line    = 0U;
     (void)snprintf(e->path, sizeof(e->path), "%s", path);
     e->text[0] = '\0';
@@ -1221,7 +1223,7 @@ bool storage_recv_request(QActive *who, const char *path, uint32_t size,
 
 void storage_list_one(kdrv_medium_t medium, bool images_only, bool last)
 {
-    (void)storage_cmd(medium, STORAGE_OP_LIST, images_only, last, NULL);
+    (void)storage_cmd(medium, STORAGE_OP_LIST, images_only, last);
 }
 
 void storage_list_request(QActive *who)
@@ -1601,6 +1603,24 @@ static bool is_app_image(const char *name)
     return (NULL != dot) && name_is(dot, ".bin");
 }
 
+/**
+ * @brief Bytes a listed name may take, NUL included.
+ * @param images_only The listing of the bootable images, whose readers keep a
+ *                    name in KODE_APP_FILE_MAX.
+ * @return KODE_APP_FILE_MAX for the images, KODE_STORAGE_NAME_MAX for any
+ *         other listing.
+ */
+static size_t list_name_max(bool images_only)
+{
+    size_t max = KODE_STORAGE_NAME_MAX;
+
+    if ( images_only )
+    {
+        max = KODE_APP_FILE_MAX;
+    }
+    return max;
+}
+
 /** Publish one entry. Runs inside kdrv_storage_list, on this AO's thread. */
 static bool publish_entry(const char *name, uint32_t size, void *ctx)
 {
@@ -1614,10 +1634,11 @@ static bool publish_entry(const char *name, uint32_t size, void *ctx)
     /* Skip rather than truncate: a name that does not fit the event would come
      * back as a request nobody could resolve to a file. */
     size_t const len = strlen(name);
-    if ( KODE_APP_FILE_MAX <= len )
+    size_t const max = list_name_max(c->images_only);
+    if ( max <= len )
     {
         KLOG_W(TAG, "ignoring '%s': name longer than %u chars",
-               name, (unsigned)(KODE_APP_FILE_MAX - 1U));
+               name, (unsigned)(max - 1U));
         return true;
     }
 
@@ -1654,6 +1675,7 @@ static bool publish_entry(const char *name, uint32_t size, void *ctx)
      * genuinely does not know, and false is said outright rather than left
      * to whatever the pool block last held. */
     ev->is_dir  = false;
+    ev->name_cut = false;
     list_send(c->who, &ev->super);
     ++c->published;
     return true;
@@ -1753,17 +1775,31 @@ typedef struct {
 } PathListCtx;
 
 /**
+ * @brief Copy a listed name into an entry's KODE_STORAGE_NAME_MAX bytes, cut
+ *        at a whole UTF-8 character when it is longer.
+ * @param out  The entry's name.
+ * @param name The name the walk found.
+ * @return true when the name was cut.
+ */
+static bool entry_name_copy(char *out, const char *name)
+{
+    size_t const len = khal_utf8_fit(name, KODE_STORAGE_NAME_MAX - 1U);
+
+    (void)memcpy(out, name, len);
+    out[len] = '\0';
+    return '\0' != name[len];
+}
+
+/**
  * @brief Post one entry of an ask's page, leaving KODE_STORAGE_LIST_FREE_SLOTS
  *        free in the asker's queue; an entry that does not fit ends the page.
  * @param c      The walk.
- * @param name   The entry's name, shorter than KODE_APP_FILE_MAX.
- * @param len    Its length.
+ * @param name   The entry's name, of any length.
  * @param is_dir A directory.
  * @param size   Its bytes.
  * @return false to end the walk: the page is full, or the pool or the asker's queue is.
  */
-static bool ask_path_entry(PathListCtx *c, const char *name, size_t len, bool is_dir,
-                           uint32_t size)
+static bool ask_path_entry(PathListCtx *c, const char *name, bool is_dir, uint32_t size)
 {
     StorageEntryEvt *ev;
 
@@ -1783,11 +1819,11 @@ static bool ask_path_entry(PathListCtx *c, const char *name, size_t len, bool is
         c->truncated = true;
         return false;
     }
-    (void)memcpy(ev->name, name, len + 1U);
-    ev->size    = size;
-    ev->from_sd = path_entry_from_sd(c->dir_path, name);
-    ev->is_dir  = is_dir;
-    ev->pos     = (uint16_t)(c->base + c->published);
+    ev->name_cut = entry_name_copy(ev->name, name);
+    ev->size     = size;
+    ev->from_sd  = path_entry_from_sd(c->dir_path, name);
+    ev->is_dir   = is_dir;
+    ev->pos      = (uint16_t)(c->base + c->published);
     if ( !QACTIVE_POST_X(c->ask, &ev->super, KODE_STORAGE_LIST_FREE_SLOTS, AO_Storage) )
     {
         c->truncated = true;   /* QP took the entry back; the page ends here */
@@ -1802,26 +1838,17 @@ static bool ask_path_entry(PathListCtx *c, const char *name, size_t len, bool is
  *        kdrv_storage_list_path(), on this AO's thread.
  *
  * Only the path walk knows `is_dir`, which `ls` prints as `type=file|dir`.
+ * A name longer than an entry holds is listed cut and marked `name_cut`: the
+ * entry is there, and a page counts it like any other.
  */
 static bool publish_path_entry(const char *name, bool is_dir, uint32_t size,
                                void *ctx)
 {
     PathListCtx *c = (PathListCtx *)ctx;
 
-    /* Skip rather than truncate: a name that does not fit the event would come
-     * back as a request nobody could resolve to a file. Same rule
-     * publish_entry() applies above. */
-    size_t const len = strlen(name);
-    if ( KODE_APP_FILE_MAX <= len )
-    {
-        KLOG_W(TAG, "ignoring '%s': name longer than %u chars",
-               name, (unsigned)(KODE_APP_FILE_MAX - 1U));
-        return true;
-    }
-
     if ( NULL != c->ask )
     {
-        return ask_path_entry(c, name, len, is_dir, size);
+        return ask_path_entry(c, name, is_dir, size);
     }
     if ( NULL != c->wait )
     {
@@ -1840,9 +1867,9 @@ static bool publish_path_entry(const char *name, bool is_dir, uint32_t size,
             return false;
         }
         StorageRow * const row = &c->wait->rows[c->published];
-        (void)memcpy(row->name, name, len + 1U);
-        row->is_dir = is_dir;
-        row->size   = size;
+        row->name_cut = entry_name_copy(row->name, name);
+        row->is_dir   = is_dir;
+        row->size     = size;
         ++c->published;
         return true;
     }
@@ -1862,11 +1889,11 @@ static bool publish_path_entry(const char *name, bool is_dir, uint32_t size,
         c->truncated = true;
         return false;
     }
-    (void)memcpy(ev->name, name, len + 1U);
-    ev->size    = size;
-    ev->from_sd = path_entry_from_sd(c->dir_path, name);
-    ev->is_dir  = is_dir;
-    ev->pos     = (uint16_t)c->published;
+    ev->name_cut = entry_name_copy(ev->name, name);
+    ev->size     = size;
+    ev->from_sd  = path_entry_from_sd(c->dir_path, name);
+    ev->is_dir   = is_dir;
+    ev->pos      = (uint16_t)c->published;
     QACTIVE_PUBLISH(&ev->super, &l_storage.super);
     ++c->published;
     return true;
@@ -4611,7 +4638,8 @@ static void answer_path_stat(QActive *who, uint8_t op, const char *path)
  * was tried. A spare line is cheap. Keep it here, in the card's owner, not in
  * the driver or the console: writes nobody typed (`install dst=app`) pass
  * through here too. The data folders and the apps' copies, which kodeOS places
- * itself, call warn_if_unproven_card() instead.
+ * itself, call warn_if_unproven_card() instead, and so do the changes the file
+ * calls ask for, through warn_change().
  *
  * @param verb What is about to be attempted, as an operator would name it -
  *             "mkdir", "rm", "mv", "write". It goes on the wire verbatim, so
@@ -4646,16 +4674,43 @@ static void warn_if_unproven_card(const char *verb, const char *path)
 }
 
 /**
+ * @brief The card's warning for the request in hand, as its asker calls for.
+ *
+ * A request made through kode_sys's file calls - an Active Object's ask or an
+ * app task's wait - is a change kodeOS or an app chose, like a data folder:
+ * the launcher saves its list in some twenty writes. It is said only while the
+ * card has not proved it takes a write. A console verb is said every time.
+ * Reads the requester reply_set() noted, so it is called before reply_clear().
+ *
+ * @param verb As warn_if_card() takes it.
+ * @param path As warn_if_card() takes it.
+ */
+static void warn_change(const char *verb, const char *path)
+{
+    if ( (NULL != s_ask_who) || (NULL != s_waiter) )
+    {
+        warn_if_unproven_card(verb, path);
+    }
+    else
+    {
+        warn_if_card(verb, path);
+    }
+}
+
+/**
  * @brief Answer a STORAGE_PATH_MKDIR request.
  *
  * One level: kdrv_storage_mkdir() itself has no `-p`, and neither does this -
  * a missing parent comes back as KODE_ERROR unchanged, not silently repaired.
+ * A name already taken is answered as KODE_EXISTS and not said as a failure:
+ * a folder that is there is what the asker wanted, and the console says
+ * `exists` itself.
  */
 static void answer_path_mkdir(QActive *who, uint8_t op, const char *path)
 {
-    warn_if_card("mkdir", path);
+    warn_change("mkdir", path);
     kode_status_t const rc = kdrv_storage_mkdir(path);
-    if ( KODE_OK != rc )
+    if ( (KODE_OK != rc) && (KODE_EXISTS != rc) )
     {
         KLOG_W(TAG, "mkdir '%s' failed", path);
     }
@@ -4671,11 +4726,11 @@ static void answer_path_mkdir(QActive *who, uint8_t op, const char *path)
  *
  * The console's STAT phase has already said @p path is a file, but
  * kdrv_storage_unlink() checks again for callers that skip it.
- * warn_if_card() fires first, whether or not the delete reaches remove().
+ * warn_change() fires first, whether or not the delete reaches remove().
  */
 static void answer_path_unlink(QActive *who, uint8_t op, const char *path)
 {
-    warn_if_card("rm", path);
+    warn_change("rm", path);
     kode_status_t const rc = kdrv_storage_unlink(path);
     if ( KODE_OK != rc )
     {
@@ -4692,7 +4747,7 @@ static void answer_path_unlink(QActive *who, uint8_t op, const char *path)
  */
 static void answer_path_rmdir(QActive *who, uint8_t op, const char *path)
 {
-    warn_if_card("rmdir", path);
+    warn_change("rmdir", path);
     kode_status_t const rc = kdrv_storage_rmdir(path);
     if ( KODE_OK != rc )
     {
@@ -4753,14 +4808,14 @@ static bool pair_src_missing(const char *src)
 /**
  * @brief Answer a STORAGE_PAIR_REQ_SIG move.
  *
- * warn_if_card() fires on @p dst before the rename, even one about to be
+ * warn_change() fires on @p dst before the rename, even one about to be
  * refused for crossing volumes. On a KODE_ERROR, `exists` in the response says
  * whether pair_src_missing() found the source missing.
  */
 static void answer_pair_move(QActive *who, uint8_t op, const char *src,
                              const char *dst)
 {
-    warn_if_card("mv", dst);
+    warn_change("mv", dst);
     kode_status_t const rc = kdrv_storage_rename(src, dst);
     bool                src_missing = false;
     if ( KODE_OK != rc )
@@ -5008,30 +5063,48 @@ static void answer_pair_copy(Storage * const me, QActive *who, uint8_t op,
  *
  * One round trip: KODE_FS_TEXT_MAX bounds a `write` to about a hundred bytes.
  * A failed write calls kdrv_storage_discard(): a truncating create leaves no
- * file, an append keeps what it managed to add. busy() comes first: closing
- * here closes both handles and would end another transfer's read.
+ * file, an append keeps what it managed to add, and a write over the start
+ * keeps the file. busy() comes first: closing here closes both handles and
+ * would end another transfer's read.
  */
-static void answer_text_write(Storage * const me, QActive *who, uint8_t op,
-                              const char *path, const char *text,
-                              uint16_t len, bool append)
+static void answer_text_write(Storage * const me, const StorageTextEvt *q)
 {
+    /* `data` when the requester had more bytes than the event carries,
+     * `text` otherwise (see StorageTextEvt.data); `len` counts both. */
+    const char   *bytes = q->text;
+    kode_status_t rc;
+
+    if ( NULL != q->data )
+    {
+        bytes = (const char *)q->data;
+    }
     if ( busy(me) )
     {
         KLOG_W(TAG, "a transfer is already in flight; write '%s' refused",
-              path);
-        post_path_rsp(who, op, KODE_DENIED, false, false, 0U);
+              q->path);
+        post_path_rsp(q->who, (uint8_t)STORAGE_PATH_WRITE, KODE_DENIED, false, false, 0U);
         return;
     }
 
-    warn_if_card("write", path);
-    kode_status_t rc = kdrv_storage_create_path(path, append);
+    warn_change("write", q->path);
+    /* Before the write: it may be what mounts the card, and the pass over the
+     * card's root runs at the end of this event. */
+    (void)snprintf(me->by_path, sizeof(me->by_path), "%s", q->path);
+    if ( q->over )
+    {
+        rc = kdrv_storage_over_path(q->path);
+    }
+    else
+    {
+        rc = kdrv_storage_create_path(q->path, q->append);
+    }
 
     if ( KODE_OK == rc )
     {
-        rc = kdrv_storage_write(text, (size_t)len);
+        rc = kdrv_storage_write(bytes, (size_t)q->len);
         if ( KODE_OK != rc )
         {
-            KLOG_W(TAG, "write '%s' failed", path);
+            KLOG_W(TAG, "write '%s' failed", q->path);
             kdrv_storage_discard();
         }
         else
@@ -5043,15 +5116,15 @@ static void answer_text_write(Storage * const me, QActive *who, uint8_t op,
             {
                 /* Said, not undone: an append may sit on a file that held good
                  * data, so the file is not removed. */
-                KLOG_W(TAG, "write '%s' did not land", path);
+                KLOG_W(TAG, "write '%s' did not land", q->path);
             }
         }
     }
     else
     {
-        KLOG_W(TAG, "write '%s' could not open", path);
+        KLOG_W(TAG, "write '%s' could not open", q->path);
     }
-    post_path_rsp(who, op, rc, false, false, 0U);
+    post_path_rsp(q->who, (uint8_t)STORAGE_PATH_WRITE, rc, false, false, 0U);
 }
 
 /**
@@ -5086,11 +5159,14 @@ static void answer_text_line_write(Storage * const me, QActive *who,
     kode_status_t rc   = kdrv_storage_open_path(path, &size);
     if ( KODE_OK != rc )
     {
-        /* KODE_DENIED with size 0 on a path naming a real volume is an
-         * empty file: answered as `noline`, like a line past the end.
-         * A path naming no volume stays a bad path. */
+        /* KODE_DENIED with size 0 on a file that is there is an empty
+         * file: answered as `noline`, like a line past the end. A
+         * malformed path (a name FAT will not take among them) or one
+         * naming no volume stays a bad path. */
+        kdrv_stat_t st = { .exists = false, .is_dir = false, .size = 0U };
         if ( (KODE_DENIED == rc) && (0U == size)
-            && (kdrv_storage_medium_of(path) != KDRV_MEDIUM_COUNT) )
+            && (kdrv_storage_stat(path, &st) == KODE_OK) && st.exists
+            && !st.is_dir )
         {
             KLOG_W(TAG, "write '%s' line=%u: file is empty, no line to "
                         "replace", path, (unsigned)line);
@@ -5315,15 +5391,7 @@ static void handle_text_req(Storage * const me, const StorageTextEvt *q)
 
     if ( 0U == q->line )
     {
-        /* `data` when the requester had more bytes than the event carries,
-         * `text` otherwise (see StorageTextEvt.data); `len` counts both. */
-        const char *bytes = q->text;
-        if ( NULL != q->data )
-        {
-            bytes = (const char *)q->data;
-        }
-        answer_text_write(me, q->who, (uint8_t)STORAGE_PATH_WRITE, q->path,
-                          bytes, q->len, q->append);
+        answer_text_write(me, q);
     }
     else
     {
@@ -7872,8 +7940,7 @@ static void sd_script_identify(Storage * const me, kode_status_t rc)
 
     if ( KODE_OK != rc )
     {
-        sd_test_abort(me, "there is no card in the slot; on this board that "
-                          "is usually the ESP32-C5 not switching its supply");
+        sd_test_abort(me, "there is no card in the slot");
         return;
     }
     kdrv_sd_dump();
@@ -8128,12 +8195,10 @@ static void sd_job_complete(Storage * const me, kode_status_t rc,
             }
             /* else: the driver already said why, and "no card" and "the
              * partition will not mount" are very different problems. */
-            cmd_answer(me->sdj.who);
             break;
         }
         case SD_THEN_UNMOUNT: {
-            cmd_answer(me->sdj.who);
-            break;
+            break;   /* the card's state says how it went */
         }
         case SD_THEN_SCRIPT: {
             sd_script_identify(me, rc);
@@ -8401,22 +8466,15 @@ static QState Storage_initial(Storage * const me, void const * const par)
  * @brief Hand the worker a mount or an unmount that a command asked for.
  *
  * @param me   The AO.
- * @param c    The command.
  * @param op   SD_OP_MOUNT or SD_OP_UNMOUNT.
  * @param then The matching SdThen.
- * @return true when the call is out and its return answers the asker; false
- *         when it could not be made and the asker is answered at once.
  */
-static bool cmd_job(Storage * const me, const StorageCmdEvt *c, SdOp op,
-                    SdThen then)
+static void cmd_job(Storage * const me, SdOp op, SdThen then)
 {
-    me->sdj.who = c->who;
-    if ( sd_job_submit(me, op, then) )
+    if ( !sd_job_submit(me, op, then) )
     {
-        return true;
+        KLOG_W(TAG, "the card could not be asked for; the request is refused");
     }
-    KLOG_W(TAG, "the card could not be asked for; the request is refused");
-    return false;
 }
 
 /**
@@ -8424,27 +8482,23 @@ static bool cmd_job(Storage * const me, const StorageCmdEvt *c, SdOp op,
  *
  * @param me The AO.
  * @param c  The command.
- * @return true when the command is a call to the card that is now out, whose
- *         return answers the asker; false when it is done and the asker is
- *         answered at once.
  */
-static bool handle_cmd(Storage * const me, const StorageCmdEvt *c)
+static void handle_cmd(Storage * const me, const StorageCmdEvt *c)
 {
     kdrv_medium_t const medium = (kdrv_medium_t)c->medium;
     const char *const   what   = (KDRV_MEDIUM_SD == medium) ? "sd" : "fs";
-    bool                job    = false;
 
     /* The card test walks the card between phases, and a rescan from the
-     * launcher or a link coming up on the radio both post a mount or an
-     * unmount without knowing that. Dropping those for the length of the run
-     * is what stops the card being pulled out from under it; the console is
-     * busy for the same duration, so nothing typed can arrive here either. */
+     * launcher posts a mount or an unmount without knowing that. Dropping
+     * those for the length of the run is what stops the card being pulled
+     * out from under it; the console is busy for the same duration, so
+     * nothing typed can arrive here either. */
     if ( (0U != me->t_phase) && (KDRV_MEDIUM_SD == medium)
         && ((storage_op_t)c->op != STORAGE_OP_SELFTEST)
         && ((storage_op_t)c->op != STORAGE_OP_VERIFY) )
     {
         KLOG_W(TAG, "the card test is running; the card is not free");
-        return false;
+        return;
     }
 
     switch ( (storage_op_t)c->op )
@@ -8452,7 +8506,7 @@ static bool handle_cmd(Storage * const me, const StorageCmdEvt *c)
         case STORAGE_OP_MOUNT: {
             if ( KDRV_MEDIUM_SD == medium )
             {
-                job = cmd_job(me, c, SD_OP_MOUNT, SD_THEN_MOUNT);
+                cmd_job(me, SD_OP_MOUNT, SD_THEN_MOUNT);
                 break;
             }
             const char *mount = kdrv_storage_mount(medium);
@@ -8467,26 +8521,17 @@ static bool handle_cmd(Storage * const me, const StorageCmdEvt *c)
         case STORAGE_OP_UNMOUNT: {
             if ( busy(me) )
             {
-                /* Usually a rescan's unmount+mount, which is fire-and-forget
-                 * and names nobody: refusing it stalls nothing, keeps the card
-                 * mounted under the transfer already touching it, and is what
-                 * the rescan of an install's own aftermath meets. An unmount
-                 * somebody asked for is refused out loud. */
-                if ( NULL == c->who )
-                {
-                    KLOG_D(TAG, "a transfer is in flight; %s unmount is "
-                                "refused", what);
-                }
-                else
-                {
-                    KLOG_W(TAG, "a transfer is in flight; %s unmount is "
-                                "refused", what);
-                }
+                /* Usually a rescan's unmount+mount, which is fire-and-forget:
+                 * refusing it stalls nothing, keeps the card mounted under the
+                 * transfer already touching it, and is what the rescan of an
+                 * install's own aftermath meets. */
+                KLOG_D(TAG, "a transfer is in flight; %s unmount is refused",
+                       what);
                 break;
             }
             if ( KDRV_MEDIUM_SD == medium )
             {
-                job = cmd_job(me, c, SD_OP_UNMOUNT, SD_THEN_UNMOUNT);
+                cmd_job(me, SD_OP_UNMOUNT, SD_THEN_UNMOUNT);
                 break;
             }
             kdrv_storage_unmount(medium);
@@ -8571,7 +8616,6 @@ static bool handle_cmd(Storage * const me, const StorageCmdEvt *c)
             break;
         }
     }
-    return job;
 }
 
 #if CONFIG_KODE_LOWPOWER
@@ -8714,13 +8758,7 @@ static QState Storage_serve(Storage * const me, QEvt const * const e)
         case STORAGE_CMD_SIG: {
             StorageCmdEvt const * const c = Q_EVT_CAST(StorageCmdEvt);
 
-            /* Whatever became of it - done, refused, dropped for the card
-             * test: the asker is waiting on when, not on what. A call to the
-             * card answers when it returns. */
-            if ( !handle_cmd(me, c) )
-            {
-                cmd_answer(c->who);
-            }
+            handle_cmd(me, c);
             status = Q_HANDLED();
             break;
         }
@@ -8844,6 +8882,7 @@ static QState Storage_serve(Storage * const me, QEvt const * const e)
                 (void)memset(rsp->display, 0, sizeof(rsp->display));
                 (void)memset(rsp->category, 0, sizeof(rsp->category));
                 (void)memset(rsp->build, 0, sizeof(rsp->build));
+                rsp->chip = 0U;
                 (void)snprintf(rsp->name, sizeof(rsp->name), "%s", req->name);
                 rsp->status = (uint8_t)st;
 
@@ -8856,6 +8895,8 @@ static QState Storage_serve(Storage * const me, QEvt const * const e)
                     (void)kapp_idf_desc(prefix, got, NULL, 0U, rsp->version,
                                         sizeof(rsp->version), NULL, 0U, NULL, 0U);
                     (void)kapp_build_id(prefix, got, rsp->build);
+                    /* Left at 0 when the front is no image header. */
+                    (void)kapp_image_chip(prefix, got, &rsp->chip);
                     kapp_desc_t man;
                     if ( kapp_desc_parse(prefix, got, &man) == KODE_OK )
                     {
@@ -9437,9 +9478,8 @@ static bool card_refuse(Storage * const me, QEvt const * const e)
             }
             else
             {
-                /* nothing but the answer */
+                /* nothing to say: the medium's state says it */
             }
-            cmd_answer(c->who);
             break;
         }
         case STORAGE_OPEN_REQ_SIG: {
@@ -10065,21 +10105,23 @@ static void sweep_stop(Storage * const me)
 }
 
 /**
- * @brief Whether a name of the card's root is the file this AO wrote last.
+ * @brief Whether a name of the card's root is the file this AO wrote last, as
+ *        a whole file or by path.
  *
  * A copy's temporary is written whole, then put on its name by a second
  * request: a pass can come between the two, and the file is not a leftover.
+ * kode_file_write() does the same a part at a time.
  *
  * @param me   The AO.
  * @param name A name of the card's root.
- * @return true for the file the last write went to.
+ * @return true for the file either write went to.
  */
 static bool sweep_is_live(const Storage * const me, const char *name)
 {
     char path[KODE_PATH_MAX];
 
     (void)snprintf(path, sizeof(path), STORAGE_SD_ROOT "/%s", name);
-    return strcmp(path, me->w_name) == 0;
+    return (strcmp(path, me->w_name) == 0) || (strcmp(path, me->by_path) == 0);
 }
 
 /**

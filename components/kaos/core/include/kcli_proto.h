@@ -18,6 +18,7 @@ typedef enum {
     KCLI_ERR_MISSING = 2, /**< Missing required key, or a token without
                            *   `=`. msg = the key / the token.             */
     KCLI_ERR_VALUE   = 3, /**< Bad value: wrong type, out of range,
+                           *   longer than the request that carries it,
                            *   unknown enum member, or unknown key.
                            *   msg = the key.                              */
     KCLI_ERR_BUSY    = 4, /**< A multi-record command is still in flight;
@@ -31,8 +32,13 @@ typedef enum {
                            *   rfid_field, rfid_read and rfid_write while
                            *   the front end is held, the power controls
                            *   while AO_Power waits out a boost or a
-                           *   reset, and touch or tap while a tap is
-                           *   armed. msg = busy.                          */
+                           *   reset, touch or tap while a tap is armed,
+                           *   net_ping, http_get and udp_send while
+                           *   AO_Net's worker runs another job, and
+                           *   mirror_start, mirror_stop and mirror_info
+                           *   while AO_Net has no room for the request
+                           *   (mirror_start too while it starts no work).
+                           *   msg = busy.                                 */
     KCLI_ERR_REJECT  = 5, /**< Rejected or failed by the owning AO.
                            *   msg = the verb, or - when the verb alone
                            *   cannot say which way - one word naming the
@@ -98,8 +104,14 @@ typedef enum {
                            *   last channel, by `wifi_scan_stop` or by a
                            *   job that needed the radio - the networks
                            *   before it were heard, the rest of the air
-                           *   was not swept. ls's listing: cut, when it
-                           *   stopped before the folder's end - a page
+                           *   was not swept. wifi_join: dropped, behind the
+                           *   `>|wifi=` record of where Wi-Fi stands, when
+                           *   its join never ran - a newer join or the
+                           *   automatic round took its place, or Wi-Fi
+                           *   switched off, a leave or the link's end
+                           *   dropped it while it waited. ls's listing:
+                           *   cut, when it stopped before the folder's
+                           *   end - a page
                            *   AO_Storage could not list or be asked for,
                            *   one that brought nothing, or a folder past
                            *   what a page's 16-bit skip counts; the

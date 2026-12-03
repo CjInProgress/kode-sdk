@@ -783,7 +783,7 @@ TEST_CASE("rest posts the parts and the wake sources, and closes on its own answ
           "[console_lowpower]")
 {
     console_up();
-    type_line("rest parts=73 touch=on pin=3 level=on after_ms=5000");
+    type_line("rest parts=73 touch=on pin=10 level=on after_ms=5000");
 
     const LowPowerPartReqEvt *r = (const LowPowerPartReqEvt *)posted();
     TEST_ASSERT_NOT_NULL_MESSAGE(r, "nothing was posted to AO_LowPower");
@@ -792,7 +792,7 @@ TEST_CASE("rest posts the parts and the wake sources, and closes on its own answ
     TEST_ASSERT_FALSE(r->end);
     TEST_ASSERT_TRUE(r->wake_touch);
     TEST_ASSERT_TRUE(r->wake_level);
-    TEST_ASSERT_EQUAL_UINT8(3U, r->wake_pin);
+    TEST_ASSERT_EQUAL_UINT8(10U, r->wake_pin);
     TEST_ASSERT_EQUAL_UINT32(5000U, r->wake_after_ms);
     TEST_ASSERT_EQUAL_UINT8((uint8_t)KODE_CONSOLE_SRC_SERIAL, r->src);
     QF_gc(&r->super);

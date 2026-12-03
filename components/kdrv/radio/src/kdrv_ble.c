@@ -4,6 +4,7 @@
  * @brief NimBLE on the P4, driving the controller that lives on the C5.
  */
 #include "kdrv_ble.h"
+#include "kdrv_ble_own.h"     /* the board's own address: which one, and its shape */
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -239,7 +240,9 @@ static struct {
      * not this firmware carries a console. */
     uint16_t           conn;        /**< BLE_HS_CONN_HANDLE_NONE when idle. */
     uint32_t           links;       /**< Connections opened since boot; wraps. */
+    bool               asked;       /**< This link was asked for the awake set. */
     bool               secure;      /**< The last link got encrypted, by a bond or a pairing. */
+    bool               away;        /**< The last link was hung up on: hid_host_check(). */
     bool               hearing;     /**< kdrv_ble_hear() has a passive scan
                                      *   running; written by the worker, read
                                      *   by the host task.                   */
@@ -881,9 +884,10 @@ static bool s_raw_on;
  * The line editor's rules minus the editing: a client on this port is a
  * machine, and echo, prompt and backspace are what a terminal needs. CR or LF
  * ends a line; an empty line is ignored; a line that runs past the buffer is
- * dropped WHOLE and said so, because a command silently cut down and then
- * executed is a lie about what was asked - and this port has no echo for
- * anyone to watch stop.
+ * refused WHOLE with the cable's reply, because a command silently cut down
+ * and then executed is a lie about what was asked - and this port has no echo
+ * for anyone to watch stop. The reply goes through kode_log_reply(), behind the
+ * replies already queued, and reaches the central like any other line.
  *
  * @param data Bytes as they arrived. One write may carry a partial line, a
  *             whole one, or several.
@@ -898,8 +902,7 @@ static void console_feed(const uint8_t *data, uint16_t len)
         {
             if ( s_line_over )
             {
-                KLOG_W(TAG, "console line over %u bytes, dropped",
-                       (unsigned)(BLE_LINE_MAX - 1U));
+                kode_log_reply(KODE_LOG_REPLY_LINE_TOO_LONG);
             }
             else if ( (0U < s_line_len) && (NULL != s_rx_cb) )
             {
@@ -3079,14 +3082,27 @@ static void hid_host_check(uint16_t conn)
     struct ble_gap_conn_desc desc;
     uint8_t                  addr[KDRV_BLE_HID_ADDR_LEN];
 
+    s_ble.away = false;
     if ( ble_gap_conn_find(conn, &desc) == 0 )
     {
         hid_host_addr(&desc.peer_id_addr, addr);
         if ( KDRV_BLE_HID_HOST_HANG_UP
              == kdrv_ble_hid_host_judge(&s_hid_hosts, addr, kdrv_ble_hid_served()) )
         {
-            KLOG_N(TAG, "hid: a host of the board's mouse or keyboard came back and none "
-                        "is served; hung up, the link is free");
+            static bool said;   /* the log has been told of one, this boot */
+
+            /* It comes back for as long as it is near. */
+            if ( !said )
+            {
+                said = true;
+                KLOG_N(TAG, "hid: a host of the board's mouse or keyboard came back and none "
+                            "is served; hung up, the link is free");
+            }
+            else
+            {
+                KLOG_D(TAG, "hid: the host came back; hung up");
+            }
+            s_ble.away = true;
             (void)ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
         }
     }
@@ -3601,26 +3617,173 @@ static void ble_cccd_prune(void)
 }
 #endif /* CONFIG_KODEOS_BLE_CONSOLE */
 
+/**
+ * @brief Keep @p a as the address on the air, for kdrv_ble_addr().
+ * @param a The six bytes, in NimBLE's order.
+ */
+static void ble_own_note(const uint8_t *a)
+{
+    /* NimBLE keeps addresses little-endian; everyone who reads one expects
+     * the other order, so it is turned here rather than at each of the places
+     * that print it. */
+    for ( uint32_t i = 0U; KDRV_BLE_OWN_LEN > i; ++i )
+    {
+        s_ble.addr[i] = a[(KDRV_BLE_OWN_LEN - 1U) - i];
+    }
+}
+
+/**
+ * @brief Draw a new random static address and keep it in NVS.
+ * @param a Out: the six bytes, in NimBLE's order.
+ * @return true when it is kept. An address NVS refused is not to be used: the
+ *         next start would draw another under the bonds made meanwhile.
+ */
+static bool ble_own_draw(uint8_t *a)
+{
+    esp_fill_random(a, KDRV_BLE_OWN_LEN);
+    kdrv_ble_own_static(a);
+    return khal_nvs_set_blob(KDRV_BLE_OWN_NVS_NS, KDRV_BLE_OWN_NVS_KEY, a,
+                             KDRV_BLE_OWN_LEN) == KODE_OK;
+}
+
+/**
+ * @brief Advertise, scan and connect from the random static address @p a.
+ * @param a The six bytes, in NimBLE's order.
+ * @return true when the controller took it; it refuses while an advert or a
+ *         scan is on.
+ */
+static bool ble_own_use(const uint8_t *a)
+{
+    bool const ok = (ble_hs_id_set_rnd(a) == 0);
+
+    if ( ok )
+    {
+        s_ble.own_addr_type = BLE_OWN_ADDR_RANDOM;
+        ble_own_note(a);
+    }
+    return ok;
+}
+
+/**
+ * @brief The word the start's log line gives for the address chosen.
+ * @param own The choice.
+ * @return "stored", "new" or "public".
+ */
+static const char *ble_own_word(kdrv_ble_own_t own)
+{
+    const char *word = "public";
+
+    if ( KDRV_BLE_OWN_STORED == own )
+    {
+        word = "stored";
+    }
+    else if ( KDRV_BLE_OWN_NEW == own )
+    {
+        word = "new: nobody is bonded";
+    }
+    else
+    {
+        /* public */
+    }
+    return word;
+}
+
+/**
+ * @brief Choose the address the board advertises, at every sync of the host.
+ *
+ * The one kept in NVS; while none is kept, the public one as long as anybody
+ * is bonded (the address those phones know), else a new one, kept before it
+ * is used.
+ */
+static void ble_own_choose(void)
+{
+    uint8_t a[KDRV_BLE_OWN_LEN];
+    size_t  len   = sizeof(a);
+    int     bonds = 0;
+
+    bool const stored = (khal_nvs_get_blob(KDRV_BLE_OWN_NVS_NS, KDRV_BLE_OWN_NVS_KEY,
+                                           a, &len) == KODE_OK)
+                     && (sizeof(a) == len) && kdrv_ble_own_valid(a);
+
+    if ( ble_store_util_count(BLE_STORE_OBJ_TYPE_PEER_SEC, &bonds) != 0 )
+    {
+        /* Unknown is counted as bonded: the public address puts no phone's
+         * bond at risk. */
+        bonds = 1;
+    }
+    kdrv_ble_own_t own = kdrv_ble_own_pick(stored, (uint32_t)bonds);
+
+    if ( (KDRV_BLE_OWN_NEW == own) && !ble_own_draw(a) )
+    {
+        KLOG_W(TAG, "address: a new one could not be kept; the public one");
+        own = KDRV_BLE_OWN_PUBLIC;
+    }
+    if ( (KDRV_BLE_OWN_PUBLIC != own) && !ble_own_use(a) )
+    {
+        KLOG_W(TAG, "address: the controller refused the random one; the public one");
+        own = KDRV_BLE_OWN_PUBLIC;
+    }
+    if ( KDRV_BLE_OWN_PUBLIC == own )
+    {
+        uint8_t pub[KDRV_BLE_OWN_LEN];
+
+        if ( ble_hs_id_infer_auto(0, &s_ble.own_addr_type) != 0 )
+        {
+            s_ble.own_addr_type = BLE_OWN_ADDR_PUBLIC;
+        }
+        if ( ble_hs_id_copy_addr(BLE_ADDR_PUBLIC, pub, NULL) == 0 )
+        {
+            ble_own_note(pub);
+        }
+    }
+    KLOG_I(TAG, "address %02x:%02x:%02x:%02x:%02x:%02x (%s)",
+           s_ble.addr[0], s_ble.addr[1], s_ble.addr[2],
+           s_ble.addr[3], s_ble.addr[4], s_ble.addr[5], ble_own_word(own));
+}
+
+/**
+ * @brief Every bond is gone: a new address, kept and put on the air at once.
+ *
+ * A phone that keeps its half of a bond the board lost meets a stranger
+ * under the new address and pairs from zero, with nothing to forget by hand.
+ * The controller takes no new random address while an advert is on, so the
+ * advert comes off first; AO_Radio puts it back when the unpair is answered.
+ * Refused there (a scan on), the address is kept and the next start uses it.
+ */
+static void ble_own_renew(void)
+{
+    uint8_t a[KDRV_BLE_OWN_LEN];
+
+    if ( !ble_own_draw(a) )
+    {
+        KLOG_W(TAG, "address: a new one could not be kept; the board keeps its own");
+    }
+    else
+    {
+        if ( KDRV_BLE_ADVERTISING == s_ble.state )
+        {
+            (void)kdrv_ble_advertise(false);
+        }
+        if ( ble_own_use(a) )
+        {
+            KLOG_N(TAG, "address: every bond is gone; the board is now "
+                        "%02x:%02x:%02x:%02x:%02x:%02x",
+                   s_ble.addr[0], s_ble.addr[1], s_ble.addr[2],
+                   s_ble.addr[3], s_ble.addr[4], s_ble.addr[5]);
+        }
+        else
+        {
+            KLOG_W(TAG, "address: the controller refused the new one now; "
+                        "it is kept for the next start");
+        }
+    }
+}
+
 /** @brief The controller answered: from here the stack knows its own address. */
 static void ble_on_sync(void)
 {
     (void)ble_hs_util_ensure_addr(0);
-    if ( ble_hs_id_infer_auto(0, &s_ble.own_addr_type) != 0 )
-    {
-        s_ble.own_addr_type = BLE_OWN_ADDR_PUBLIC;
-    }
-
-    uint8_t a[6];
-    if ( ble_hs_id_copy_addr(BLE_ADDR_PUBLIC, a, NULL) == 0 )
-    {
-        /* NimBLE keeps addresses little-endian; everyone who reads one
-         * expects the other order, so it is turned here rather than at each
-         * of the places that print it. */
-        for ( uint8_t i = 0U; 6U > i; ++i )
-        {
-            s_ble.addr[i] = a[5U - i];
-        }
-    }
+    ble_own_choose();
 #if CONFIG_KODEOS_BLE_CONSOLE
     ble_store_hook();
 #if CONFIG_KODEOS_BLE_CONSOLE_PAIRING
@@ -4092,6 +4255,31 @@ static int ble_conn_ask(uint16_t conn, bool rest)
 }
 
 /**
+ * @brief Ask the central of @p conn for the awake set, once a link.
+ *
+ * 12 units of 1.25 ms, 15 ms, against the 30 ms most centrals offer: the link
+ * is rationed by packets per connection event. 15 ms is the floor, macOS
+ * refuses less and stays where it was. A central that declines keeps its own
+ * interval, which is no failure.
+ *
+ * Where the link is to be encrypted it is asked once that is done: a request
+ * that crosses the start of the encryption ends the link with a MIC failure.
+ *
+ * @param conn The connection.
+ */
+static void ble_conn_ask_once(uint16_t conn)
+{
+    if ( !s_ble.asked )
+    {
+        s_ble.asked = true;
+        if ( ble_conn_ask(conn, false) != 0 )
+        {
+            KLOG_D(TAG, "the central kept its own interval");
+        }
+    }
+}
+
+/**
  * @brief The GAP callback of every scan, advert and connection. Runs on NimBLE's host task.
  * @param event What happened.
  * @param arg   Unused.
@@ -4158,6 +4346,7 @@ static int ble_gap_event(struct ble_gap_event *event, void *arg)
                 if ( !encrypted )
                 {
                     s_ble.secure = false;
+                    s_ble.away   = false;
                 }
 #if CONFIG_KODEOS_BLE_CONSOLE
                 kdrv_ble_app_link_reset();
@@ -4169,45 +4358,14 @@ static int ble_gap_event(struct ble_gap_event *event, void *arg)
                 kdrv_ble_hid_kick();
 #endif
                 ble_set_state(KDRV_BLE_CONNECTED);
-                /* What a central offers by default is 30 ms, and this link is
-                 * rationed by packets per connection event rather than by
-                 * air time - so a shorter interval SHOULD buy throughput on
-                 * a link rationed this way, for one call made once per
-                 * connect. On the console path it did not measurably; see
-                 * below. The call stays: it is still the correct thing to
-                 * ask for on a packet-rationed link, and costs nothing extra
-                 * to make once at connect time even where it does not move
-                 * the number.
-                 *
-                 * 12 units is 1.25 ms units, i.e. 15 ms, and 15 ms is the
-                 * floor: macOS silently refuses anything shorter and stays
-                 * where it was, so asking for less buys a negotiation and no
-                 * bandwidth.
-                 *
-                 * Measured 2026-08-28 on the console path, over a bonded
-                 * link with the security manager and AO_Log both live: the
-                 * mean is a few percent faster than baseline, but the spread
-                 * runs from 20 s to 38.7 s on a screenshot that took 32-33.5 s
-                 * before this call existed, and that slowest trial landed
-                 * slower than either baseline run - so this is not a
-                 * guaranteed per-run improvement, it is a mean that moved
-                 * inside its own noise. Two changes tried alongside
-                 * this one, a larger preferred MTU and a matching notify
-                 * chunk size, made that transfer fail outright three trials
-                 * in four - a security-manager timeout on this already
-                 * bonded peer, the link stalling mid-transfer rather than
-                 * finishing slow - and are not in this file; see the commit
-                 * history for why. That timeout is most likely the security
-                 * request below asked of a link the bonded central had
-                 * encrypted already, a request the board does not make
-                 * (ble_link_encrypted()). */
-                if ( ble_conn_ask(event->connect.conn_handle, false) != 0 )
+#if CONFIG_KODEOS_BLE_CONSOLE_PAIRING
+                if ( encrypted )
                 {
-                    /* Not fatal, and not worth a warning either: a central
-                     * that declines simply keeps its own interval, which is
-                     * what happened before this call existed. */
-                    KLOG_D(TAG, "the central kept its own interval");
+                    ble_conn_ask_once(event->connect.conn_handle);
                 }
+#else
+                ble_conn_ask_once(event->connect.conn_handle);
+#endif
 #if CONFIG_KODEOS_BLE_CONSOLE_PAIRING
                 /* Ask for security now rather than letting the first
                  * protected access provoke it, and the reason is not
@@ -4250,6 +4408,7 @@ static int ble_gap_event(struct ble_gap_event *event, void *arg)
                                 event->disconnect.reason);
 #endif
             s_ble.conn       = BLE_HS_CONN_HANDLE_NONE;
+            s_ble.asked      = false;
 #if CONFIG_KODEOS_BLE_PAIRING_PASSKEY
             /* Still in flight means the peer left with a code on the glass:
              * nobody here ended this, so the card has to say the device went
@@ -4395,6 +4554,7 @@ static int ble_gap_event(struct ble_gap_event *event, void *arg)
             else if ( 0 == event->enc_change.status )
             {
                 KLOG_N(TAG, "bonded");
+                ble_conn_ask_once(event->enc_change.conn_handle);
                 hid_host_check(event->enc_change.conn_handle);
             }
             else
@@ -5021,7 +5181,14 @@ kode_status_t kdrv_ble_unpair(void)
     (void)memset(&s_hid_hosts, 0, sizeof(s_hid_hosts));
     kdrv_ble_hid_hosts_store(&s_hid_hosts);
 #endif
-    return (ble_store_clear() == 0) ? KODE_OK : KODE_ERROR;
+    if ( ble_store_clear() != 0 )
+    {
+        return KODE_ERROR;
+    }
+    /* Every phone that was bonded keeps its half: under a new address it
+     * meets a stranger and pairs from zero. */
+    ble_own_renew();
+    return KODE_OK;
 }
 
 /**
@@ -5103,6 +5270,11 @@ const char *kdrv_ble_name(void)
 bool kdrv_ble_link_secure(void)
 {
     return s_ble.secure;
+}
+
+bool kdrv_ble_link_turned_away(void)
+{
+    return s_ble.away;
 }
 
 void kdrv_ble_adv_plan(uint16_t itvl, uint32_t ms, bool hidden, bool pulsed)

@@ -23,7 +23,9 @@
 #endif
 
 #define TAG        "kaos.log"
+#if !defined(CONFIG_KHAL_CONSOLE_APP_PORT)
 #define PROMPT     "kode> "
+#endif
 /* Carriage return + erase to end of line: wipes whatever the prompt had on
  * screen so a log line starts in column zero. */
 #define ERASE_LINE "\r\033[K"
@@ -82,17 +84,35 @@ uint32_t console_rx_dropped(void)
     return s_rx_dropped;
 }
 
-/* The reader task's retry on an empty pool: 200 tries of 1 ms. Bounded so a
- * pool that stays empty gives the byte up rather than blocking the reader,
- * the wire's only consumer. */
+/* The reader task's retry on a full pool or queue: 1 ms a try, for as long as
+ * one chunk written to the cable can hold AO_Log (KHAL_CONSOLE_TX_HOLD_MS). A
+ * host that stops reading its output holds AO_Log that long, and the cable
+ * makes the host wait meanwhile, so its input slows down instead of losing a
+ * byte. Still bounded, so a pool that stays empty gives the byte up rather
+ * than blocking the reader for good. */
 #define KODE_CONSOLE_RX_RETRY_MS     1U
-#define KODE_CONSOLE_RX_RETRY_TRIES  200U
+#define KODE_CONSOLE_RX_RETRY_TRIES  (KHAL_CONSOLE_TX_HOLD_MS / KODE_CONSOLE_RX_RETRY_MS)
 
 /* The room a byte and a line leave in AO_Log's queue: the pools alone do not
  * bound it, and a post with no margin asserts. A line leaves more than a
  * byte, so diagnostics never starve the console's input. */
 #define LOG_BYTE_MARGIN  8U   /**< Slots a console byte leaves free in AO_Log's queue. */
 #define LOG_LINE_MARGIN  16U  /**< Slots a log line leaves free in AO_Log's queue.     */
+
+/* Bytes past ASCII are UTF-8 to the line editor, taken inside a quoted value
+ * alone: the grammar has no other place for them. */
+#define LOG_UTF8_MIN        0x80U  /**< The first byte that is not ASCII.             */
+#define LOG_UTF8_CONT_MASK  0xC0U  /**< The bits that tell a continuation byte.       */
+#define LOG_UTF8_CONT       0x80U  /**< Those bits in a continuation byte.            */
+
+/** @brief Where the line editor stands in the grammar, as console_token() reads it. */
+typedef enum {
+    LOG_LQ_KEY,    /**< A token's key, or between tokens.       */
+    LOG_LQ_EQ,     /**< Right after a token's first `=`.        */
+    LOG_LQ_VALUE,  /**< A bare value, or past a closing quote.  */
+    LOG_LQ_QUOTE,  /**< Inside a quoted value.                  */
+    LOG_LQ_ESC     /**< Right after a `\\` inside a quoted value. */
+} log_lq_t;
 
 /* How much backlog counts as "wait". A quarter of the driver's ring: enough
  * that the drain always has work in hand, little enough that a slice does not
@@ -239,9 +259,10 @@ static void log_sink(const char *line, size_t len, uint8_t src)
  *        blocking.
  *
  * Runs on the reader task, which may block. A burst wider than the small pool
- * can find it empty, so a failed allocation is retried for a bounded time
- * before the byte is given up and counted; hanging here would stop reading
- * the wire at all.
+ * can find it empty, and a write to the cable can hold AO_Log while its queue
+ * fills, so a failed allocation or post is retried for a bounded time before
+ * the byte is given up and counted; hanging here would stop the reader for
+ * good.
  */
 static void log_on_byte(uint8_t byte)
 {
@@ -516,16 +537,25 @@ static void log_on_ble_raw(const uint8_t *data, uint16_t len)
 /**
  * @brief Write the prompt and, after it, whatever of the line has been typed.
  *
+ * With the app's console port (CONFIG_KHAL_CONSOLE_APP_PORT) it writes
+ * nothing: the console reads nothing from that cable, and a write reaches it
+ * whatever other port it also reaches. With no prompt drawn, prompt_erase()
+ * wipes nothing either. Bluetooth never gets a prompt.
+ *
  * @param me The AO.
  */
 static void prompt_draw(Log * const me)
 {
+#if defined(CONFIG_KHAL_CONSOLE_APP_PORT)
+    (void)me;
+#else
     khal_console_write(PROMPT, sizeof(PROMPT) - 1U);
     if ( 0U < me->len )
     {
         khal_console_write(me->line, me->len);
     }
     me->prompt_drawn = true;
+#endif
 }
 
 /**
@@ -891,6 +921,77 @@ static QState Log_initial(Log * const me, void const * const par)
     return Q_TRAN(&Log_active);
 }
 
+/**
+ * @brief Whether the next byte of a line falls inside a quoted value.
+ *
+ * A value opens a quote right after its token's first `=` and nowhere else,
+ * and a `\` inside one takes the byte after it, as console_token() reads.
+ *
+ * @param line The line typed so far.
+ * @param len  Its bytes.
+ * @return true inside an open quote.
+ */
+static bool line_in_quote(const char *line, size_t len)
+{
+    log_lq_t st = LOG_LQ_KEY;
+
+    for ( size_t i = 0U; len > i; ++i )
+    {
+        char const ch = line[i];
+
+        switch ( st )
+        {
+            case LOG_LQ_KEY:
+                if ( '=' == ch )
+                {
+                    st = LOG_LQ_EQ;
+                }
+                break;
+            case LOG_LQ_EQ:
+                if ( '"' == ch )
+                {
+                    st = LOG_LQ_QUOTE;
+                }
+                else if ( ' ' == ch )
+                {
+                    st = LOG_LQ_KEY;
+                }
+                else
+                {
+                    st = LOG_LQ_VALUE;
+                }
+                break;
+            case LOG_LQ_QUOTE:
+                if ( '\\' == ch )
+                {
+                    st = LOG_LQ_ESC;
+                }
+                else if ( '"' == ch )
+                {
+                    st = LOG_LQ_VALUE;
+                }
+                else
+                {
+                    /* the quoted value goes on */
+                }
+                break;
+            case LOG_LQ_ESC:
+                st = LOG_LQ_QUOTE;
+                break;
+            case LOG_LQ_VALUE:
+                if ( ' ' == ch )
+                {
+                    st = LOG_LQ_KEY;
+                }
+                break;
+            default:
+                st = LOG_LQ_KEY;
+                break;
+        }
+    }
+    return (LOG_LQ_QUOTE == st) || (LOG_LQ_ESC == st);
+}
+
 /** Handle one input byte: echo, edit, and put finished lines on the bus. */
 static void handle_byte(Log * const me, uint8_t c)
 {
@@ -903,7 +1004,7 @@ static void handle_byte(Log * const me, uint8_t c)
             /* A line cut in half must not run: refuse it. kode_log_reply(), not
              * khal_console_write(), so the reply keeps its place behind the
              * replies already queued. */
-            kode_log_reply(">err code=3 msg=line_too_long");
+            kode_log_reply(KODE_LOG_REPLY_LINE_TOO_LONG);
             me->overflow = false;
             me->len      = 0U;
         }
@@ -938,14 +1039,23 @@ static void handle_byte(Log * const me, uint8_t c)
     {   /* DEL / backspace */
         if ( 0U < me->len )
         {
-            --me->len;
+            /* One character: a UTF-8 one goes with its continuation bytes. */
+            size_t n = me->len - 1U;
+            while ( (0U < n)
+                    && (LOG_UTF8_CONT == ((uint8_t)me->line[n] & LOG_UTF8_CONT_MASK))
+                    && (LOG_UTF8_MIN <= (uint8_t)me->line[n - 1U]) )
+            {
+                --n;
+            }
+            me->len = n;
             khal_console_write("\b \b", 3);
         }
         /* Deleting brings the line back under the limit, so somebody who
          * overshot, backed up and retyped is not refused a line that fits. */
         me->overflow = false;
     }
-    else if ( (0x20U <= c) && (0x7fU > c) )
+    else if ( ((0x20U <= c) && (0x7fU > c))
+              || ((LOG_UTF8_MIN <= c) && line_in_quote(me->line, me->len)) )
     {
         if ( (sizeof(me->line) - 1U) > me->len )
         {
@@ -967,7 +1077,7 @@ static void handle_byte(Log * const me, uint8_t c)
     }
     else
     {
-        /* a control byte nobody asked about */
+        /* a control byte nobody asked about, or past ASCII outside a quote */
     }
 }
 

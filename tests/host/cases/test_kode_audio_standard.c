@@ -11,6 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "unity.h"
 
 #include "freertos/FreeRTOS.h"
@@ -64,6 +67,10 @@
 #define TEST_SHORT_TONE_MS 100U        /**< A tone of one chunk, ms.                                   */
 #define TEST_LONG_TONE_MS 1000U        /**< A tone a stop can end, ms.                                 */
 #define TEST_TONES 3U                  /**< Tones a loop plays back to back.                           */
+#define TEST_CYCLE_MS 500U             /**< A tone whose cycles a case counts, ms.                     */
+#define TEST_MS_PER_S 1000U            /**< Milliseconds in a second.                                  */
+#define TEST_CYCLE_SLACK 1U            /**< Cycles a count may miss at the ends of a tone: 2 Hz at 500 ms. */
+#define TEST_PEAK_SLACK 1              /**< LSB a tone's peak may round by.                            */
 #define TEST_LIST_BYTES 7U             /**< Payload of the LIST chunk, pad byte not counted.           */
 #define TEST_BIG_LIST_BYTES 40000U     /**< Bytes of a LIST chunk longer than the first read window.   */
 #define TEST_MEET_TICKS 5U             /**< Ticks the writer waits for the player to meet its lock.    */
@@ -72,31 +79,31 @@
 #define TEST_CHUNK_HEADER 8U           /**< Bytes of a chunk's header.                                 */
 #define TEST_FMT_BODY 16U              /**< Bytes of the format chunk's body.                          */
 #define TEST_SEED_REC 9001U            /**< Pattern seed of the recording AO_Audio brings back.        */
-#define TEST_REC_FILE_BYTES 4096U      /**< Bytes of the largest file the recording stand-in writes.   */
 #define TEST_FRAMES_PER_MS 48U         /**< Frames in a millisecond.                                   */
 #define TEST_FRAME_BYTES 2U            /**< Bytes of a frame.                                          */
 #define TEST_BYTE_BITS 8U              /**< Bits of a byte.                                            */
 #define TEST_BYTE_MASK 0xFFU           /**< A byte's mask.                                             */
 #define TEST_HIGH_PRIO 20U             /**< A priority above every background task.                    */
 #define TEST_BUSY_NAPS 3U              /**< Naps a recorder sleeps while the codec is held.            */
-#define TEST_STOP_TRIES 4U             /**< Stops a halt posts at most: the layer's own.               */
 #define TEST_STOP_LOOP 64U             /**< Stops a caller looping on record_stop makes.               */
 #define TEST_SET_LOOP 64U              /**< Sets a caller looping on a setting makes.                  */
 #define TEST_HOLD_MAX 256U             /**< Most pool blocks the dry-pool case holds.                  */
+#define TEST_DRY_FROM 2U               /**< The read of a recording a case takes the event blocks at.  */
+#define TEST_DRY_AGAIN 3U              /**< The read another stop comes at, between the two.           */
+#define TEST_DRY_READS 4U              /**< The read it gives them back at.                            */
 #define TEST_REC_MS 20U                /**< A short recording, ms.                                     */
 #define TEST_REC_TINY_MS 10U           /**< A shorter one.                                             */
-#define TEST_REC_MID_MS 50U            /**< A recording that a new one cuts short, ms.                 */
 #define TEST_REC_LONG_MS 100U          /**< A recording that does not end by itself in a case, ms.     */
 #define TEST_REC_FULL_MS 500U          /**< A recording a case lets run to its end, ms.                */
 #define TEST_ELAPSED_MS 30U            /**< Time a recording has run when its status is read, ms.      */
 #define TEST_PAST_END_MS 5000U         /**< Time well past a recording's end, ms.                      */
 #define TEST_PARTIAL_FRAMES 1000U      /**< Frames a stopped recording holds.                          */
 #define TEST_SHORT_FRAMES 240U         /**< Frames a short second recording brings.                    */
-#define TEST_MID_FRAMES 480U           /**< Frames the recording that replaces a running one brings.   */
 #define TEST_SAMPLES_FRAMES 960U       /**< Frames of the caller's own buffer in the samples cases.    */
 #define TEST_SAMPLES_SENTINEL ((int16_t)-1) /**< What a frame the recording never wrote still holds.   */
+#define TEST_DATA_SIZE_OFF 40U         /**< Where a WAV header says how many bytes of samples follow.  */
+#define TEST_RELEASE_MS 300U           /**< How long a helper leaves a parked player, ms.              */
 #define TEST_SAMPLES_ROOM 240U         /**< Room in a buffer smaller than the time asked.              */
-#define TEST_VOLUME "/storage/"        /**< The volume path every file of a case starts with.          */
 
 /* Stand-ins only record: an assertion in the player's task would end the wrong thread. */
 /** @brief What the settle hook has seen and been told to do. */
@@ -107,19 +114,30 @@ static kode_status_t s_write_rc;              /**< What a stream write answers. 
 static uint32_t    s_opens;                   /**< Stream opens answered.                      */
 static uint32_t    s_closes;                  /**< Stream closes answered.                     */
 static kdrv_es8311_info_t s_info;             /**< What the codec says it is set to.           */
-static bool        s_rec_hold;                /**< A recording stays open until the gate opens. */
-static uint32_t    s_rec_give;                /**< Frames a recording brings back at most.      */
-static kode_status_t s_rec_rc;                /**< What a recording answers.                   */
-static uint32_t    s_recs;                    /**< Recording requests seen.                    */
-static uint32_t    s_rec_asked;               /**< Frames the last one asked for.              */
-static uint32_t    s_rec_stops;               /**< Stop requests seen.                         */
-static uint32_t    s_rec_files;               /**< File recordings seen.                       */
-static uint32_t    s_rec_file_ms;             /**< Length the last one asked for.              */
-static char        s_rec_file_path[KODE_PATH_MAX]; /**< Path the last one asked for.           */
-static uint8_t     s_rec_body[TEST_REC_FILE_BYTES]; /**< The file the stand-in makes.          */
-
 static uint32_t    s_stream_now;              /**< The driver's number of its open stream; 0: none. */
 static uint32_t    s_stream_serial;           /**< The number of the stream it opened last.    */
+static kode_status_t s_mic_open_rc;           /**< What the reader's open answers.             */
+static uint32_t    s_mic_now;                 /**< The number of the recording that runs; 0: none. */
+static uint32_t    s_mic_serial;              /**< The number of the recording opened last.    */
+static uint32_t    s_mic_opens;               /**< Readers opened.                             */
+static uint32_t    s_mic_closes;              /**< Reader closes answered.                     */
+static bool        s_mic_dry;                 /**< A close finds no event to ask with.         */
+static bool        s_stop_ok;                 /**< What a stop made from a hook returned.       */
+static uint32_t    s_mic_give;                /**< Frames a recording brings in all.           */
+static uint32_t    s_mic_held;                /**< Frames not read yet when it is closed.      */
+static uint32_t    s_mic_left;                /**< Frames it still brings: no limit until its close. */
+static uint32_t    s_mic_steal_at;            /**< The read that finds another recording opened; 0: none. */
+static uint32_t    s_mic_pos;                 /**< Frames this recording has brought.          */
+static uint32_t    s_mic_reads;               /**< Reads of this recording.                    */
+static uint32_t    s_mic_most;                /**< The most frames one read asked for.         */
+static uint32_t    s_mic_ms;                  /**< The wait the last read was given.           */
+static kode_status_t s_mic_end_rc;            /**< What a read with nothing left to bring says. */
+static uint32_t    s_mic_park_at;             /**< The read the recorder parks in; 0: none.    */
+static void      (*s_mic_hook)(void);         /**< Run inside each read, before its frames; NULL: nothing. */
+static void      (*s_mic_shut_hook)(void);    /**< Run as the microphone is closed; NULL: nothing. */
+static void      (*s_mic_open_hook)(void);    /**< Run as the microphone opens, before its answer; NULL: nothing. */
+static void      (*s_store_hook)(void);       /**< Run before storage answers a request; NULL: nothing. */
+static uint32_t    s_store_waits;             /**< Requests storage has been handed.           */
 static uint32_t    s_take_max;                /**< Frames one stream write takes at most.      */
 static uint32_t    s_last_ms;                 /**< The wait the last stream write was given.   */
 static uint8_t     s_last_channels;           /**< The channels the last stream write named.   */
@@ -290,56 +308,30 @@ static void setting_apply(uint16_t field, int32_t value)
     }
 }
 
-/** @brief AO_Audio recording: wait if told to, then bring back the pattern. */
-static void rec_answer(const AudioBufEvt *q)
+/** @brief AO_Audio opening the reader: the driver numbers its recording. */
+static void mic_open_answer(const AudioBufEvt *q)
 {
-    uint32_t n = q->frames;
+    s_mic_opens++;
+    if ( NULL != s_mic_open_hook )
+    {
+        void (* const hook)(void) = s_mic_open_hook;
 
-    s_recs++;
-    s_rec_asked = q->frames;
-    if ( s_rec_hold )
-    {
-        atomic_store(&s_is_parked, true);
-        (void)xSemaphoreGive(s_parked);
-        (void)xSemaphoreTake(s_gate, pdMS_TO_TICKS(TEST_WAIT_MS));
-        atomic_store(&s_is_parked, false);
+        s_mic_open_hook = NULL;
+        hook();
     }
-    if ( n > s_rec_give )
+    if ( KODE_OK == s_mic_open_rc )
     {
-        n = s_rec_give;
-    }
-    for ( uint32_t f = 0U; f < n; f++ )
-    {
-        q->buf[f] = smp(TEST_SEED_REC, f);
-    }
-    *q->got = n;
-    *q->rc  = (uint32_t)s_rec_rc;
-    *q->ack = q->gen;
-    khal_sem_signal(q->done);
-}
-
-/** @brief AO_Audio recording to a file: put a WAV of the pattern on the volume. */
-static void rec_file_answer(const AudioFileReqEvt *q)
-{
-    const uint32_t frames = q->ms * TEST_FRAMES_PER_MS;
-    const uint32_t bytes  = KWAV_HEADER_BYTES + (frames * TEST_FRAME_BYTES);
-
-    s_rec_files++;
-    s_rec_file_ms = q->ms;
-    (void)snprintf(s_rec_file_path, sizeof(s_rec_file_path), "%s", q->path);
-    if ( (TEST_REC_FILE_BYTES >= bytes) && (KODE_OK == s_rec_rc) )
-    {
-        (void)kwav_build(frames, s_rec_body, sizeof(s_rec_body));
-        for ( uint32_t f = 0U; f < frames; f++ )
+        s_mic_serial++;
+        s_mic_now   = s_mic_serial;
+        s_mic_pos   = 0U;
+        s_mic_reads = 0U;
+        s_mic_left  = UINT32_MAX;
+        if ( NULL != q->got )
         {
-            put_le(&s_rec_body[KWAV_HEADER_BYTES + (f * TEST_FRAME_BYTES)], (uint16_t)smp(TEST_SEED_REC, f), TEST_FRAME_BYTES);
+            *q->got = s_mic_serial;
         }
-        fake_media_put_fs_path(&q->path[strlen(TEST_VOLUME)], s_rec_body, bytes);
     }
-    *q->bytes = bytes;
-    *q->rc    = (uint32_t)s_rec_rc;
-    *q->ack   = q->gen;
-    khal_sem_signal(q->done);
+    buf_answer(q, s_mic_open_rc);
 }
 
 /** @brief AO_Audio, by hand: everything queued is answered. */
@@ -368,6 +360,35 @@ static void audio_answer(void)
             /* cppcheck-suppress misra-c2012-11.3 ; the signal says which event this is */
             buf_answer((const AudioBufEvt *)e, KODE_OK);
             break;
+        case AUDIO_MIC_OPEN_REQ_SIG:
+            /* cppcheck-suppress misra-c2012-11.3 ; the signal says which event this is */
+            mic_open_answer((const AudioBufEvt *)e);
+            break;
+        case AUDIO_MIC_CLOSE_REQ_SIG: {
+            kode_status_t rc = KODE_OK;
+
+            if ( s_mic_dry )
+            {
+                rc = KODE_NO_RESOURCES;   /* it was never asked */
+            }
+            else
+            {
+                if ( 0U == s_mic_now )
+                {
+                    rc = KODE_DENIED;   /* it had ended by itself */
+                }
+                s_mic_closes++;
+                s_mic_now  = 0U;
+                s_mic_left = s_mic_held;
+                if ( NULL != s_mic_shut_hook )
+                {
+                    s_mic_shut_hook();
+                }
+            }
+            /* cppcheck-suppress misra-c2012-11.3 ; the signal says which event this is */
+            buf_answer((const AudioBufEvt *)e, rc);
+            break;
+        }
         case AUDIO_SETTING_REQ_SIG: {
             /* cppcheck-suppress misra-c2012-11.3 ; the signal says which event this is */
             const uint16_t field = ((const AudioSettingReqEvt *)e)->field;
@@ -375,18 +396,6 @@ static void audio_answer(void)
             setting_apply(field, audio_setting_take(field));
             break;
         }
-        case AUDIO_REC_REQ_SIG:
-            /* cppcheck-suppress misra-c2012-11.3 ; the signal says which event this is */
-            rec_answer((const AudioBufEvt *)e);
-            break;
-        case AUDIO_REC_STOP_REQ_SIG:
-            s_rec_stops++;
-            audio_rec_stop_take();
-            break;
-        case AUDIO_REC_FILE_REQ_SIG:
-            /* cppcheck-suppress misra-c2012-11.3 ; the signal says which event this is */
-            rec_file_answer((const AudioFileReqEvt *)e);
-            break;
         case AUDIO_INFO_REQ_SIG: {
             /* cppcheck-suppress misra-c2012-11.3 ; the signal says which event this is */
             const AudioInfoReqEvt *const q = (const AudioInfoReqEvt *)e;
@@ -431,6 +440,14 @@ static void settle(void)
     {
         gate_open();
         vTaskDelay(TEST_MEET_TICKS);
+    }
+    if ( (NULL != AO_Storage->eQueue) && (0U < uxQueueMessagesWaiting(AO_Storage->eQueue)) )
+    {
+        s_store_waits++;
+        if ( NULL != s_store_hook )
+        {
+            s_store_hook();
+        }
     }
     storage_settle();
     audio_answer();
@@ -488,6 +505,94 @@ static kode_status_t on_stream_write(uint32_t id, const int16_t *frames, size_t 
     return s_write_rc;
 }
 
+/** @brief Whether a recording runs, as the stand-in's opens and closes left it. */
+static bool on_mic_on(uint32_t id, int ncalls)
+{
+    (void)ncalls;
+    return (0U != id) && (s_mic_now == id);
+}
+
+/** @brief Which recording was opened last, as the stand-in's opens left it. */
+static uint32_t on_mic_id(int ncalls)
+{
+    (void)ncalls;
+    return s_mic_serial;
+}
+
+/** @brief A read of the reader: the next frames of the pattern, and then s_mic_end_rc; a closed one hands out what it
+ *         held and is then denied. */
+static kode_status_t on_mic_read(uint32_t id, int16_t *frames, size_t n, uint32_t ms, size_t *got,
+                                 int calls)
+{
+    uint32_t      give = 0U;
+    kode_status_t rc   = KODE_OK;
+
+    (void)calls;
+    s_mic_reads++;
+    s_mic_ms = ms;
+    if ( s_mic_most < (uint32_t)n )
+    {
+        s_mic_most = (uint32_t)n;
+    }
+    if ( NULL != s_mic_hook )
+    {
+        s_mic_hook();
+    }
+    if ( (0U != s_mic_park_at) && (s_mic_reads == s_mic_park_at) )
+    {
+        atomic_store(&s_is_parked, true);
+        (void)xSemaphoreGive(s_parked);
+        (void)xSemaphoreTake(s_gate, pdMS_TO_TICKS(TEST_WAIT_MS));
+        atomic_store(&s_is_parked, false);
+    }
+    if ( (0U != s_mic_steal_at) && (s_mic_reads == s_mic_steal_at) )
+    {
+        /* This one ended by itself, and an Active Object opened the next before the read. */
+        s_mic_steal_at = 0U;
+        s_mic_serial++;
+        s_mic_now = s_mic_serial;
+    }
+    if ( (0U == id) || (id != s_mic_serial) )
+    {
+        rc = KODE_ERROR;   /* another recording has been opened since */
+    }
+    else
+    {
+        give = s_mic_give - s_mic_pos;
+        if ( give > s_mic_left )
+        {
+            give = s_mic_left;
+        }
+        if ( give > (uint32_t)n )
+        {
+            give = (uint32_t)n;
+        }
+        for ( uint32_t f = 0U; f < give; f++ )
+        {
+            frames[f] = smp(TEST_SEED_REC, s_mic_pos + f);
+        }
+        s_mic_pos += give;
+        if ( UINT32_MAX != s_mic_left )
+        {
+            s_mic_left -= give;
+        }
+        if ( (give < (uint32_t)n) && (UINT32_MAX != s_mic_left) )
+        {
+            rc = KODE_DENIED;   /* closed */
+        }
+        else if ( give < (uint32_t)n )
+        {
+            rc = s_mic_end_rc;
+        }
+        else
+        {
+            /* All of them. */
+        }
+    }
+    *got = give;
+    return rc;
+}
+
 /** @brief Let a parked player go. */
 static void gate_open(void)
 {
@@ -525,8 +630,8 @@ static bool wait_parked(void)
 /** @brief Let any player of an earlier case end. */
 static void player_end(void)
 {
-    s_park_at  = 0U;
-    s_rec_hold = false;
+    s_park_at     = 0U;
+    s_mic_park_at = 0U;
     gate_open();
     fake_time_delay_hook(&yield_release);
     (void)kode_audio_play_stop();
@@ -552,6 +657,9 @@ static void audio_fresh(void)
     Mockkdrv_es8311_Init();
     kdrv_es8311_stream_write_StubWithCallback(&on_stream_write);
     kdrv_es8311_stream_id_StubWithCallback(&on_stream_id);
+    kdrv_es8311_mic_on_StubWithCallback(&on_mic_on);
+    kdrv_es8311_mic_read_StubWithCallback(&on_mic_read);
+    kdrv_es8311_mic_id_StubWithCallback(&on_mic_id);
     (void)kdrv_storage_close();
     qf_support_init();
     (void)ao_spy();
@@ -584,6 +692,23 @@ static void audio_fresh(void)
     s_open_rc      = KODE_OK;
     s_write_rc     = KODE_OK;
     s_stream_now   = 0U;
+    s_mic_open_rc  = KODE_OK;
+    s_mic_now      = 0U;
+    s_mic_opens    = 0U;
+    s_mic_closes   = 0U;
+    s_mic_give     = UINT32_MAX;
+    s_mic_held     = 0U;
+    s_mic_left     = UINT32_MAX;
+    s_mic_steal_at = 0U;
+    s_mic_open_hook = NULL;
+    s_mic_dry      = false;
+    s_mic_pos      = 0U;
+    s_mic_reads    = 0U;
+    s_mic_most     = 0U;
+    s_mic_ms       = 0U;
+    s_mic_end_rc   = KODE_DENIED;
+    s_mic_park_at  = 0U;
+    s_mic_hook     = NULL;
     s_take_max     = UINT32_MAX;
     s_last_ms      = 0U;
     s_last_channels = 0U;
@@ -594,15 +719,9 @@ static void audio_fresh(void)
     s_cap_n        = 0U;
     s_writes       = 0U;
     s_park_at      = 0U;
-    s_rec_hold     = false;
-    s_rec_give     = UINT32_MAX;
-    s_rec_rc       = KODE_OK;
-    s_recs         = 0U;
-    s_rec_asked    = 0U;
-    s_rec_stops    = 0U;
-    s_rec_files    = 0U;
-    s_rec_file_ms  = 0U;
-    s_rec_file_path[0] = '\0';
+    s_mic_shut_hook = NULL;
+    s_store_hook   = NULL;
+    s_store_waits  = 0U;
     (void)memset(&s_info, 0, sizeof(s_info));
     s_info.present = true;
     s_info.rate    = KWAV_RATE_HZ;
@@ -1047,7 +1166,7 @@ static bool cap_is_tone(uint32_t at, uint16_t hz, uint32_t from, uint32_t n)
         {
             m = TEST_CHUNK_FRAMES;
         }
-        same = (ktone_fill(ktone_bin_nearest(hz), from + i, TEST_TONE_AMP_Q15, want, m) == KODE_OK)
+        same = (ktone_fill_hz(hz, from + i, TEST_TONE_AMP_Q15, want, m) == KODE_OK)
                && (memcmp(&s_cap[at + i], want, m * sizeof(int16_t)) == 0);
     }
     return same;
@@ -1093,6 +1212,56 @@ TEST_CASE("the longest tone and the edges of the range are accepted", "[kode_aud
     s_cap_off = true;
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_tone(TEST_TONE_HZ, KODE_AUDIO_TONE_MAX_MS), kode_error());
     TEST_ASSERT_EQUAL_UINT32(KODE_AUDIO_TONE_MAX_MS * TEST_FRAMES_PER_MS, s_seen);
+    audio_done();
+}
+
+/** @brief Upward zero crossings in the capture from @p at, @p n frames: the cycles of a tone. */
+static uint32_t cap_cycles(uint32_t at, uint32_t n)
+{
+    uint32_t up = 0U;
+
+    for ( uint32_t i = at + 1U; i < (at + n); ++i )
+    {
+        if ( (s_cap[i - 1U] < 0) && (s_cap[i] >= 0) )
+        {
+            up++;
+        }
+    }
+    return up;
+}
+
+/** @brief The largest sample in the capture from @p at, @p n frames. */
+static int16_t cap_peak(uint32_t at, uint32_t n)
+{
+    int16_t peak = 0;
+
+    for ( uint32_t i = at; i < (at + n); ++i )
+    {
+        if ( s_cap[i] > peak )
+        {
+            peak = s_cap[i];
+        }
+    }
+    return peak;
+}
+
+TEST_CASE("a tone plays the frequency asked for, at the layer's peak and length", "[kode_audio_standard]")
+{
+    /* 440 Hz is under the detector's lowest bin and 3400 Hz over its highest:
+     * a tone snapped to a bin reads 1020 and 1957 Hz here. */
+    static const uint16_t hz[] = { 440U, 1000U, KODE_AUDIO_TONE_HZ_MAX };
+    const uint32_t frames = TEST_CYCLE_MS * TEST_FRAMES_PER_MS;
+
+    audio_fresh();
+    for ( uint32_t i = 0U; i < (uint32_t)(sizeof(hz) / sizeof(hz[0])); ++i )
+    {
+        s_cap_n = 0U;
+        TEST_ASSERT_TRUE_MESSAGE(kode_audio_tone(hz[i], TEST_CYCLE_MS), kode_error());
+        TEST_ASSERT_EQUAL_UINT32(frames, s_cap_n);
+        TEST_ASSERT_UINT32_WITHIN_MESSAGE(TEST_CYCLE_SLACK, ((uint32_t)hz[i] * TEST_CYCLE_MS) / TEST_MS_PER_S,
+                                          cap_cycles(0U, frames), "the tone has the frequency asked for");
+        TEST_ASSERT_INT_WITHIN(TEST_PEAK_SLACK, TEST_TONE_AMP_Q15, cap_peak(0U, frames));
+    }
     audio_done();
 }
 
@@ -1261,6 +1430,18 @@ TEST_CASE("a setting is named in any case", "[kode_audio_standard]")
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_set("MIC_GAIN", 6U), kode_error());
     TEST_ASSERT_EQUAL_UINT32(12U, kode_audio_get("VOLUME"));
     TEST_ASSERT_EQUAL_UINT32(6U, kode_audio_get("Mic_Gain"));
+    audio_done();
+}
+
+TEST_CASE("the setting constants name the settings as the words do", "[kode_audio_standard]")
+{
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_set(KODE_AUDIO_VOLUME, 12U), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_set(KODE_AUDIO_MIC_GAIN, 6U), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_set(KODE_AUDIO_MUTE, 0U), kode_error());
+    TEST_ASSERT_EQUAL_UINT32(12U, kode_audio_get(KODE_AUDIO_VOLUME));
+    TEST_ASSERT_EQUAL_UINT32(6U, kode_audio_get(KODE_AUDIO_MIC_GAIN));
+    TEST_ASSERT_EQUAL_UINT32(0U, kode_audio_get(KODE_AUDIO_MUTE));
     audio_done();
 }
 
@@ -1632,7 +1813,26 @@ TEST_CASE("a stop with the speaker held by another stream and nothing playing is
     audio_done();
 }
 
-/* ---- Recording ----------------------------------------------------------------------- */
+/* ---- Recording -----------------------------------------------------------------------
+ *
+ * Every recording reads the microphone a tenth of a second at a time. One into
+ * memory goes straight where it stays. One to the card is written a piece at a
+ * time with the file's header right after each, so what is on the card is
+ * always a whole WAV; the internal flash is written once the microphone is
+ * closed, since a flash write takes sound from a recording.
+ */
+
+#define TEST_REC_READ_MS     3000U    /**< The longest one read of a recording waits, ms.               */
+#define TEST_REC_CARD_MS     3000U    /**< A recording of two pieces on the card and the rest of one.   */
+#define TEST_PIECE_FRAMES    65514U   /**< Frames of a piece: with the header, four parts of 32768 B.   */
+#define TEST_PIECE_READS     14U      /**< Reads a piece takes.                                         */
+#define TEST_PIECE_REQS      5U       /**< Storage requests a piece takes: four parts and the header.   */
+#define TEST_PART_FRAMES     16384U   /**< Frames one part of the file holds.                           */
+#define TEST_FIRST_FRAMES    16362U   /**< Frames the first part holds, after the header.               */
+#define TEST_LONG_TAKE       70000U   /**< Frames a microphone that fails in the second piece brought.  */
+#define TEST_PATH_BYTES      512U     /**< Bytes of the longest path on the host's own disk.            */
+#define TEST_OLD_TEXT        "what was there"   /**< What a file held before a recording.               */
+#define TEST_LIMIT_TEXT      "record length is 1 to 7200000 ms"  /**< A length that is not one.         */
 
 /** @brief Wait, bounded, until the background recording has ended. */
 static void wait_rec_idle(void)
@@ -1670,20 +1870,149 @@ static void expect_recording_file(const char *path, uint32_t frames)
     const uint8_t *bytes = kode_file_read_bytes(path, &len);
 
     TEST_ASSERT_NOT_NULL_MESSAGE(bytes, kode_error());
+    TEST_ASSERT_EQUAL_UINT32(KWAV_HEADER_BYTES + (frames * TEST_FRAME_BYTES), len);
     TEST_ASSERT_TRUE_MESSAGE(wav_is_recording(bytes, len, frames), "the file is not the recording");
 }
 
-TEST_CASE("record_file asks for the file and the WAV it makes holds ms x 48 frames", "[kode_audio_standard]")
+/**
+ * @brief The frames of r.wav in @p dir, on the host's own disk.
+ * @return What its header says, when that is what it holds; 0: not there; UINT32_MAX: a header that is wrong.
+ */
+static uint32_t disk_frames(const char *dir)
+{
+    char        path[TEST_PATH_BYTES];
+    uint8_t     head[KWAV_HEADER_BYTES];
+    kwav_info_t info;
+    uint32_t    frames = 0U;
+    FILE       *f;
+
+    (void)snprintf(path, sizeof(path), "%s/r.wav", dir);
+    f = fopen(path, "rb");
+    if ( NULL != f )
+    {
+        const size_t got = fread(head, 1U, sizeof(head), f);
+        long         len = 0;
+
+        (void)fseek(f, 0L, SEEK_END);
+        len = ftell(f);
+        (void)fclose(f);
+        (void)memset(&info, 0, sizeof(info));
+        (void)kwav_parse(head, got, &info);
+        frames = info.frames;
+        if ( (KWAV_HEADER_BYTES != got)
+            || ((long)(KWAV_HEADER_BYTES + (frames * TEST_FRAME_BYTES)) != len) )
+        {
+            frames = UINT32_MAX;
+        }
+    }
+    return frames;
+}
+
+static const char *s_disk;                      /**< The directory the next hooks look into.          */
+static uint32_t    s_disk_last;                 /**< Frames the file held when it was last looked at. */
+static uint32_t    s_disk_steps;                /**< Times it was found to have grown.                */
+static uint32_t    s_disk_at_close;             /**< Frames it held when the microphone was closed.   */
+
+/** @brief In each read and at the close: look at the file, which is whole whenever it is there. */
+static void disk_look(void)
+{
+    const uint32_t now = disk_frames(s_disk);
+
+    if ( UINT32_MAX == now )
+    {
+        s_fault = "a file whose header is not what it holds";
+    }
+    if ( now != s_disk_last )
+    {
+        s_disk_steps++;
+        s_disk_last = now;
+    }
+}
+
+/** @brief At the microphone's close: keep what the file holds. */
+static void disk_at_close(void)
+{
+    disk_look();
+    s_disk_at_close = s_disk_last;
+}
+
+/** @brief Look at the file in @p dir in each read and at the close from here on. */
+static void disk_watch(const char *dir)
+{
+    s_disk          = dir;
+    s_disk_last     = 0U;
+    s_disk_steps    = 0U;
+    s_disk_at_close = UINT32_MAX;
+    s_mic_hook      = &disk_look;
+    s_mic_shut_hook = &disk_at_close;
+}
+
+TEST_CASE("record_file reads the microphone and the WAV it makes holds ms x 48 frames", "[kode_audio_standard]")
 {
     audio_fresh();
-    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_file("flash/r.wav", TEST_REC_MS), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_file("flash/r.wav", TEST_REC_FULL_MS), kode_error());
     TEST_ASSERT_EQUAL_STRING("", kode_error());
-    TEST_ASSERT_EQUAL_UINT32(1U, s_rec_files);
-    TEST_ASSERT_EQUAL_UINT32(TEST_REC_MS, s_rec_file_ms);
-    TEST_ASSERT_EQUAL_STRING("/storage/r.wav", s_rec_file_path);
-    TEST_ASSERT_EQUAL_UINT32(KWAV_HEADER_BYTES + (TEST_REC_MS * TEST_FRAMES_PER_MS * TEST_FRAME_BYTES),
-                             kode_file_status("flash/r.wav").size);
-    expect_recording_file("flash/r.wav", TEST_REC_MS * TEST_FRAMES_PER_MS);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_opens);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
+    TEST_ASSERT_EQUAL_UINT32(TEST_REC_FULL_MS * TEST_FRAMES_PER_MS, s_mic_pos);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(TEST_CHUNK_FRAMES, s_mic_most, "a stop is heard within a tenth of a second");
+    TEST_ASSERT_EQUAL_UINT32(TEST_REC_READ_MS, s_mic_ms);
+    expect_recording_file("flash/r.wav", TEST_REC_FULL_MS * TEST_FRAMES_PER_MS);
+    audio_done();
+}
+
+TEST_CASE("record_file on the flash writes nothing until the microphone is closed", "[kode_audio_standard]")
+{
+    audio_fresh();
+    disk_watch(fake_media_fs_dir());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_file("flash/r.wav", TEST_REC_CARD_MS), kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, s_disk_at_close);
+    expect_recording_file("flash/r.wav", TEST_REC_CARD_MS * TEST_FRAMES_PER_MS);
+    audio_done();
+}
+
+TEST_CASE("record_file on the card writes piece by piece, the header right after each, and the last once closed",
+          "[kode_audio_standard]")
+{
+    audio_fresh();
+    disk_watch(fake_media_sd_dir());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS), kode_error());
+    TEST_ASSERT_EQUAL_STRING("", kode_error());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2U, s_disk_steps, "two pieces while it recorded");
+    TEST_ASSERT_EQUAL_UINT32(2U * TEST_PIECE_FRAMES, s_disk_at_close);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
+    expect_recording_file("sd/r.wav", TEST_REC_CARD_MS * TEST_FRAMES_PER_MS);
+    audio_done();
+}
+
+TEST_CASE("record_file on the card keeps one piece in memory and gives it back", "[kode_audio_standard]")
+{
+    audio_fresh();
+    /* The first recording leaves what the layer keeps for good; the next ones leave nothing. */
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_file("sd/r.wav", TEST_REC_MS), kode_error());
+    fake_psram_reset();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS), kode_error());
+    TEST_ASSERT_EQUAL_UINT(1U, fake_psram_alloc_count());
+    TEST_ASSERT_EQUAL_UINT(1U, fake_psram_free_count());
+
+    /* A failure gives it back too. */
+    fake_psram_reset();
+    s_mic_open_rc = KODE_IO_ERROR;
+    TEST_ASSERT_FALSE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS));
+    TEST_ASSERT_EQUAL_UINT(1U, fake_psram_alloc_count());
+    TEST_ASSERT_EQUAL_UINT(1U, fake_psram_free_count());
+    audio_done();
+}
+
+TEST_CASE("record_file with no memory for the sound says so and opens nothing", "[kode_audio_standard]")
+{
+    audio_fresh();
+    (void)kode_audio_record_status();
+    fake_psram_refuse(1U);
+    TEST_ASSERT_FALSE(kode_audio_record_file("sd/r.wav", TEST_REC_MS));
+    TEST_ASSERT_EQUAL_STRING("out of memory", kode_error());
+    fake_psram_refuse(0U);
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_opens);
     audio_done();
 }
 
@@ -1692,15 +2021,16 @@ TEST_CASE("record_file refuses a length of 0 or over the limit naming it, and as
 {
     audio_fresh();
     TEST_ASSERT_FALSE(kode_audio_record_file("flash/r.wav", 0U));
-    TEST_ASSERT_EQUAL_STRING("record length is 1 to 30000 ms", kode_error());
+    TEST_ASSERT_EQUAL_STRING(TEST_LIMIT_TEXT, kode_error());
     TEST_ASSERT_FALSE(kode_audio_record_file("flash/r.wav", KODE_AUDIO_RECORD_MAX_MS + 1U));
-    TEST_ASSERT_EQUAL_STRING("record length is 1 to 30000 ms", kode_error());
-    TEST_ASSERT_EQUAL_UINT32(0U, s_rec_files);
+    TEST_ASSERT_EQUAL_STRING(TEST_LIMIT_TEXT, kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_opens);
     TEST_ASSERT_EQUAL_UINT32(0U, (uint32_t)uxQueueMessagesWaiting(AO_Audio->eQueue));
 
-    /* The limit itself is accepted. */
-    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_file("flash/r.wav", KODE_AUDIO_RECORD_MAX_MS), kode_error());
-    TEST_ASSERT_EQUAL_UINT32(KODE_AUDIO_RECORD_MAX_MS, s_rec_file_ms);
+    /* The limit itself is accepted; somebody ends this one early. */
+    s_mic_give = TEST_SHORT_FRAMES;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_file("sd/r.wav", KODE_AUDIO_RECORD_MAX_MS), kode_error());
+    expect_recording_file("sd/r.wav", TEST_SHORT_FRAMES);
     audio_done();
 }
 
@@ -1712,22 +2042,246 @@ TEST_CASE("record_file refuses a bad path with the file layer's words and asks f
     TEST_ASSERT_TRUE(strlen(kode_error()) > 0U);
     TEST_ASSERT_FALSE(kode_audio_record_file(NULL, TEST_REC_MS));
     TEST_ASSERT_TRUE(strlen(kode_error()) > 0U);
-    TEST_ASSERT_EQUAL_UINT32(0U, s_rec_files);
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_opens);
     audio_done();
 }
 
-TEST_CASE("record_file says why a medium or a codec refused it", "[kode_audio_standard]")
+TEST_CASE("record_file says why the volume refused the file, and the microphone is closed",
+          "[kode_audio_standard]")
 {
     audio_fresh();
-    s_rec_rc = KODE_IO_ERROR;
-    TEST_ASSERT_FALSE(kode_audio_record_file("flash/r.wav", TEST_REC_MS));
-    TEST_ASSERT_EQUAL_STRING("flash/r.wav: the volume refused the write", kode_error());
-    TEST_ASSERT_FALSE(kode_file_status("flash/r.wav").exists);
+    TEST_ASSERT_FALSE(kode_audio_record_file("sd/nodir/r.wav", TEST_REC_CARD_MS));
+    TEST_ASSERT_EQUAL_STRING("sd/nodir/r.wav: the folder above does not exist", kode_error());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(TEST_PIECE_FRAMES, s_mic_pos, "it ends with the first piece");
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
+    TEST_ASSERT_FALSE(kode_audio_record_file("flash/nodir/r.wav", TEST_REC_MS));
+    TEST_ASSERT_EQUAL_STRING("flash/nodir/r.wav: the folder above does not exist", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(2U, s_mic_closes);
+    audio_done();
+}
 
-    s_rec_rc       = KODE_OK;
+TEST_CASE("record_file says why the microphone would not open and leaves the file that was there",
+          "[kode_audio_standard]")
+{
+    audio_fresh();
+    fake_media_put_fs_path("r.wav", TEST_OLD_TEXT, sizeof(TEST_OLD_TEXT));
+    s_mic_open_rc = KODE_IO_ERROR;
+    TEST_ASSERT_FALSE(kode_audio_record_file("flash/r.wav", TEST_REC_MS));
+    TEST_ASSERT_EQUAL_STRING("the microphone failed", kode_error());
+    TEST_ASSERT_EQUAL_STRING(TEST_OLD_TEXT, kode_file_read("flash/r.wav"));
+
+    s_mic_open_rc  = KODE_OK;
     s_answer_audio = false;
     TEST_ASSERT_FALSE(kode_audio_record_file("flash/r.wav", TEST_REC_MS));
     TEST_ASSERT_EQUAL_STRING("the microphone did not answer", kode_error());
+    TEST_ASSERT_EQUAL_STRING(TEST_OLD_TEXT, kode_file_read("flash/r.wav"));
+    audio_done();
+}
+
+TEST_CASE("record_file that got no sound at all writes no file and says why", "[kode_audio_standard]")
+{
+    audio_fresh();
+    fake_media_put_fs_path("r.wav", TEST_OLD_TEXT, sizeof(TEST_OLD_TEXT));
+    s_mic_give   = 0U;
+    s_mic_end_rc = KODE_IO_ERROR;
+    TEST_ASSERT_FALSE(kode_audio_record_file("flash/r.wav", TEST_REC_MS));
+    TEST_ASSERT_EQUAL_STRING("the microphone failed", kode_error());
+    s_mic_end_rc = KODE_TIMEOUT;
+    TEST_ASSERT_FALSE(kode_audio_record_file("flash/r.wav", TEST_REC_MS));
+    TEST_ASSERT_EQUAL_STRING("the microphone did not answer", kode_error());
+    s_mic_end_rc = KODE_DENIED;
+    TEST_ASSERT_FALSE(kode_audio_record_file("flash/r.wav", TEST_REC_MS));
+    TEST_ASSERT_EQUAL_STRING("nothing was recorded", kode_error());
+    TEST_ASSERT_EQUAL_STRING(TEST_OLD_TEXT, kode_file_read("flash/r.wav"));
+    TEST_ASSERT_EQUAL_UINT32(3U, s_mic_closes);
+    audio_done();
+}
+
+TEST_CASE("record_file whose recording somebody else ends keeps it all and is true", "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_mic_give = TEST_LONG_TAKE;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS), kode_error());
+    expect_recording_file("sd/r.wav", TEST_LONG_TAKE);
+    audio_done();
+}
+
+TEST_CASE("record_file whose microphone fails midway keeps what it has, and says how much", "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_mic_give   = TEST_LONG_TAKE;
+    s_mic_end_rc = KODE_IO_ERROR;
+    TEST_ASSERT_FALSE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS));
+    TEST_ASSERT_EQUAL_STRING("sd/r.wav: 1458 of 3000 ms kept: the microphone failed", kode_error());
+    expect_recording_file("sd/r.wav", TEST_LONG_TAKE);
+
+    TEST_ASSERT_FALSE(kode_audio_record_file("flash/r.wav", TEST_REC_CARD_MS));
+    TEST_ASSERT_EQUAL_STRING("flash/r.wav: 1458 of 3000 ms kept: the microphone failed", kode_error());
+    expect_recording_file("flash/r.wav", TEST_LONG_TAKE);
+    audio_done();
+}
+
+TEST_CASE("record_file on a card that does not keep up keeps what it has and says so", "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_mic_give   = TEST_LONG_TAKE;
+    s_mic_end_rc = KODE_NO_RESOURCES;
+    TEST_ASSERT_FALSE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS));
+    TEST_ASSERT_EQUAL_STRING("sd/r.wav: 1458 of 3000 ms kept: the writing did not keep up", kode_error());
+    expect_recording_file("sd/r.wav", TEST_LONG_TAKE);
+
+    /* In memory, to the flash: nothing was being written. */
+    TEST_ASSERT_FALSE(kode_audio_record_file("flash/r.wav", TEST_REC_CARD_MS));
+    TEST_ASSERT_EQUAL_STRING("flash/r.wav: 1458 of 3000 ms kept: the recording ended: the microphone was not read "
+                             "for 5 s", kode_error());
+    expect_recording_file("flash/r.wav", TEST_LONG_TAKE);
+    audio_done();
+}
+
+static uint32_t s_break_at;   /**< The storage request whose path is made a folder; the next gets its file back. */
+
+/** @brief Put r.wav aside and a folder in its place. */
+static void path_break(void)
+{
+    char from[TEST_PATH_BYTES];
+    char aside[TEST_PATH_BYTES];
+
+    (void)snprintf(from, sizeof(from), "%s/r.wav", fake_media_sd_dir());
+    (void)snprintf(aside, sizeof(aside), "%s/r.sav", fake_media_sd_dir());
+    if ( (0 != rename(from, aside)) || (0 != mkdir(from, S_IRWXU)) )
+    {
+        s_fault = "the file could not be put aside";
+    }
+}
+
+/** @brief Put r.wav back where the folder is. */
+static void path_mend(void)
+{
+    char from[TEST_PATH_BYTES];
+    char aside[TEST_PATH_BYTES];
+
+    (void)snprintf(from, sizeof(from), "%s/r.wav", fake_media_sd_dir());
+    (void)snprintf(aside, sizeof(aside), "%s/r.sav", fake_media_sd_dir());
+    if ( (0 != rmdir(from)) || (0 != rename(aside, from)) )
+    {
+        s_fault = "the file could not be put back";
+    }
+}
+
+/** @brief Before storage answers: request s_break_at finds a folder on the path, and the next one the file. */
+static void one_write_fails(void)
+{
+    if ( s_store_waits == s_break_at )
+    {
+        path_break();
+    }
+    else if ( s_store_waits == (s_break_at + 1U) )
+    {
+        path_mend();
+    }
+    else
+    {
+        /* Left alone. */
+    }
+}
+
+TEST_CASE("record_file whose file fails in a later piece ends and keeps the parts that went in", "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_break_at   = TEST_PIECE_REQS + 2U;   /* the second part of the second piece */
+    s_store_hook = &one_write_fails;
+    TEST_ASSERT_FALSE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS));
+    TEST_ASSERT_EQUAL_STRING("sd/r.wav: 1706 of 3000 ms kept: it is a folder", kode_error());
+    s_store_hook = NULL;
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2U * TEST_PIECE_FRAMES, s_mic_pos, "it ends there");
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
+    expect_recording_file("sd/r.wav", TEST_PIECE_FRAMES + TEST_PART_FRAMES);
+    audio_done();
+}
+
+TEST_CASE("record_file whose file fails within the first piece keeps the parts that went in", "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_break_at   = 2U;
+    s_store_hook = &one_write_fails;
+    TEST_ASSERT_FALSE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS));
+    TEST_ASSERT_EQUAL_STRING("sd/r.wav: 340 of 3000 ms kept: it is a folder", kode_error());
+    s_store_hook = NULL;
+    expect_recording_file("sd/r.wav", TEST_FIRST_FRAMES);
+    audio_done();
+}
+
+TEST_CASE("record_file whose header cannot be rewritten keeps what the header says", "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_break_at   = 2U * TEST_PIECE_REQS;   /* the header, after the second piece */
+    s_store_hook = &one_write_fails;
+    TEST_ASSERT_FALSE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS));
+    TEST_ASSERT_EQUAL_STRING("sd/r.wav: 1364 of 3000 ms kept: it is a folder", kode_error());
+    s_store_hook = NULL;
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
+    audio_done();
+}
+
+static uint32_t s_card_until;   /**< The last storage request the card takes. */
+
+/** @brief Before storage answers: the card is out past request s_card_until. */
+static void card_leaves(void)
+{
+    if ( s_card_until < s_store_waits )
+    {
+        fake_media_set_sd_present(false);
+    }
+}
+
+TEST_CASE("record_file whose card is pulled out leaves a whole WAV of the pieces written", "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_card_until = TEST_PIECE_REQS;
+    s_store_hook = &card_leaves;
+    TEST_ASSERT_FALSE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(kode_error(), "sd/r.wav: 1364 of 3000 ms kept: "), kode_error());
+    s_store_hook = NULL;
+    TEST_ASSERT_EQUAL_UINT32(TEST_PIECE_FRAMES, disk_frames(fake_media_sd_dir()));
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
+    audio_done();
+}
+
+/** @brief The frames the header of r.wav in @p dir says; UINT32_MAX if there is none. */
+static uint32_t head_frames(const char *dir)
+{
+    char     path[TEST_PATH_BYTES];
+    uint8_t  head[KWAV_HEADER_BYTES];
+    uint32_t bytes = UINT32_MAX;
+    FILE    *f;
+
+    (void)snprintf(path, sizeof(path), "%s/r.wav", dir);
+    f = fopen(path, "rb");
+    if ( NULL != f )
+    {
+        if ( (fread(head, 1U, sizeof(head), f) == sizeof(head)) && (memcmp(head, "RIFF", 4U) == 0) )
+        {
+            bytes = 0U;
+            for ( uint32_t i = 0U; sizeof(uint32_t) > i; i++ )
+            {
+                bytes |= (uint32_t)head[TEST_DATA_SIZE_OFF + i] << (TEST_BYTE_BITS * i);
+            }
+            bytes /= TEST_FRAME_BYTES;
+        }
+        (void)fclose(f);
+    }
+    return bytes;
+}
+
+TEST_CASE("record_file cut off within its first piece has no header that says more than it holds",
+          "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_card_until = 1U;
+    s_store_hook = &card_leaves;
+    TEST_ASSERT_FALSE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS));
+    s_store_hook = NULL;
+    TEST_ASSERT_EQUAL_UINT32(0U, head_frames(fake_media_sd_dir()));
     audio_done();
 }
 
@@ -1747,6 +2301,395 @@ TEST_CASE("record_file is busy past the bound while another holds the codec, and
 
 /** @brief The caller's buffer in the samples cases. */
 static int16_t s_samples[TEST_SAMPLES_FRAMES];
+
+/** @brief The second task: a recording to the card. */
+static void rec_sd_task(void *arg)
+{
+    (void)arg;
+    (void)xSemaphoreTake(s_task_go, pdMS_TO_TICKS(TEST_WAIT_MS));
+    s_task_ok = kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS);
+    (void)snprintf(s_task_error, sizeof(s_task_error), "%s", kode_error());
+    (void)xSemaphoreGive(s_task_done);
+}
+
+static int16_t  s_task_samples[TEST_CAP_FRAMES];  /**< What the second task records into. */
+static uint32_t s_task_frames;                    /**< How many frames it was given.      */
+
+/** @brief The second task: a recording into a buffer. */
+static void rec_samples_task(void *arg)
+{
+    (void)arg;
+    (void)xSemaphoreTake(s_task_go, pdMS_TO_TICKS(TEST_WAIT_MS));
+    s_task_ok = kode_audio_record_samples(s_task_samples, TEST_CAP_FRAMES, TEST_REC_CARD_MS, &s_task_frames);
+    (void)snprintf(s_task_error, sizeof(s_task_error), "%s", kode_error());
+    (void)xSemaphoreGive(s_task_done);
+}
+
+/** @brief Stop, from here, the recording the second task is parked in, and wait for its call to return. */
+static void task_stop(void)
+{
+    fake_time_delay_hook(&yield_release);
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_stop(), kode_error());
+    fake_time_delay_hook(NULL);
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreTake(s_task_done, pdMS_TO_TICKS(TEST_WAIT_MS)));
+    vSemaphoreDelete(s_task_go);
+    vSemaphoreDelete(s_task_done);
+}
+
+TEST_CASE("a stop from another task ends a record_file within a read, and the file holds what it had",
+          "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_mic_park_at = TEST_PIECE_READS + 2U;   /* the second read of the second piece */
+    task_begin(&rec_sd_task);
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreGive(s_task_go));
+    TEST_ASSERT_TRUE(wait_parked());
+    task_stop();
+
+    TEST_ASSERT_TRUE_MESSAGE(s_task_ok, s_task_error);
+    TEST_ASSERT_EQUAL_STRING("", s_task_error);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
+    expect_recording_file("sd/r.wav", TEST_PIECE_FRAMES + (2U * TEST_CHUNK_FRAMES));
+
+    /* The next recording is not cut short by it. */
+    s_mic_park_at = 0U;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_file("flash/r.wav", TEST_REC_FULL_MS), kode_error());
+    expect_recording_file("flash/r.wav", TEST_REC_FULL_MS * TEST_FRAMES_PER_MS);
+    audio_done();
+}
+
+TEST_CASE("a stop from another task ends a record_samples within a read, and it holds what it had",
+          "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_mic_park_at = 2U;
+    task_begin(&rec_samples_task);
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreGive(s_task_go));
+    TEST_ASSERT_TRUE(wait_parked());
+    task_stop();
+
+    TEST_ASSERT_TRUE_MESSAGE(s_task_ok, s_task_error);
+    TEST_ASSERT_EQUAL_UINT32(2U * TEST_CHUNK_FRAMES, s_task_frames);
+    for ( uint32_t f = 0U; (2U * TEST_CHUNK_FRAMES) > f; f++ )
+    {
+        TEST_ASSERT_EQUAL_INT16(smp(TEST_SEED_REC, f), s_task_samples[f]);
+    }
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
+    audio_done();
+}
+
+TEST_CASE("a stop keeps what the microphone held when it came", "[kode_audio_standard]")
+{
+    /* More than a piece: the card was behind. */
+    const uint32_t held = TEST_PIECE_FRAMES + TEST_SHORT_FRAMES;
+
+    audio_fresh();
+    s_mic_park_at = TEST_PIECE_READS + 2U;
+    s_mic_held    = held;
+    task_begin(&rec_sd_task);
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreGive(s_task_go));
+    TEST_ASSERT_TRUE(wait_parked());
+    task_stop();
+    TEST_ASSERT_TRUE_MESSAGE(s_task_ok, s_task_error);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
+    expect_recording_file("sd/r.wav", TEST_PIECE_FRAMES + (2U * TEST_CHUNK_FRAMES) + held);
+
+    s_mic_park_at = 2U;
+    s_mic_held    = TEST_SHORT_FRAMES;
+    task_begin(&rec_samples_task);
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreGive(s_task_go));
+    TEST_ASSERT_TRUE(wait_parked());
+    task_stop();
+    TEST_ASSERT_TRUE_MESSAGE(s_task_ok, s_task_error);
+    TEST_ASSERT_EQUAL_UINT32((2U * TEST_CHUNK_FRAMES) + TEST_SHORT_FRAMES, s_task_frames);
+
+    s_mic_park_at = 1U;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_FULL_MS), kode_error());
+    TEST_ASSERT_TRUE(wait_parked());
+    fake_time_delay_hook(&yield_release);
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_stop(), kode_error());
+    fake_time_delay_hook(NULL);
+    TEST_ASSERT_EQUAL_UINT32(TEST_CHUNK_FRAMES + TEST_SHORT_FRAMES, kode_audio_record_status().frames);
+    audio_done();
+}
+
+/** @brief As the microphone opens, or in a nap before it does: a stop. */
+static void stop_now(void)
+{
+    (void)kode_audio_record_stop();
+}
+
+TEST_CASE("a stop that comes while a recording opens its microphone is not lost", "[kode_audio_standard]")
+{
+    uint32_t frames = 1U;
+
+    /* The codec is being opened: the recording ends as it starts, with what it already held. */
+    audio_fresh();
+    s_mic_held      = TEST_SHORT_FRAMES;
+    s_mic_open_hook = &stop_now;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS), kode_error());
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
+    expect_recording_file("sd/r.wav", TEST_SHORT_FRAMES);
+    s_mic_open_hook = &stop_now;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_CARD_MS, &frames),
+                             kode_error());
+    TEST_ASSERT_EQUAL_UINT32(TEST_SHORT_FRAMES, frames);
+
+    /* The codec is another's: the wait for it ends. */
+    s_mic_opens = 0U;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_audio_stream_open(KODE_SYS_AUDIO_RATE_HZ, 1U));
+    fake_time_delay_hook(&stop_now);
+    TEST_ASSERT_FALSE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS));
+    TEST_ASSERT_EQUAL_STRING("nothing was recorded", kode_error());
+    fake_time_delay_hook(&stop_now);
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_CARD_MS, &frames),
+                             kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, frames);
+    fake_time_delay_hook(NULL);
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_opens);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_audio_stream_close());
+
+    /* The next one is not cut short by it. */
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_file("sd/r.wav", TEST_REC_FULL_MS), kode_error());
+    expect_recording_file("sd/r.wav", TEST_REC_FULL_MS * TEST_FRAMES_PER_MS);
+    audio_done();
+}
+
+TEST_CASE("a recording whose microphone would not open is no recording to stop", "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_mic_open_rc = KODE_IO_ERROR;
+    TEST_ASSERT_FALSE(kode_audio_record_file("sd/r.wav", TEST_REC_MS));
+    fake_time_reset();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_stop(), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_sys_time_ms() < KODE_AUDIO_BUSY_MS, "nothing to wait for");
+    audio_done();
+}
+
+/** @brief While a stop waits: the recording it stops ends, and another task's begins. */
+static void next_recording(void)
+{
+    gate_open();
+    wait_rec_idle();
+    (void)xSemaphoreGive(s_task_go);
+    (void)wait_parked();
+}
+
+TEST_CASE("a stop waits for the recording it stops, and the next one records on", "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_mic_park_at = 1U;
+    task_begin(&rec_sd_task);
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_LONG_MS), kode_error());
+    TEST_ASSERT_TRUE(wait_parked());
+
+    fake_time_delay_hook(&next_recording);
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_stop(), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(atomic_load(&s_is_parked), "the other task's records");
+    gate_open();
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreTake(s_task_done, pdMS_TO_TICKS(TEST_WAIT_MS)));
+    vSemaphoreDelete(s_task_go);
+    vSemaphoreDelete(s_task_done);
+    TEST_ASSERT_TRUE_MESSAGE(s_task_ok, s_task_error);
+    expect_recording_file("sd/r.wav", TEST_REC_CARD_MS * TEST_FRAMES_PER_MS);
+    audio_done();
+}
+
+TEST_CASE("a recording an Active Object's takes the place of before it is read is not whole", "[kode_audio_standard]")
+{
+    uint32_t frames = 1U;
+
+    audio_fresh();
+    s_mic_steal_at = 2U;
+    TEST_ASSERT_FALSE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS));
+    TEST_ASSERT_EQUAL_STRING("sd/r.wav: 100 of 3000 ms kept: another recording took the microphone", kode_error());
+    expect_recording_file("sd/r.wav", TEST_CHUNK_FRAMES);
+
+    s_mic_steal_at = 1U;
+    TEST_ASSERT_FALSE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_MS, &frames));
+    TEST_ASSERT_EQUAL_STRING("another recording took the microphone", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, frames);
+    s_mic_now = 0U;
+    audio_done();
+}
+
+/** @brief The helper's task: let a parked player go a while later. */
+static void release_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(TEST_RELEASE_MS));
+    gate_open();
+}
+
+TEST_CASE("a call whose turn another task's recording keeps is refused, and the recording goes on",
+          "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_mic_park_at = 2U;
+    task_begin(&rec_sd_task);
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreGive(s_task_go));
+    TEST_ASSERT_TRUE(wait_parked());
+
+    TEST_ASSERT_FALSE(kode_audio_tone(TEST_TONE_HZ, TEST_SHORT_TONE_MS));
+    TEST_ASSERT_EQUAL_STRING("audio is busy: a recording is running", kode_error());
+    TEST_ASSERT_FALSE(kode_audio_record_start(TEST_REC_MS));
+    TEST_ASSERT_EQUAL_STRING("audio is busy: a recording is running", kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(atomic_load(&s_is_parked), "it waited for the recording to end");
+    task_stop();
+    TEST_ASSERT_TRUE_MESSAGE(s_task_ok, s_task_error);
+
+    /* The turn is there again. */
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_tone(TEST_TONE_HZ, TEST_SHORT_TONE_MS), kode_error());
+    audio_done();
+}
+
+/** @brief Storage is asked to write once the microphone is closed: park. */
+static void park_last_write(void)
+{
+    if ( 0U != s_mic_closes )
+    {
+        s_store_hook = NULL;
+        atomic_store(&s_is_parked, true);
+        (void)xSemaphoreGive(s_parked);
+        (void)xSemaphoreTake(s_gate, pdMS_TO_TICKS(TEST_WAIT_MS));
+        atomic_store(&s_is_parked, false);
+    }
+}
+
+TEST_CASE("a call whose turn a recording keeps is refused also while its last piece is written",
+          "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_store_hook = &park_last_write;
+    task_begin(&rec_sd_task);
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreGive(s_task_go));
+    TEST_ASSERT_TRUE(wait_parked());
+    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_task_start(&release_task, "t_audio3", TEST_STACK_BYTES, TEST_TASK_PRIO, NULL));
+
+    TEST_ASSERT_FALSE(kode_audio_tone(TEST_TONE_HZ, TEST_SHORT_TONE_MS));
+    TEST_ASSERT_EQUAL_STRING("audio is busy: a recording is running", kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_stop(), "its microphone is closed");
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreTake(s_task_done, pdMS_TO_TICKS(TEST_WAIT_MS)));
+    vSemaphoreDelete(s_task_go);
+    vSemaphoreDelete(s_task_done);
+    TEST_ASSERT_TRUE_MESSAGE(s_task_ok, s_task_error);
+    audio_done();
+}
+
+/** @brief A stop with no event block free, at one read, until a later one. Between the two, another stop. */
+static void stop_while_dry(void)
+{
+    if ( TEST_DRY_FROM == s_mic_reads )
+    {
+        s_mic_dry = true;
+        (void)kode_audio_record_stop();
+    }
+    else if ( TEST_DRY_AGAIN == s_mic_reads )
+    {
+        s_stop_ok = kode_audio_record_stop();
+    }
+    else if ( TEST_DRY_READS == s_mic_reads )
+    {
+        s_mic_dry = false;
+    }
+    else
+    {
+        /* As it is. */
+    }
+}
+
+TEST_CASE("a stop with no event block free ends the recording once there is one", "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_mic_hook = &stop_while_dry;
+    s_stop_ok  = true;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_file("sd/r.wav", TEST_REC_CARD_MS), kode_error());
+    TEST_ASSERT_FALSE_MESSAGE(s_stop_ok, "its microphone still records");
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
+    expect_recording_file("sd/r.wav", TEST_DRY_READS * TEST_CHUNK_FRAMES);
+    s_mic_hook = NULL;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_stop(), kode_error());
+    audio_done();
+}
+
+TEST_CASE("a close of the microphone with no event block free can be asked again", "[kode_audio_standard][mic]")
+{
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    s_mic_dry = true;
+    TEST_ASSERT_FALSE(kode_audio_mic_close());
+    TEST_ASSERT_EQUAL_STRING("out of memory", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_closes);
+    s_mic_dry = false;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
+    audio_done();
+}
+
+/** @brief A tone while another task's play keeps the turn: it waits for it to end, and sounds. */
+static void expect_a_play_waited_for(void)
+{
+    const wav_t w = wav_plain(1U, TEST_CHUNK_FRAMES);
+
+    put_wav("a.wav", &w);
+    s_park_at = 1U;
+    task_begin(&play_task);
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreGive(s_task_go));
+    TEST_ASSERT_TRUE(wait_parked());
+    TEST_ASSERT_EQUAL_INT(KODE_OK, khal_task_start(&release_task, "t_audio3", TEST_STACK_BYTES, TEST_TASK_PRIO, NULL));
+
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_tone(TEST_TONE_HZ, TEST_SHORT_TONE_MS), kode_error());
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreTake(s_task_done, pdMS_TO_TICKS(TEST_WAIT_MS)));
+    vSemaphoreDelete(s_task_go);
+    vSemaphoreDelete(s_task_done);
+    TEST_ASSERT_TRUE_MESSAGE(s_task_ok, s_task_error);
+}
+
+TEST_CASE("a call whose turn another task's play keeps waits for it to end", "[kode_audio_standard]")
+{
+    audio_fresh();
+    expect_a_play_waited_for();
+    audio_done();
+}
+
+TEST_CASE("a play is waited for after a recording, also one that failed", "[kode_audio_standard]")
+{
+    uint32_t frames = 0U;
+
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_file("sd/r.wav", TEST_REC_MS), kode_error());
+    expect_a_play_waited_for();
+    audio_done();
+
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_MS, &frames),
+                             kode_error());
+    expect_a_play_waited_for();
+    audio_done();
+
+    audio_fresh();
+    s_mic_open_rc = KODE_ERROR;
+    TEST_ASSERT_FALSE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_MS, &frames));
+    s_mic_open_rc = KODE_OK;
+    expect_a_play_waited_for();
+    audio_done();
+}
+
+TEST_CASE("a setting and a status answer while another task's record_file holds the audio turn",
+          "[kode_audio_standard]")
+{
+    audio_fresh();
+    s_mic_park_at = 2U;
+    task_begin(&rec_sd_task);
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreGive(s_task_go));
+    TEST_ASSERT_TRUE(wait_parked());
+
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_set("volume", TEST_VOLUME_PCT), kode_error());
+    TEST_ASSERT_FALSE_MESSAGE(kode_audio_record_status().recording, "it is not the one in the background");
+    TEST_ASSERT_TRUE_MESSAGE(atomic_load(&s_is_parked), "one of them waited for the recording to end");
+    task_stop();
+    audio_done();
+}
 
 /** @brief Fill the caller's buffer with the sentinel. */
 static void samples_clear(void)
@@ -1783,13 +2726,30 @@ TEST_CASE("record_samples fills the caller's buffer and says how many frames it 
 
     audio_fresh();
     samples_clear();
-    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_MS, &frames),
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_TINY_MS, &frames),
                              kode_error());
     TEST_ASSERT_EQUAL_STRING("", kode_error());
-    TEST_ASSERT_EQUAL_UINT32(1U, s_recs);
-    TEST_ASSERT_EQUAL_UINT32(TEST_REC_MS * TEST_FRAMES_PER_MS, s_rec_asked);
-    TEST_ASSERT_EQUAL_UINT32(TEST_REC_MS * TEST_FRAMES_PER_MS, frames);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_opens);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
+    TEST_ASSERT_EQUAL_UINT32(TEST_REC_TINY_MS * TEST_FRAMES_PER_MS, s_mic_pos);
+    TEST_ASSERT_EQUAL_UINT32(TEST_REC_TINY_MS * TEST_FRAMES_PER_MS, frames);
     TEST_ASSERT_TRUE_MESSAGE(samples_are_recording(frames), "the buffer is not the recording");
+    audio_done();
+}
+
+TEST_CASE("record_samples longer than a read brings every frame once", "[kode_audio_standard]")
+{
+    uint32_t frames = 0U;
+
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(
+        kode_audio_record_samples(s_task_samples, TEST_CAP_FRAMES, TEST_REC_FULL_MS, &frames), kode_error());
+    TEST_ASSERT_EQUAL_UINT32(TEST_REC_FULL_MS * TEST_FRAMES_PER_MS, frames);
+    TEST_ASSERT_EQUAL_UINT32(TEST_CHUNK_FRAMES, s_mic_most);
+    for ( uint32_t f = 0U; f < frames; f++ )
+    {
+        TEST_ASSERT_EQUAL_INT16(smp(TEST_SEED_REC, f), s_task_samples[f]);
+    }
     audio_done();
 }
 
@@ -1800,25 +2760,25 @@ TEST_CASE("record_samples takes no more than the room given and ignores a NULL c
     samples_clear();
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_samples(s_samples, TEST_SAMPLES_ROOM, TEST_REC_LONG_MS, NULL),
                              kode_error());
-    TEST_ASSERT_EQUAL_UINT32(TEST_SAMPLES_ROOM, s_rec_asked);
+    TEST_ASSERT_EQUAL_UINT32(TEST_SAMPLES_ROOM, s_mic_pos);
     TEST_ASSERT_TRUE_MESSAGE(samples_are_recording(TEST_SAMPLES_ROOM), "the buffer is not the recording");
 
     /* The longest recording is accepted. */
     samples_clear();
     TEST_ASSERT_TRUE_MESSAGE(
         kode_audio_record_samples(s_samples, TEST_SAMPLES_ROOM, KODE_AUDIO_RECORD_MAX_MS, NULL), kode_error());
-    TEST_ASSERT_EQUAL_UINT32(TEST_SAMPLES_ROOM, s_rec_asked);
+    TEST_ASSERT_EQUAL_UINT32(TEST_SAMPLES_ROOM, s_mic_pos);
     audio_done();
 }
 
-TEST_CASE("record_samples that brings fewer frames than asked reports the frames it brought",
+TEST_CASE("record_samples whose recording somebody else ends reports the frames it brought",
           "[kode_audio_standard]")
 {
     uint32_t frames = UINT32_MAX;
 
     audio_fresh();
     samples_clear();
-    s_rec_give = TEST_SHORT_FRAMES;
+    s_mic_give = TEST_SHORT_FRAMES;
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_MS, &frames),
                              kode_error());
     TEST_ASSERT_EQUAL_UINT32(TEST_SHORT_FRAMES, frames);
@@ -1843,17 +2803,17 @@ TEST_CASE("record_samples refuses no buffer, no room and a length of 0 or over t
 
     frames = UINT32_MAX;
     TEST_ASSERT_FALSE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, 0U, &frames));
-    TEST_ASSERT_EQUAL_STRING("record length is 1 to 30000 ms", kode_error());
+    TEST_ASSERT_EQUAL_STRING(TEST_LIMIT_TEXT, kode_error());
     TEST_ASSERT_EQUAL_UINT32(0U, frames);
 
     frames = UINT32_MAX;
     TEST_ASSERT_FALSE(
         kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, KODE_AUDIO_RECORD_MAX_MS + 1U, &frames));
-    TEST_ASSERT_EQUAL_STRING("record length is 1 to 30000 ms", kode_error());
+    TEST_ASSERT_EQUAL_STRING(TEST_LIMIT_TEXT, kode_error());
     TEST_ASSERT_EQUAL_UINT32(0U, frames);
 
     TEST_ASSERT_FALSE(kode_audio_record_samples(NULL, 0U, 0U, NULL));
-    TEST_ASSERT_EQUAL_UINT32(0U, s_recs);
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_opens);
     TEST_ASSERT_EQUAL_UINT32(0U, (uint32_t)uxQueueMessagesWaiting(AO_Audio->eQueue));
     audio_done();
 }
@@ -1864,14 +2824,14 @@ TEST_CASE("record_samples is refused while a recording runs in the background an
     uint32_t frames = UINT32_MAX;
 
     audio_fresh();
-    s_rec_hold = true;
+    s_mic_park_at = 1U;
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_LONG_MS), kode_error());
     TEST_ASSERT_TRUE(wait_parked());
 
     TEST_ASSERT_FALSE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_MS, &frames));
     TEST_ASSERT_EQUAL_STRING("a recording is already running", kode_error());
     TEST_ASSERT_EQUAL_UINT32(0U, frames);
-    TEST_ASSERT_EQUAL_UINT32(1U, s_recs);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_opens);
     TEST_ASSERT_TRUE(kode_audio_record_status().recording);
     audio_done();
 }
@@ -1888,26 +2848,45 @@ TEST_CASE("record_samples is refused while a sound plays in the background", "[k
 
     TEST_ASSERT_FALSE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_MS, NULL));
     TEST_ASSERT_EQUAL_STRING("audio is busy: a sound is playing", kode_error());
-    TEST_ASSERT_EQUAL_UINT32(0U, s_recs);
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_opens);
     audio_done();
 }
 
-TEST_CASE("record_samples says why the codec refused it and reports no frames", "[kode_audio_standard]")
+TEST_CASE("record_samples says why the microphone would not open and reports no frames", "[kode_audio_standard]")
 {
     uint32_t frames = UINT32_MAX;
 
     audio_fresh();
-    s_rec_rc = KODE_IO_ERROR;
+    s_mic_open_rc = KODE_IO_ERROR;
     TEST_ASSERT_FALSE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_MS, &frames));
     TEST_ASSERT_EQUAL_STRING("the microphone failed", kode_error());
     TEST_ASSERT_EQUAL_UINT32(0U, frames);
 
-    s_rec_rc       = KODE_OK;
+    s_mic_open_rc  = KODE_OK;
     s_answer_audio = false;
     frames         = UINT32_MAX;
     TEST_ASSERT_FALSE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_MS, &frames));
     TEST_ASSERT_EQUAL_STRING("the microphone did not answer", kode_error());
     TEST_ASSERT_EQUAL_UINT32(0U, frames);
+    audio_done();
+}
+
+TEST_CASE("record_samples whose microphone fails midway reports no frames and says why", "[kode_audio_standard]")
+{
+    uint32_t frames = UINT32_MAX;
+
+    audio_fresh();
+    s_mic_give   = TEST_SHORT_FRAMES;
+    s_mic_end_rc = KODE_IO_ERROR;
+    TEST_ASSERT_FALSE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_MS, &frames));
+    TEST_ASSERT_EQUAL_STRING("the microphone failed", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, frames);
+    frames       = UINT32_MAX;
+    s_mic_end_rc = KODE_TIMEOUT;
+    TEST_ASSERT_FALSE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_MS, &frames));
+    TEST_ASSERT_EQUAL_STRING("the microphone did not answer", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, frames);
+    TEST_ASSERT_EQUAL_UINT32(2U, s_mic_closes);
     audio_done();
 }
 
@@ -1932,11 +2911,9 @@ TEST_CASE("record_start records in the background; stop keeps the frames so far;
     kode_audio_record_status_t st;
 
     audio_fresh();
-    s_rec_hold = true;
-    s_rec_give = TEST_PARTIAL_FRAMES;
-    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_LONG_MS), kode_error());
+    s_mic_park_at = 2U;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_FULL_MS), kode_error());
     TEST_ASSERT_TRUE(wait_parked());
-    TEST_ASSERT_EQUAL_UINT32(TEST_REC_LONG_MS * TEST_FRAMES_PER_MS, s_rec_asked);
 
     st = kode_audio_record_status();
     TEST_ASSERT_TRUE(st.recording);
@@ -1947,19 +2924,20 @@ TEST_CASE("record_start records in the background; stop keeps the frames so far;
     fake_time_advance_ms(TEST_PAST_END_MS);
     st = kode_audio_record_status();
     TEST_ASSERT_TRUE(st.recording);
-    TEST_ASSERT_EQUAL_UINT32(TEST_REC_LONG_MS, st.ms);
+    TEST_ASSERT_EQUAL_UINT32(TEST_REC_FULL_MS, st.ms);
 
     fake_time_delay_hook(&yield_release);
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_stop(), kode_error());
     fake_time_delay_hook(NULL);
-    TEST_ASSERT_TRUE(1U <= s_rec_stops);
     st = kode_audio_record_status();
     TEST_ASSERT_FALSE(st.recording);
-    TEST_ASSERT_EQUAL_UINT32(TEST_PARTIAL_FRAMES, st.frames);
-    TEST_ASSERT_EQUAL_UINT32(TEST_PARTIAL_FRAMES / TEST_FRAMES_PER_MS, st.ms);
+    TEST_ASSERT_EQUAL_UINT32(2U * TEST_CHUNK_FRAMES, st.frames);
+    TEST_ASSERT_EQUAL_UINT32((2U * TEST_CHUNK_FRAMES) / TEST_FRAMES_PER_MS, st.ms);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_opens);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
 
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_save("flash/mem.wav"), kode_error());
-    expect_recording_file("flash/mem.wav", TEST_PARTIAL_FRAMES);
+    expect_recording_file("flash/mem.wav", 2U * TEST_CHUNK_FRAMES);
     audio_done();
 }
 
@@ -1974,9 +2952,9 @@ TEST_CASE("a recording left alone fills its time, saves in several parts and sto
     TEST_ASSERT_FALSE(kode_audio_record_status().recording);
     TEST_ASSERT_EQUAL_UINT32(frames, kode_audio_record_status().frames);
     TEST_ASSERT_EQUAL_UINT32(TEST_REC_FULL_MS, kode_audio_record_status().ms);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
 
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_stop(), kode_error());
-    TEST_ASSERT_EQUAL_UINT32(0U, s_rec_stops);
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_save("flash/long.wav"), kode_error());
     TEST_ASSERT_TRUE(KODE_SYS_FILE_READ_MAX < kode_file_status("flash/long.wav").size);
     expect_recording_file("flash/long.wav", frames);
@@ -1998,7 +2976,7 @@ TEST_CASE("stop and save with nothing recorded are false with a reason and write
     TEST_ASSERT_FALSE(kode_audio_record_start(TEST_REC_MS));
     TEST_ASSERT_EQUAL_STRING("out of memory", kode_error());
     fake_psram_refuse(0U);
-    TEST_ASSERT_EQUAL_UINT32(0U, s_recs);
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_opens);
 
     TEST_ASSERT_FALSE(kode_audio_record_stop());
     TEST_ASSERT_EQUAL_STRING("nothing was recorded", kode_error());
@@ -2010,10 +2988,70 @@ TEST_CASE("stop and save with nothing recorded are false with a reason and write
     audio_done();
 }
 
+TEST_CASE("a recording whose task has no memory says so and leaves nothing running", "[kode_audio_standard]")
+{
+    uint32_t frames = 0U;
+
+    audio_fresh();
+    fake_task_refuse(1U);
+    TEST_ASSERT_FALSE(kode_audio_record_start(TEST_REC_MS));
+    TEST_ASSERT_EQUAL_STRING("no memory for the recording's task", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_opens);
+    TEST_ASSERT_FALSE(kode_audio_record_status().recording);
+
+    /* Nothing is there to stop, and the next recording is not refused. */
+    TEST_ASSERT_FALSE(kode_audio_record_stop());
+    TEST_ASSERT_EQUAL_STRING("nothing was recorded", kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_MS, &frames),
+                             kode_error());
+    audio_done();
+}
+
+TEST_CASE("a stop while the first recording opens its microphone ends it", "[kode_audio_standard]")
+{
+    uint32_t frames = 0U;
+
+    /* No recording was made before it: the one before was refused. */
+    audio_fresh();
+    (void)kode_audio_record_status();
+    fake_psram_refuse(1U);
+    TEST_ASSERT_FALSE(kode_audio_record_start(TEST_REC_MS));
+    fake_psram_refuse(0U);
+
+    s_mic_held      = TEST_SHORT_FRAMES;
+    s_mic_open_hook = &stop_now;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_CARD_MS, &frames),
+                             kode_error());
+    TEST_ASSERT_EQUAL_UINT32(TEST_SHORT_FRAMES, frames);
+    audio_done();
+}
+
+TEST_CASE("a stop is true after a recording a call waited for, if it began", "[kode_audio_standard]")
+{
+    uint32_t frames = 0U;
+
+    audio_fresh();
+    (void)kode_audio_record_status();
+    fake_psram_refuse(1U);
+    TEST_ASSERT_FALSE(kode_audio_record_start(TEST_REC_MS));
+    fake_psram_refuse(0U);
+
+    s_mic_open_rc = KODE_ERROR;
+    TEST_ASSERT_FALSE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_MS, &frames));
+    TEST_ASSERT_FALSE_MESSAGE(kode_audio_record_stop(), "its microphone never opened");
+    TEST_ASSERT_EQUAL_STRING("nothing was recorded", kode_error());
+
+    s_mic_open_rc = KODE_OK;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_samples(s_samples, TEST_SAMPLES_FRAMES, TEST_REC_MS, &frames),
+                             kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_stop(), kode_error());
+    audio_done();
+}
+
 TEST_CASE("a recording that brought no frames cannot be saved", "[kode_audio_standard]")
 {
     audio_fresh();
-    s_rec_give = 0U;
+    s_mic_give = 0U;
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_MS), kode_error());
     wait_rec_idle();
     TEST_ASSERT_EQUAL_UINT32(0U, kode_audio_record_status().frames);
@@ -2027,10 +3065,10 @@ TEST_CASE("record_start refuses a length of 0 or over the limit naming it", "[ko
 {
     audio_fresh();
     TEST_ASSERT_FALSE(kode_audio_record_start(0U));
-    TEST_ASSERT_EQUAL_STRING("record length is 1 to 30000 ms", kode_error());
+    TEST_ASSERT_EQUAL_STRING(TEST_LIMIT_TEXT, kode_error());
     TEST_ASSERT_FALSE(kode_audio_record_start(KODE_AUDIO_RECORD_MAX_MS + 1U));
-    TEST_ASSERT_EQUAL_STRING("record length is 1 to 30000 ms", kode_error());
-    TEST_ASSERT_EQUAL_UINT32(0U, s_recs);
+    TEST_ASSERT_EQUAL_STRING(TEST_LIMIT_TEXT, kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_opens);
     TEST_ASSERT_FALSE(kode_audio_record_status().recording);
     audio_done();
 }
@@ -2042,10 +3080,10 @@ TEST_CASE("a second record_start drops the first recording", "[kode_audio_standa
     wait_rec_idle();
     TEST_ASSERT_EQUAL_UINT32(TEST_REC_MS * TEST_FRAMES_PER_MS, kode_audio_record_status().frames);
 
-    s_rec_give = TEST_SHORT_FRAMES;
+    s_mic_give = TEST_SHORT_FRAMES;
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_TINY_MS), kode_error());
     wait_rec_idle();
-    TEST_ASSERT_EQUAL_UINT32(2U, s_recs);
+    TEST_ASSERT_EQUAL_UINT32(2U, s_mic_opens);
     TEST_ASSERT_EQUAL_UINT32(TEST_SHORT_FRAMES, kode_audio_record_status().frames);
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_save("flash/two.wav"), kode_error());
     expect_recording_file("flash/two.wav", TEST_SHORT_FRAMES);
@@ -2055,20 +3093,18 @@ TEST_CASE("a second record_start drops the first recording", "[kode_audio_standa
 TEST_CASE("record_start while one still records stops it and starts the new one", "[kode_audio_standard]")
 {
     audio_fresh();
-    s_rec_hold = true;
-    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_LONG_MS), kode_error());
+    s_mic_park_at = 1U;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_FULL_MS), kode_error());
     TEST_ASSERT_TRUE(wait_parked());
 
-    s_rec_hold = false;
-    s_rec_give = TEST_MID_FRAMES;
+    s_mic_park_at = 0U;
     fake_time_delay_hook(&yield_release);
-    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_MID_MS), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_TINY_MS), kode_error());
     fake_time_delay_hook(NULL);
     wait_rec_idle();
-    TEST_ASSERT_TRUE(1U <= s_rec_stops);
-    TEST_ASSERT_EQUAL_UINT32(2U, s_recs);
-    TEST_ASSERT_EQUAL_UINT32(TEST_REC_MID_MS * TEST_FRAMES_PER_MS, s_rec_asked);
-    TEST_ASSERT_EQUAL_UINT32(TEST_MID_FRAMES, kode_audio_record_status().frames);
+    TEST_ASSERT_EQUAL_UINT32(2U, s_mic_opens);
+    TEST_ASSERT_EQUAL_UINT32(2U, s_mic_closes);
+    TEST_ASSERT_EQUAL_UINT32(TEST_REC_TINY_MS * TEST_FRAMES_PER_MS, kode_audio_record_status().frames);
     audio_done();
 }
 
@@ -2076,13 +3112,13 @@ TEST_CASE("record_file during a background recording is refused and asks for not
           "[kode_audio_standard]")
 {
     audio_fresh();
-    s_rec_hold = true;
+    s_mic_park_at = 1U;
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_LONG_MS), kode_error());
     TEST_ASSERT_TRUE(wait_parked());
 
     TEST_ASSERT_FALSE(kode_audio_record_file("flash/r.wav", TEST_REC_MS));
     TEST_ASSERT_EQUAL_STRING("a recording is already running", kode_error());
-    TEST_ASSERT_EQUAL_UINT32(0U, s_rec_files);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_opens);
     TEST_ASSERT_TRUE(kode_audio_record_status().recording);
     audio_done();
 }
@@ -2090,7 +3126,7 @@ TEST_CASE("record_file during a background recording is refused and asks for not
 TEST_CASE("save during a background recording is refused and writes no file", "[kode_audio_standard]")
 {
     audio_fresh();
-    s_rec_hold = true;
+    s_mic_park_at = 1U;
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_LONG_MS), kode_error());
     TEST_ASSERT_TRUE(wait_parked());
 
@@ -2100,13 +3136,14 @@ TEST_CASE("save during a background recording is refused and writes no file", "[
     audio_done();
 }
 
-TEST_CASE("a recording the codec refuses ends with no frames and a warning", "[kode_audio_standard]")
+TEST_CASE("a recording that finds the codec held past the bound ends with no frames and a warning",
+          "[kode_audio_standard]")
 {
     const char *line;
 
     audio_fresh();
     fake_klog_reset();
-    s_rec_rc = KODE_DENIED;
+    s_mic_open_rc = KODE_DENIED;
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_MS), kode_error());
     wait_rec_idle();
     TEST_ASSERT_FALSE(kode_audio_record_status().recording);
@@ -2126,13 +3163,44 @@ TEST_CASE("a recording the codec fails reads as the microphone failing, not as a
 
     audio_fresh();
     fake_klog_reset();
-    s_rec_rc = KODE_IO_ERROR;
+    s_mic_open_rc = KODE_IO_ERROR;
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_MS), kode_error());
     wait_rec_idle();
     line = fake_klog_line(0U);
     TEST_ASSERT_NOT_NULL(line);
     TEST_ASSERT_NOT_NULL(strstr(line, "the microphone failed"));
     TEST_ASSERT_EQUAL_UINT32(0U, kode_audio_record_status().frames);
+    audio_done();
+}
+
+TEST_CASE("a recording that fails midway keeps what it has and warns", "[kode_audio_standard]")
+{
+    const char *line;
+
+    audio_fresh();
+    fake_klog_reset();
+    s_mic_give   = TEST_PARTIAL_FRAMES;
+    s_mic_end_rc = KODE_IO_ERROR;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_FULL_MS), kode_error());
+    wait_rec_idle();
+    line = fake_klog_line(0U);
+    TEST_ASSERT_NOT_NULL(line);
+    TEST_ASSERT_NOT_NULL(strstr(line, "the recording ended early: the microphone failed"));
+    TEST_ASSERT_EQUAL_UINT32(TEST_PARTIAL_FRAMES, kode_audio_record_status().frames);
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_save("flash/part.wav"), kode_error());
+    expect_recording_file("flash/part.wav", TEST_PARTIAL_FRAMES);
+    audio_done();
+}
+
+TEST_CASE("a recording somebody else ends keeps what it has and does not warn", "[kode_audio_standard]")
+{
+    audio_fresh();
+    fake_klog_reset();
+    s_mic_give = TEST_PARTIAL_FRAMES;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_FULL_MS), kode_error());
+    wait_rec_idle();
+    TEST_ASSERT_NULL(fake_klog_line(0U));
+    TEST_ASSERT_EQUAL_UINT32(TEST_PARTIAL_FRAMES, kode_audio_record_status().frames);
     audio_done();
 }
 
@@ -2150,8 +3218,7 @@ TEST_CASE("a recording cannot start while a sound plays in the background", "[ko
     TEST_ASSERT_EQUAL_STRING("audio is busy: a sound is playing", kode_error());
     TEST_ASSERT_FALSE(kode_audio_record_file("flash/r.wav", TEST_REC_MS));
     TEST_ASSERT_EQUAL_STRING("audio is busy: a sound is playing", kode_error());
-    TEST_ASSERT_EQUAL_UINT32(0U, s_recs);
-    TEST_ASSERT_EQUAL_UINT32(0U, s_rec_files);
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_opens);
     audio_done();
 }
 
@@ -2191,20 +3258,22 @@ TEST_CASE("the status reads while another task's play holds the audio turn", "[k
     audio_done();
 }
 
-TEST_CASE("64 record_stop calls against a recording queue one stop and do not assert", "[kode_audio_standard]")
+TEST_CASE("64 record_stop calls against a recording that does not end post nothing, and each wait is bounded",
+          "[kode_audio_standard]")
 {
     audio_fresh();
-    s_rec_hold = true;
+    s_mic_park_at = 1U;
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_LONG_MS), kode_error());
     TEST_ASSERT_TRUE(wait_parked());
 
-    /* AO_Audio does not run: the recorder is parked, so nothing ends. */
+    fake_time_reset();
     for ( uint32_t i = 0U; TEST_STOP_LOOP > i; i++ )
     {
         TEST_ASSERT_FALSE(kode_audio_record_stop());
         TEST_ASSERT_EQUAL_STRING("audio is busy", kode_error());
     }
-    TEST_ASSERT_EQUAL_UINT32(1U, (uint32_t)uxQueueMessagesWaiting(AO_Audio->eQueue));
+    TEST_ASSERT_TRUE(kode_sys_time_ms() >= (TEST_STOP_LOOP * KODE_AUDIO_BUSY_MS));
+    TEST_ASSERT_EQUAL_UINT32(0U, (uint32_t)uxQueueMessagesWaiting(AO_Audio->eQueue));
     TEST_ASSERT_TRUE(kode_audio_record_status().recording);
     audio_done();
 }
@@ -2214,7 +3283,7 @@ TEST_CASE("a stop that comes before the recorder asks the codec ends the recordi
 {
     audio_fresh();
 
-    /* This task outranks the recorder until the stop is posted, so the recorder cannot run before it. */
+    /* This task outranks the recorder until the stop is asked, so the recorder cannot run before it. */
     const UBaseType_t prio = uxTaskPriorityGet(NULL);
 
     vTaskPrioritySet(NULL, TEST_HIGH_PRIO);
@@ -2225,7 +3294,7 @@ TEST_CASE("a stop that comes before the recorder asks the codec ends the recordi
     wait_rec_idle();
     TEST_ASSERT_FALSE(kode_audio_record_status().recording);
     TEST_ASSERT_EQUAL_UINT32(0U, kode_audio_record_status().frames);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, s_recs, "the codec was never asked to record");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, s_mic_opens, "the codec was never asked to record");
     TEST_ASSERT_FALSE(kode_audio_record_save("flash/n.wav"));
     TEST_ASSERT_EQUAL_STRING("nothing was recorded", kode_error());
 
@@ -2262,7 +3331,7 @@ TEST_CASE("a recording started while the codec is held waits for it and then rec
     fake_time_delay_hook(NULL);
 
     TEST_ASSERT_TRUE(TEST_BUSY_NAPS <= s_naps);
-    TEST_ASSERT_EQUAL_UINT32(1U, s_recs);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_opens);
     TEST_ASSERT_EQUAL_UINT32(TEST_REC_MS * TEST_FRAMES_PER_MS, kode_audio_record_status().frames);
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_save("flash/w.wav"), kode_error());
     expect_recording_file("flash/w.wav", TEST_REC_MS * TEST_FRAMES_PER_MS);
@@ -2293,85 +3362,79 @@ TEST_CASE("a recording that waits for the codec gives up at once when it is stop
 
     TEST_ASSERT_FALSE(kode_audio_record_status().recording);
     TEST_ASSERT_EQUAL_UINT32(0U, kode_audio_record_status().frames);
-    TEST_ASSERT_EQUAL_UINT32(0U, s_recs);
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_opens);
     TEST_ASSERT_NULL_MESSAGE(fake_klog_line(0U), "a stopped recording is not a failed one");
     TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_audio_stream_close());
     audio_done();
 }
 
-/** @brief Take the stop requests queued for AO_Audio, as it would, and count them. */
-static void stops_take(void)
+/** @brief The clock hook of two tasks that nap: yield, armed all along. */
+static void yield_nap(void)
 {
-    const QEvt *e = NULL;
-
-    while ( xQueueReceive(AO_Audio->eQueue, &e, 0U) == pdTRUE )
-    {
-        if ( (QSignal)AUDIO_REC_STOP_REQ_SIG == e->sig )
-        {
-            s_rec_stops++;
-            audio_rec_stop_take();
-        }
-        else
-        {
-            s_fault = "a request other than a stop";
-        }
-        QF_gc(e);
-    }
-}
-
-/** @brief A nap while a stop waits for the recorder: AO_Audio takes the stop; the third lets the recorder end. */
-static void third_stop_hook(void)
-{
-    stops_take();
-    if ( TEST_BUSY_NAPS <= s_rec_stops )
-    {
-        gate_open();
-    }
+    fake_time_delay_hook(&yield_nap);
     vTaskDelay(1U);
-    fake_time_delay_hook(&third_stop_hook);
 }
 
-TEST_CASE("a stop that is lost is posted again until the recorder ends", "[kode_audio_standard]")
+TEST_CASE("a stop does not wait for a recording's own wait for the codec", "[kode_audio_standard]")
 {
-    audio_fresh();
-    s_rec_hold = true;
-    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_LONG_MS), kode_error());
-    TEST_ASSERT_TRUE(wait_parked());
+    uint32_t t0    = 0U;
+    uint32_t spent = 0U;
+    bool     idle  = false;
 
-    s_rec_hold = false;
-    fake_time_reset();
-    fake_time_delay_hook(&third_stop_hook);
-    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_stop(), kode_error());
+    audio_fresh();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_audio_stream_open(KODE_SYS_AUDIO_RATE_HZ, 1U));
+    fake_time_delay_hook(&yield_nap);
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_MS), kode_error());
+    t0    = kode_sys_time_ms();
+    idle  = kode_audio_record_stop();
+    spent = kode_sys_time_ms() - t0;
     fake_time_delay_hook(NULL);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(TEST_BUSY_NAPS, s_rec_stops, "one stop a try, none once it ended");
-    TEST_ASSERT_TRUE(kode_sys_time_ms() >= 2U * (KODE_AUDIO_BUSY_MS / TEST_STOP_TRIES));
+
+    TEST_ASSERT_TRUE(idle);
+    TEST_ASSERT_LESS_THAN_UINT32(KODE_AUDIO_BUSY_MS / 2U, spent);
     TEST_ASSERT_FALSE(kode_audio_record_status().recording);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_audio_stream_close());
     audio_done();
 }
 
-/** @brief A nap while a stop waits for a recorder that never ends: AO_Audio takes the stop. */
-static void stops_only_hook(void)
+/** @brief The clock hook of a stop: the recorder leaves its first read, and, naps later, the one after the close. */
+static void two_gates(void)
 {
-    stops_take();
-    fake_time_delay_hook(&stops_only_hook);
+    s_naps++;
+    if ( 1U == s_naps )
+    {
+        s_mic_park_at = 2U;
+        gate_open();
+    }
+    else if ( TEST_BUSY_NAPS == s_naps )
+    {
+        gate_open();
+    }
+    else
+    {
+        /* It stays where it is. */
+    }
+    vTaskDelay(TEST_MEET_TICKS);
+    fake_time_delay_hook(&two_gates);
 }
 
-TEST_CASE("a recorder that never ends is asked to stop once a try and the wait is bounded", "[kode_audio_standard]")
+TEST_CASE("a stop waits until what the microphone held is in the memory", "[kode_audio_standard]")
 {
-    audio_fresh();
-    s_rec_hold = true;
-    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_LONG_MS), kode_error());
-    TEST_ASSERT_TRUE(wait_parked());
+    bool idle = false;
 
-    fake_time_reset();
-    fake_time_delay_hook(&stops_only_hook);
-    TEST_ASSERT_FALSE(kode_audio_record_stop());
+    audio_fresh();
+    s_mic_held    = TEST_SHORT_FRAMES;
+    s_mic_park_at = 1U;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_FULL_MS), kode_error());
+    TEST_ASSERT_TRUE(wait_parked());
+    s_naps = 0U;
+    fake_time_delay_hook(&two_gates);
+    idle = kode_audio_record_stop();
     fake_time_delay_hook(NULL);
-    stops_take();
-    TEST_ASSERT_EQUAL_STRING("audio is busy", kode_error());
-    TEST_ASSERT_EQUAL_UINT32(TEST_STOP_TRIES, s_rec_stops);
-    TEST_ASSERT_TRUE(kode_sys_time_ms() >= KODE_AUDIO_BUSY_MS);
-    TEST_ASSERT_TRUE(kode_audio_record_status().recording);
+
+    TEST_ASSERT_TRUE(idle);
+    TEST_ASSERT_FALSE(kode_audio_record_status().recording);
+    TEST_ASSERT_EQUAL_UINT32(TEST_CHUNK_FRAMES + TEST_SHORT_FRAMES, kode_audio_record_status().frames);
     audio_done();
 }
 
@@ -2379,7 +3442,7 @@ TEST_CASE("a sound or a tone during a background recording is refused at once an
           "[kode_audio_standard]")
 {
     audio_fresh();
-    s_rec_hold = true;
+    s_mic_park_at = 1U;
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_record_start(TEST_REC_LONG_MS), kode_error());
     TEST_ASSERT_TRUE(wait_parked());
 
@@ -2390,8 +3453,11 @@ TEST_CASE("a sound or a tone during a background recording is refused at once an
     TEST_ASSERT_EQUAL_STRING("audio is busy: a recording is running", kode_error());
     TEST_ASSERT_FALSE(kode_audio_tone(TEST_TONE_HZ, TEST_SHORT_TONE_MS));
     TEST_ASSERT_EQUAL_STRING("audio is busy: a recording is running", kode_error());
+    TEST_ASSERT_FALSE(kode_audio_mic_open());
+    TEST_ASSERT_EQUAL_STRING("audio is busy: a recording is running", kode_error());
     TEST_ASSERT_EQUAL_UINT32(0U, kode_sys_time_ms());
     TEST_ASSERT_EQUAL_UINT32(0U, s_opens);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_opens);
 
     /* Settings still work, and the recording is still there. */
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_set("volume", TEST_VOLUME_PCT), kode_error());
@@ -2589,8 +3655,7 @@ TEST_CASE("every other sound and recording is refused at once while the stream i
     TEST_ASSERT_EQUAL_STRING(TEST_STREAM_BUSY, kode_error());
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, kode_sys_time_ms(), "none of them waited");
     TEST_ASSERT_EQUAL_UINT32(1U, s_opens);
-    TEST_ASSERT_EQUAL_UINT32(0U, s_recs);
-    TEST_ASSERT_EQUAL_UINT32(0U, s_rec_files);
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_opens);
 
     /* The settings take no turn, and the speaker is free once it is closed. */
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_set("volume", TEST_VOLUME_PCT), kode_error());
@@ -2663,5 +3728,339 @@ TEST_CASE("a speaker that never answers a stream's open is reported, and the nex
     s_answer_audio = true;
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_stream_open(1U), kode_error());
     TEST_ASSERT_TRUE_MESSAGE(kode_audio_stream_close(), kode_error());
+    audio_done();
+}
+
+/* ---- The microphone a task reads itself ----------------------------------------
+ *
+ * kode_audio_mic_open(), _read() and _close(): the stream turned round. The
+ * recording has no length of its own, what is read has no holes, and while it
+ * runs every other sound and recording is refused at once. One that ended by
+ * itself leaves the codec to the rest and what it held to its reader.
+ */
+
+#define TEST_MIC_FRAMES 960U  /**< Frames one read of a microphone case asks for: 20 ms. */
+#define TEST_MIC_MS     250U  /**< How long such a read may wait for them, ms.           */
+#define TEST_MIC_SOME   100U  /**< Frames that had arrived when a wait ran out.          */
+
+/** @brief What every call fails with while the app's microphone records. */
+#define TEST_MIC_BUSY "audio is busy: the microphone is open"
+
+/** @brief What a read or a close fails with when the microphone is not open. */
+#define TEST_MIC_NONE "the microphone is not open"
+
+/** @brief What the read that finds a reader too slow fails with. */
+#define TEST_MIC_LATE "the recording ended: the microphone was not read for 5 s"
+
+/** @brief Whether @p frames hold @p n frames of the recording from frame @p from on. */
+static bool mic_is(const int16_t *frames, uint32_t from, uint32_t n)
+{
+    bool same = true;
+
+    for ( uint32_t i = 0U; same && (i < n); i++ )
+    {
+        same = (smp(TEST_SEED_REC, from + i) == frames[i]);
+    }
+    return same;
+}
+
+TEST_CASE("a microphone read in two pieces hands them over in order through one open and one close",
+          "[kode_audio_standard][mic]")
+{
+    static int16_t frames[TEST_MIC_FRAMES];
+    uint32_t       got = 0U;
+
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    TEST_ASSERT_EQUAL_STRING("", kode_error());
+
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_read(frames, TEST_MIC_FRAMES, TEST_MIC_MS, &got), kode_error());
+    TEST_ASSERT_EQUAL_STRING("", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(TEST_MIC_FRAMES, got);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(TEST_MIC_MS, s_mic_ms, "the wait is the caller's");
+    TEST_ASSERT_TRUE(mic_is(frames, 0U, TEST_MIC_FRAMES));
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_read(frames, TEST_MIC_FRAMES, 0U, NULL), kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_ms);
+    TEST_ASSERT_TRUE(mic_is(frames, TEST_MIC_FRAMES, TEST_MIC_FRAMES));
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_opens);
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_closes);
+
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_closes);
+    audio_done();
+}
+
+TEST_CASE("a read or a close with no microphone open is refused and reaches nothing",
+          "[kode_audio_standard][mic]")
+{
+    static int16_t frames[TEST_MIC_FRAMES];
+    uint32_t       got = TEST_MIC_FRAMES;
+
+    audio_fresh();
+    TEST_ASSERT_FALSE(kode_audio_mic_read(frames, TEST_MIC_FRAMES, TEST_MIC_MS, &got));
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_NONE, kode_error());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, got, "a refused read brought nothing");
+    TEST_ASSERT_FALSE(kode_audio_mic_close());
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_NONE, kode_error());
+
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    TEST_ASSERT_FALSE(kode_audio_mic_read(NULL, TEST_MIC_FRAMES, TEST_MIC_MS, NULL));
+    TEST_ASSERT_EQUAL_STRING("no room to record into", kode_error());
+    TEST_ASSERT_FALSE(kode_audio_mic_read(frames, 0U, TEST_MIC_MS, NULL));
+    TEST_ASSERT_EQUAL_STRING("no room to record into", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_reads);
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
+    TEST_ASSERT_FALSE(kode_audio_mic_close());
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_NONE, kode_error());
+    audio_done();
+}
+
+TEST_CASE("a read whose wait runs out says how far it got, and the microphone stays open",
+          "[kode_audio_standard][mic]")
+{
+    static int16_t frames[TEST_MIC_FRAMES];
+    uint32_t       got = 0U;
+
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    s_mic_give   = TEST_MIC_SOME;
+    s_mic_end_rc = KODE_TIMEOUT;
+    TEST_ASSERT_FALSE(kode_audio_mic_read(frames, TEST_MIC_FRAMES, TEST_MIC_MS, &got));
+    TEST_ASSERT_EQUAL_STRING("100 of 960 frames have arrived", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(TEST_MIC_SOME, got);
+    TEST_ASSERT_TRUE(mic_is(frames, 0U, TEST_MIC_SOME));
+
+    s_mic_give = UINT32_MAX;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_read(frames, TEST_MIC_FRAMES, TEST_MIC_MS, &got), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(mic_is(frames, TEST_MIC_SOME, TEST_MIC_FRAMES), "with no hole after it");
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
+    audio_done();
+}
+
+TEST_CASE("a second open while the microphone is open is refused at once",
+          "[kode_audio_standard][mic]")
+{
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    fake_time_reset();
+    TEST_ASSERT_FALSE(kode_audio_mic_open());
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_BUSY, kode_error());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, kode_sys_time_ms(), "it does not wait for the microphone");
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_opens);
+
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
+    audio_done();
+}
+
+TEST_CASE("every other sound and recording is refused at once while the microphone is open",
+          "[kode_audio_standard][mic]")
+{
+    static int16_t buf[TEST_SAMPLES_FRAMES];
+
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+
+    fake_time_reset();
+    TEST_ASSERT_FALSE(kode_audio_play("flash/a.wav"));
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_BUSY, kode_error());
+    TEST_ASSERT_FALSE(kode_audio_play_start("flash/a.wav"));
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_BUSY, kode_error());
+    TEST_ASSERT_FALSE(kode_audio_tone(TEST_TONE_HZ, TEST_SHORT_TONE_MS));
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_BUSY, kode_error());
+    TEST_ASSERT_FALSE(kode_audio_play_samples(buf, TEST_SAMPLES_FRAMES));
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_BUSY, kode_error());
+    TEST_ASSERT_FALSE(kode_audio_stream_open(1U));
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_BUSY, kode_error());
+    TEST_ASSERT_FALSE(kode_audio_record_file("flash/r.wav", TEST_REC_MS));
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_BUSY, kode_error());
+    TEST_ASSERT_FALSE(kode_audio_record_samples(buf, TEST_SAMPLES_FRAMES, TEST_REC_MS, NULL));
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_BUSY, kode_error());
+    TEST_ASSERT_FALSE(kode_audio_record_start(TEST_REC_MS));
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_BUSY, kode_error());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, kode_sys_time_ms(), "none of them waited");
+    TEST_ASSERT_EQUAL_UINT32(0U, s_opens);
+    TEST_ASSERT_EQUAL_UINT32(1U, s_mic_opens);
+
+    /* The settings take no turn, and the codec is free once it is closed. */
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_set("volume", TEST_VOLUME_PCT), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_tone(TEST_TONE_HZ, TEST_SHORT_TONE_MS), kode_error());
+    audio_done();
+}
+
+TEST_CASE("the microphone is refused at once while the stream is open, a sound plays or a recording runs",
+          "[kode_audio_standard][mic]")
+{
+    const wav_t w = wav_plain(TEST_SEED_A, TEST_LONG_FRAMES);
+
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_stream_open(1U), kode_error());
+    TEST_ASSERT_FALSE(kode_audio_mic_open());
+    TEST_ASSERT_EQUAL_STRING(TEST_STREAM_BUSY, kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_stream_close(), kode_error());
+
+    put_wav("a.wav", &w);
+    s_park_at = s_writes + 1U;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_play_start("flash/a.wav"), kode_error());
+    TEST_ASSERT_TRUE(wait_parked());
+    TEST_ASSERT_FALSE(kode_audio_mic_open());
+    TEST_ASSERT_EQUAL_STRING("audio is busy: a sound is playing", kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, s_mic_opens);
+    audio_done();
+}
+
+/* A reader that falls behind loses no frame of what it was given: the ring
+ * ends the recording, and the codec is the others' before the last is read. */
+TEST_CASE("a microphone read too late ends, and what it held is still read",
+          "[kode_audio_standard][mic]")
+{
+    static int16_t frames[TEST_MIC_FRAMES];
+    uint32_t       got = 0U;
+
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    s_mic_now    = 0U;   /* its ring ran full */
+    s_mic_give   = TEST_MIC_FRAMES + TEST_MIC_SOME;
+    s_mic_end_rc = KODE_NO_RESOURCES;
+
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_read(frames, TEST_MIC_FRAMES, TEST_MIC_MS, &got), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_tone(TEST_TONE_HZ, TEST_SHORT_TONE_MS), kode_error());
+
+    TEST_ASSERT_FALSE(kode_audio_mic_read(frames, TEST_MIC_FRAMES, TEST_MIC_MS, &got));
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_LATE, kode_error());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(TEST_MIC_SOME, got, "the last of them came with the reason");
+    TEST_ASSERT_TRUE(mic_is(frames, TEST_MIC_FRAMES, TEST_MIC_SOME));
+    TEST_ASSERT_FALSE(kode_audio_mic_read(frames, TEST_MIC_FRAMES, TEST_MIC_MS, &got));
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_LATE, kode_error());
+    TEST_ASSERT_EQUAL_UINT32(0U, got);
+
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0U, s_mic_closes, "there was nothing left to close");
+    audio_done();
+}
+
+TEST_CASE("a microphone that failed and one that was ended say so on the read",
+          "[kode_audio_standard][mic]")
+{
+    static int16_t frames[TEST_MIC_FRAMES];
+
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    s_mic_give   = 0U;
+    s_mic_end_rc = KODE_IO_ERROR;
+    TEST_ASSERT_FALSE(kode_audio_mic_read(frames, TEST_MIC_FRAMES, TEST_MIC_MS, NULL));
+    TEST_ASSERT_EQUAL_STRING("the microphone failed", kode_error());
+    s_mic_end_rc = KODE_DENIED;
+    TEST_ASSERT_FALSE(kode_audio_mic_read(frames, TEST_MIC_FRAMES, TEST_MIC_MS, NULL));
+    TEST_ASSERT_EQUAL_STRING("the recording was ended", kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
+    audio_done();
+}
+
+/* The task that forgot its microphone never reads again and never closes: its
+ * ring ran full, and the codec is everybody's again all the same. */
+TEST_CASE("a forgotten microphone does not keep the codec, and a new one opens",
+          "[kode_audio_standard][mic]")
+{
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    s_mic_now = 0U;
+    fake_time_reset();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_tone(TEST_TONE_HZ, TEST_SHORT_TONE_MS), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_sys_time_ms() < KODE_AUDIO_BUSY_MS, "without waiting for it");
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    TEST_ASSERT_EQUAL_UINT32(2U, s_mic_opens);
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
+    audio_done();
+}
+
+TEST_CASE("a microphone that ended by itself closes while another task's recording keeps the turn",
+          "[kode_audio_standard][mic]")
+{
+    uint32_t got = 1U;
+
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    s_mic_now     = 0U;   /* nobody read it */
+    s_mic_park_at = 2U;
+    task_begin(&rec_sd_task);
+    TEST_ASSERT_EQUAL_INT(pdTRUE, xSemaphoreGive(s_task_go));
+    TEST_ASSERT_TRUE(wait_parked());
+
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(atomic_load(&s_is_parked), "the other task's records on");
+    TEST_ASSERT_FALSE(kode_audio_mic_read(s_samples, TEST_MIC_FRAMES, 0U, &got));
+    TEST_ASSERT_EQUAL_STRING("the microphone is not open", kode_error());
+    task_stop();
+    TEST_ASSERT_TRUE_MESSAGE(s_task_ok, s_task_error);
+    audio_done();
+}
+
+TEST_CASE("the microphone's open says why it was refused, and the next one works",
+          "[kode_audio_standard][mic]")
+{
+    audio_fresh();
+    s_mic_open_rc = KODE_NO_RESOURCES;
+    TEST_ASSERT_FALSE(kode_audio_mic_open());
+    TEST_ASSERT_EQUAL_STRING("out of memory", kode_error());
+    s_mic_open_rc = KODE_IO_ERROR;
+    TEST_ASSERT_FALSE(kode_audio_mic_open());
+    TEST_ASSERT_EQUAL_STRING("the microphone failed", kode_error());
+    TEST_ASSERT_FALSE(kode_audio_mic_close());
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_NONE, kode_error());
+
+    s_mic_open_rc = KODE_OK;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
+    audio_done();
+}
+
+TEST_CASE("a microphone that never answers its open is reported, and the next open works",
+          "[kode_audio_standard][mic]")
+{
+    audio_fresh();
+    s_answer_audio = false;
+    TEST_ASSERT_FALSE(kode_audio_mic_open());
+    TEST_ASSERT_EQUAL_STRING("the microphone did not answer", kode_error());
+    drain(AO_Audio);
+
+    s_answer_audio = true;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
+    audio_done();
+}
+
+TEST_CASE("a microphone that never answers its close is reported, and is not the app's any more",
+          "[kode_audio_standard][mic]")
+{
+    audio_fresh();
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    s_answer_audio = false;
+    TEST_ASSERT_FALSE(kode_audio_mic_close());
+    TEST_ASSERT_EQUAL_STRING("the microphone did not answer", kode_error());
+    drain(AO_Audio);
+    TEST_ASSERT_FALSE(kode_audio_mic_close());
+    TEST_ASSERT_EQUAL_STRING(TEST_MIC_NONE, kode_error());
+
+    s_answer_audio = true;
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
+    audio_done();
+}
+
+TEST_CASE("the microphone is busy past the bound while another holds the codec, and works after",
+          "[kode_audio_standard][mic]")
+{
+    audio_fresh();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_audio_stream_open(KODE_SYS_AUDIO_RATE_HZ, 1U));
+    fake_time_reset();
+    TEST_ASSERT_FALSE(kode_audio_mic_open());
+    TEST_ASSERT_EQUAL_STRING("audio is busy", kode_error());
+    TEST_ASSERT_TRUE(kode_sys_time_ms() >= KODE_AUDIO_BUSY_MS);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kode_block_audio_stream_close());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_open(), kode_error());
+    TEST_ASSERT_TRUE_MESSAGE(kode_audio_mic_close(), kode_error());
     audio_done();
 }

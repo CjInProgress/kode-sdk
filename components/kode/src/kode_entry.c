@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /**
  * @file kode_entry.c
- * @brief kode_enter(), kode_err_set(), kode_error(), kode_retry() and the shared name comparison.
+ * @brief kode_enter(), kode_err_set(), kode_error(), kode_retry(), the shared name comparison
+ *        and the warning of an unknown name.
  */
 #include "kode_entry.h"
 
+#include <limits.h>
 /* cppcheck-suppress misra-c2012-17.1 ; a printf-style error text needs a variable argument list, bounded by vsnprintf() */
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -20,6 +23,7 @@
 #include "kode_sys_internal.h"
 #include "khal_sync.h"
 #include "khal_system.h"
+#include "khal_utf8.h"
 #include "kqp.h"
 #include "kaos.h"
 
@@ -39,17 +43,24 @@ KAOS_WEAK void kode_tag_state_free(struct kode_tag_state *s);
 /** @brief Bytes of KODE_ELLIPSIS. */
 #define KODE_ELLIPSIS_LEN 3U
 
-/** @brief Mask that isolates the marker bits of a UTF-8 byte. */
-#define UTF8_CONT_MASK 0xC0U
-
-/** @brief What those bits read on a continuation byte (10xxxxxx). */
-#define UTF8_CONT_BITS 0x80U
-
 /** @brief The distance between an ASCII capital and its lower-case letter. */
 #define KODE_ASCII_CASE_GAP ('a' - 'A')
 
+/** @brief What the rescue path gets the first time an interrupt calls kode.h. */
+#define KODE_ISR_REFUSED_LINE "kodeOS: a kode.h call from an interrupt was refused; kode.h is for tasks\r\n"
+
+/** @brief What the rescue path gets the first time a call comes before the scheduler runs. */
+#define KODE_EARLY_REFUSED_LINE "kodeOS: a kode.h call before the scheduler runs was refused; a global's " \
+                                "initialiser or a constructor is too early: make it from setup() or app_main()\r\n"
+
 /** @brief What kode_error() answers when the task has no text. */
 static const char s_no_error[] = "";
+
+_Static_assert((size_t)KODE_NAME_KINDS <= (sizeof(uint32_t) * (size_t)CHAR_BIT),
+               "one bit per kind of name fits kode_name_warned");
+
+/* cppcheck-suppress misra-c2012-8.7 ; external so a host case can clear it, as kode_sys_init_once is */
+_Atomic uint32_t kode_name_warned;
 
 /**
  * @brief Free a task's state when the task ends.
@@ -86,17 +97,27 @@ static void kode_task_free(void *p)
     }
 }
 
+/* Before the scheduler runs there is no task, and so no slot to read or
+ * write: the task's state is NULL, and every caller already treats NULL as
+ * no state. */
+
 kode_task_t *kode_task_get(void)
 {
-    /* cppcheck-suppress misra-c2012-11.5 ; the slot holds the kode_task_t kode_task_ensure() put there */
-    return (kode_task_t *)khal_task_slot_get();
+    kode_task_t *task = NULL;
+
+    if ( khal_scheduler_started() )
+    {
+        /* cppcheck-suppress misra-c2012-11.5 ; the slot holds the kode_task_t kode_task_ensure() put there */
+        task = (kode_task_t *)khal_task_slot_get();
+    }
+    return task;
 }
 
 kode_task_t *kode_task_ensure(void)
 {
     kode_task_t *task = kode_task_get();
 
-    if ( NULL == task )
+    if ( (NULL == task) && khal_scheduler_started() )
     {
         /* cppcheck-suppress misra-c2012-11.5 ; the allocator returns void *; the block is a kode_task_t */
         task = (kode_task_t *)khal_alloc_psram(sizeof(void *), sizeof(*task));
@@ -111,13 +132,25 @@ kode_task_t *kode_task_ensure(void)
 
 const char *kode_error(void)
 {
+    /** @brief What kode_error() answers before the scheduler runs, when there is no task. */
+    static const char s_early_error[] =
+        "a kode.h call before the scheduler runs was refused; make it from setup() or app_main()";
     const kode_task_t *const task = kode_task_get();
+    const char              *text = s_no_error;
 
-    if ( NULL == task )
+    if ( !khal_scheduler_started() )
     {
-        return s_no_error;
+        text = s_early_error;
     }
-    return task->error;
+    else if ( (NULL != task) && task->failed )
+    {
+        text = task->error;
+    }
+    else
+    {
+        /* No failure to tell. */
+    }
+    return text;
 }
 
 /**
@@ -129,12 +162,8 @@ const char *kode_error(void)
  */
 static void error_cut(char *buf)
 {
-    size_t at = KODE_ERROR_MAX - 1U - KODE_ELLIPSIS_LEN;
+    const size_t at = khal_utf8_fit(buf, KODE_ERROR_MAX - 1U - KODE_ELLIPSIS_LEN);
 
-    while ( (0U < at) && (((uint8_t)buf[at] & UTF8_CONT_MASK) == UTF8_CONT_BITS) )
-    {
-        --at;
-    }
     (void)memcpy(&buf[at], KODE_ELLIPSIS, KODE_ELLIPSIS_LEN);
     buf[at + KODE_ELLIPSIS_LEN] = '\0';
 }
@@ -149,6 +178,7 @@ void kode_err_set(const char *fmt, ...)
     }
     char *const buf = task->error;
 
+    task->failed = true;
     /* cppcheck-suppress misra-c2012-17.1 ; the list is handed straight to vsnprintf() */
     va_list ap;
     /* cppcheck-suppress misra-c2012-17.1 ; the same list */
@@ -171,31 +201,79 @@ void kode_err_set(const char *fmt, ...)
     }
 }
 
+void kode_name_unknown_warn(kode_name_kind_t kind)
+{
+    const uint32_t first_bit = 1U;
+
+    if ( KODE_NAME_KINDS > kind )
+    {
+        const uint32_t bit = first_bit << (uint32_t)kind;
+        /* cppcheck-suppress misra-c2012-17.3 ; <stdatomic.h>'s generic: the compiler sees it declared, cppcheck does not */
+        const uint32_t was = atomic_fetch_or(&kode_name_warned, bit);
+
+        if ( 0U == (was & bit) )
+        {
+            KLOG_W(TAG, "%s", kode_error());
+        }
+    }
+}
+
 bool kode_enter(const char *name)
 {
-    const char *ao = NULL;
-    const char *who = s_no_error;
+    /* Set once an interrupt's call has been said on the rescue path. */
+    static atomic_bool isr_said;
+    /* Set once a call before the scheduler has been said on the rescue path. */
+    static atomic_bool early_said;
+
+    const char *ao      = NULL;
+    const char *who     = s_no_error;
+    bool        entered = false;
 
     if ( NULL != name )
     {
         who = name;
     }
-    if ( kqp_current_is_ao(&ao) )
+    /* The interrupt first: from one, the current task is the task it
+     * interrupted. An interrupt has no task state to write, so it gets the
+     * failure alone, and the rescue path one fixed line per boot. */
+    if ( khal_in_isr() )
+    {
+        /* cppcheck-suppress misra-c2012-17.3 ; <stdatomic.h>'s generic: the compiler sees it declared, cppcheck does not */
+        if ( !atomic_exchange(&isr_said, true) )
+        {
+            kode_log_emergency(KODE_ISR_REFUSED_LINE);
+        }
+    }
+    /* Before the scheduler there is no task either (a C++ global's
+     * initialiser runs then): the same failure, and its own line. */
+    else if ( !khal_scheduler_started() )
+    {
+        /* cppcheck-suppress misra-c2012-17.3 ; <stdatomic.h>'s generic: the compiler sees it declared, cppcheck does not */
+        if ( !atomic_exchange(&early_said, true) )
+        {
+            kode_log_emergency(KODE_EARLY_REFUSED_LINE);
+        }
+    }
+    else if ( kqp_current_is_ao(&ao) )
     {
         kode_err_set("%s was called from an Active Object (%s); kode.h calls "
                      "block - call kode_sys_* instead", who, ao);
         KLOG_E(TAG, "%s", kode_error());
-        return false;
     }
-    kode_init();
-
-    kode_task_t *const task = kode_task_get();
-
-    if ( NULL != task )
+    else
     {
-        task->error[0] = '\0';
+        kode_init();
+
+        kode_task_t *const task = kode_task_get();
+
+        if ( NULL != task )
+        {
+            /* The text stays: the call may be reading it as an argument. */
+            task->failed = false;
+        }
+        entered = true;
     }
-    return true;
+    return entered;
 }
 
 char kode_ascii_lower(char c)
@@ -214,7 +292,7 @@ bool kode_name_is(const char *name, const char *word)
     size_t i = 0U;
 
     while ( ('\0' != name[i]) && ('\0' != word[i])
-           && (kode_ascii_lower(name[i]) == word[i]) )
+           && (kode_ascii_lower(name[i]) == kode_ascii_lower(word[i])) )
     {
         i++;
     }

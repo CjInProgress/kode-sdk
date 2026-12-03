@@ -33,7 +33,8 @@ typedef struct {
  * the events lock, and the task reads them after. */
 /** @brief The standard layer's per-task state. */
 typedef struct kode_task {
-    char               error[KODE_ERROR_MAX];   /**< Text of the last failure; "" if none.      */
+    char               error[KODE_ERROR_MAX];   /**< Text of the last failure, kept until the next one. */
+    bool               failed;                  /**< The last kode.h call failed: @c error says why. */
     khal_sem_t         wait_sem;                /**< Signalled when the awaited event arrives;
                                                  *   created on the first wait.                */
     bool               waiting;                 /**< On the list of waiting tasks.              */
@@ -55,14 +56,16 @@ typedef struct kode_task {
 /**
  * @brief The calling task's state, if it has one.
  *
- * @return The struct; NULL if the task never needed one.
+ * @return The struct; NULL if the task never needed one, and before the
+ *         scheduler runs, when there is no task.
  */
 kode_task_t *kode_task_get(void);
 
 /**
  * @brief The calling task's state, taken from PSRAM on the first need.
  *
- * @return The struct, zeroed on its first call; NULL if PSRAM has none to give.
+ * @return The struct, zeroed on its first call; NULL if PSRAM has none to
+ *         give, and before the scheduler runs.
  */
 kode_task_t *kode_task_ensure(void);
 

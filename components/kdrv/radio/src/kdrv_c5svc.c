@@ -40,6 +40,8 @@ static struct {
     svc_slot_t   slot[KODE_SVC_COUNT];      /**< One per service.          */
     bool         info_ok;                   /**< info holds an answer.     */
     kode_info_t  info;                      /**< The last INFO answer.     */
+    bool         drops_ok;                  /**< drops holds the C5's word. */
+    uint32_t     drops;                     /**< What it threw away.       */
 } s_svc;
 
 /**
@@ -96,6 +98,37 @@ static void deliver_event(const kode_hdr_t *h, const uint8_t *pay)
     cb(h->service, h->op, h->status, pay, (size_t)h->len, ctx);
 }
 
+/**
+ * @brief Keep the count of packets the C5 threw away, and warn when it grew.
+ * @param h   The event's header: KODE_SELF_EVT_DROPS.
+ * @param pay Its payload.
+ */
+static void note_drops(const kode_hdr_t *h, const uint8_t *pay)
+{
+    kode_self_drops_t d;
+    uint32_t          before = 0U;
+
+    if ( sizeof(d) > h->len )
+    {
+        return;
+    }
+    /* cppcheck-suppress misra-c2012-21.15 ; the wire is bytes; kode_self_drops_t is packed and its size asserted */
+    (void)memcpy(&d, pay, sizeof(d));
+    khal_mutex_lock(s_svc.state);
+    if ( s_svc.drops_ok && (s_svc.drops <= d.total) )
+    {
+        before = s_svc.drops;   /* a lower count is a C5 that started again */
+    }
+    s_svc.drops    = d.total;
+    s_svc.drops_ok = true;
+    khal_mutex_unlock(s_svc.state);
+    if ( before < d.total )
+    {
+        KLOG_W(TAG, "packets the C5 threw away: %lu more, %lu since its boot",
+               (unsigned long)(d.total - before), (unsigned long)d.total);
+    }
+}
+
 /** @brief Every answer and event from the C5, on esp-hosted's thread. */
 static void on_peer(const uint8_t *data, size_t len, void *ctx)
 {
@@ -127,6 +160,10 @@ static void on_peer(const uint8_t *data, size_t len, void *ctx)
     {
         /* Unasked: the C5 says it, whether or not a request is out. It is
          * never an answer, so it neither completes nor is judged by one. */
+        if ( (KODE_SVC_SELF == h.service) && (KODE_SELF_EVT_DROPS == h.op) )
+        {
+            note_drops(&h, &data[sizeof(h)]);
+        }
         deliver_event(&h, &data[sizeof(h)]);
         return;
     }
@@ -327,6 +364,7 @@ void kdrv_c5svc_forget(void)
         s_svc.slot[i].in_flight = false;
     }
     s_svc.info_ok      = false;
+    s_svc.drops_ok     = false;
     khal_mutex_unlock(s_svc.state);
 }
 
@@ -343,6 +381,24 @@ bool kdrv_c5svc_info(kode_info_t *out)
     {
         (void)memcpy(out, &s_svc.info, sizeof(*out));
         ok = true;
+    }
+    khal_mutex_unlock(s_svc.state);
+    return ok;
+}
+
+bool kdrv_c5svc_drops(uint32_t *total)
+{
+    bool ok = false;
+
+    if ( (NULL == total) || (!s_svc.ready) )
+    {
+        return false;
+    }
+    khal_mutex_lock(s_svc.state);
+    if ( s_svc.drops_ok )
+    {
+        *total = s_svc.drops;
+        ok     = true;
     }
     khal_mutex_unlock(s_svc.state);
     return ok;

@@ -33,6 +33,7 @@ static struct {
     bool             adv_hidden;
     bool             adv_pulsed;
     bool             secure;
+    bool             away;
     char             name[KDRV_BLE_ADV_MAX];  /**< What set_scan_rsp() named. */
     unsigned         conn_rest;   /**< kdrv_ble_conn_calm(true) calls.  */
     unsigned         conn_awake;  /**< kdrv_ble_conn_calm(false) calls. */
@@ -366,9 +367,19 @@ bool kdrv_ble_link_secure(void)
     return s_b.secure;
 }
 
+bool kdrv_ble_link_turned_away(void)
+{
+    return s_b.away;
+}
+
 void fake_ble_secure(bool secure)
 {
     s_b.secure = secure;
+}
+
+void fake_ble_turned_away(bool away)
+{
+    s_b.away = away;
 }
 
 void fake_ble_adv_end(void)

@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -16,6 +17,7 @@
 
 #include "kdrv_sd.h"
 #include "khal_time.h"
+#include "khal_utf8.h"
 #include "kdrv_fs.h"
 #include "kode_log.h"
 
@@ -25,10 +27,18 @@
  * handle for both until copying existed, and copying is exactly the pair: a
  * reader and a writer at the same instant. AO_Storage is the only caller and
  * it is one thread, so what these two are is a copy loop rather than a race -
- * nothing here is any more concurrent than it was with one. */
-static FILE *s_read;    /**< kdrv_storage_open_path()   */
-static FILE *s_write;   /**< kdrv_storage_create_path() */
-static bool  s_read_fs; /**< s_read is a file of the internal volume. */
+ * nothing here is any more concurrent than it was with one.
+ *
+ * The reader is a descriptor, not a stream. On the board off_t and long are
+ * 32 bits and signed, and the C library's fseek() fails every position from
+ * 2 GiB on; lseek() hands the offset to FatFs, whose file pointer and file
+ * size are unsigned 32-bit, so a FAT32 file reads whole, up to 4 GiB - 1. */
+#define KDRV_STORAGE_NO_FD         (-1)        /**< s_read holds no file. */
+#define KDRV_STORAGE_LSEEK_FAILED  ((off_t)-1) /**< lseek()'s failure; also 4 GiB - 1 in a 32-bit off_t. */
+
+static int   s_read = KDRV_STORAGE_NO_FD; /**< kdrv_storage_open_path()   */
+static FILE *s_write;                     /**< kdrv_storage_create_path() */
+static bool  s_read_fs;                   /**< s_read is a file of the internal volume. */
 
 /* Whether the two above are one copy rather than two unrelated files. See
  * the Copying section at the end of this file; it lives up here because
@@ -81,19 +91,13 @@ void kdrv_storage_unmount(kdrv_medium_t m)
 
 kode_status_t kdrv_storage_card_rest(void)
 {
-    kode_status_t rc;
-
     if ( kdrv_sd_mounted() )
     {
         kdrv_sd_unmount();
         /* It was there: the next look for a file brings it back. */
         s_sd_tried = false;
     }
-    rc = kdrv_sd_park();
-    /* A file asked for at once would power the card again before it had
-     * lost its supply: it stays off for as long as a supply cycle keeps it. */
-    khal_delay_ms(KDRV_SD_POWER_OFF_MS);
-    return rc;
+    return kdrv_sd_park();
 }
 
 bool kdrv_storage_mounted(kdrv_medium_t m)
@@ -217,18 +221,56 @@ kdrv_medium_t kdrv_storage_medium_of(const char *vpath)
     return KDRV_MEDIUM_COUNT;
 }
 
+/** @brief Bytes below this are control characters. FatFs ends a path at one
+ *         and keeps the name up to it, so the rest would be dropped unsaid. */
+#define VPATH_FIRST_PRINTABLE  0x20U
+/** @brief DEL, the one control character above the printable range; FatFs
+ *         refuses it. */
+#define VPATH_DEL              0x7FU
+/** @brief The printable characters FatFs refuses in a name, and '\\', which
+ *         it reads as a separator. */
+#define VPATH_REFUSED          "\"*:<>?|\\"
+
+/**
+ * @brief Whether FAT refuses @p c in a name, or reads it as something else.
+ *
+ * FatFs's own rule (create_name() in ff.c, R0.16): it refuses DEL and the
+ * characters in VPATH_REFUSED, reads '\\' as a separator, and stops the path
+ * at a control character, keeping the name up to it.
+ *
+ * @param c One byte of a name; never '/' or the terminator.
+ * @return true when a name holding it is refused.
+ */
+static bool vpath_char_refused(char c)
+{
+    unsigned char const u = (unsigned char)c;
+
+    return (VPATH_FIRST_PRINTABLE > u) || (VPATH_DEL == u)
+           || (NULL != strchr(VPATH_REFUSED, (int)u));
+}
+
 /**
  * @brief Is @p vpath the absolute, normalised shape this layer promises?
  *
  * The header states the contract - absolute, no ".", no "..", no empty
- * component, no trailing separator except the root - and this is where it is
- * enforced, in the one function every path call already goes through. It was
- * a contract nothing checked: the console's own resolver normalises before it
- * asks, so the console could never break it, but the facade hands an app's
- * string straight down, and "/storage/../.." would have been walked out
- * of the tree by libc without anything in kodeOS objecting. Checking it here
- * rather than at each door means a caller that arrives later is covered by
- * construction instead of by remembering.
+ * component, no trailing separator except the root, no name FAT will not
+ * take - and this is where it is enforced, in the one function every path
+ * call already goes through. It was a contract nothing checked: the console's
+ * own resolver normalises before it asks, so the console could never break
+ * it, but the facade hands an app's string straight down, and
+ * "/storage/../.." would have been walked out of the tree by libc without
+ * anything in kodeOS objecting. Checking it here rather than at each door
+ * means a caller that arrives later is covered by construction instead of by
+ * remembering.
+ *
+ * A name FAT will not take is refused here for the same reason. FatFs answers
+ * it with FR_INVALID_NAME, which reaches this file as EINVAL, a failure the
+ * callers cannot tell from a card that will not answer; refused here, the
+ * caller hears that the path is wrong. A name of dots and spaces alone is one
+ * of them (FatFs strips trailing dots and spaces, and nothing is left), and
+ * that one rule also covers ".", ".." and the empty component. A path that is
+ * not well-formed UTF-8 is another: FatFs takes names in UTF-8
+ * (CONFIG_FATFS_API_ENCODING_UTF_8) and refuses one it cannot decode.
  *
  * @param vpath The virtual path. NULL is not accepted; callers check first.
  * @return true when the path may be mapped.
@@ -243,36 +285,50 @@ static bool vpath_is_canonical(const char *vpath)
     {
         return true;
     }
-
-    size_t const len = strlen(vpath);
-    if ( '/' == vpath[len - 1U] )
+    if ( !khal_utf8_valid(vpath) )
     {
         return false;
     }
 
-    size_t start = 1U;
+    size_t const len   = strlen(vpath);
+    bool         blank = true;  /* the name so far is dots and spaces only */
     for ( size_t i = 1U; i <= len; ++i )
     {
-        if ( ('/' != vpath[i]) && ('\0' != vpath[i]) )
+        char const c = vpath[i];
+
+        if ( ('/' == c) || ('\0' == c) )
         {
-            continue;
+            if ( blank )
+            {
+                return false;
+            }
+            blank = true;
         }
-        size_t const n = i - start;
-        if ( 0U == n )
-        {
-            return false;
-        }
-        if ( (1U == n) && ('.' == vpath[start]) )
-        {
-            return false;
-        }
-        if ( (2U == n) && ('.' == vpath[start]) && ('.' == vpath[start + 1U]) )
+        else if ( vpath_char_refused(c) )
         {
             return false;
         }
-        start = i + 1U;
+        else if ( ('.' != c) && (' ' != c) )
+        {
+            blank = false;
+        }
+        else
+        {
+            /* a dot or a space: the name stays as blank as it was */
+        }
     }
     return true;
+}
+
+bool kdrv_storage_path_valid(const char *vpath)
+{
+    bool ok = false;
+
+    if ( NULL != vpath )
+    {
+        ok = vpath_is_canonical(vpath);
+    }
+    return ok;
 }
 
 /**
@@ -864,7 +920,7 @@ static bool real_on_fs(const char *real)
 
 kode_status_t kdrv_storage_open_path(const char *path, uint32_t *size)
 {
-    if ( (NULL == path) || (NULL == size) || (NULL != s_read) )
+    if ( (NULL == path) || (NULL == size) || (KDRV_STORAGE_NO_FD != s_read) )
     {
         return KODE_DENIED;
     }
@@ -876,30 +932,37 @@ kode_status_t kdrv_storage_open_path(const char *path, uint32_t *size)
         return rc;
     }
 
-    FILE *f = fopen(real, "rb");
-    if ( NULL == f )
+    int const fd = open(real, O_RDONLY);
+    if ( 0 > fd )
     {
         return KODE_ERROR;
     }
 
-    (void)fseek(f, 0, SEEK_END);
-    long const len = ftell(f);
-    (void)fseek(f, 0, SEEK_SET);
-    if ( 0 >= len )
+    /* FatFs's size is unsigned 32-bit and st_size a 32-bit off_t, so from
+     * 2 GiB on it arrives negative; read back unsigned it is the size. */
+    struct stat st;
+    if ( fstat(fd, &st) != 0 )
+    {
+        (void)close(fd);
+        KLOG_E(TAG, "'%s' has no size", path);
+        return KODE_ERROR;
+    }
+    uint32_t const len = (uint32_t)st.st_size;
+    if ( 0U == len )
     {
         /* KODE_DENIED, not KODE_ERROR: the file IS here, it is just not
          * usable. Telling the operator it was not found would send them
          * looking for a file they are staring at - and this is exactly what
          * a counterfeit card leaves behind, so it is a field condition
          * rather than a corner. */
-        (void)fclose(f);
+        (void)close(fd);
         KLOG_E(TAG, "'%s' is empty", path);
         return KODE_DENIED;
     }
 
-    s_read    = f;
+    s_read    = fd;
     s_read_fs = real_on_fs(real);
-    *size     = (uint32_t)len;
+    *size     = len;
     return KODE_OK;
 }
 
@@ -957,27 +1020,48 @@ kode_status_t kdrv_storage_open(const char *name, uint32_t *size,
 
 kode_status_t kdrv_storage_read(void *buf, size_t max, size_t *got)
 {
-    if ( (NULL == s_read) || (NULL == buf) || (NULL == got) )
+    if ( (KDRV_STORAGE_NO_FD == s_read) || (NULL == buf) || (NULL == got) )
     {
         return KODE_DENIED;
     }
-    size_t const n = fread(buf, 1U, max, s_read);
-    if ( (n < max) && (ferror(s_read) != 0) )
+    /* read() stops short on a failure that came after some bytes, and
+     * answers -1 only on the next call: read until the chunk is full, the
+     * file ends (0) or a call fails, so a short count is the end alone. */
+    /* cppcheck-suppress misra-c2012-11.5 ; the caller's buffer holds bytes */
+    uint8_t *const bytes = (uint8_t *)buf;
+    size_t         done  = 0U;
+    bool           ended = false;
+
+    while ( (done < max) && !ended )
     {
-        *got = 0U;
-        return KODE_ERROR;
+        ssize_t const n = read(s_read, &bytes[done], max - done);
+        if ( 0 > n )
+        {
+            *got = 0U;
+            return KODE_ERROR;
+        }
+        ended = (0 == n);
+        done += (size_t)n;
     }
-    *got = n;
+    *got = done;
     return KODE_OK;
 }
 
 kode_status_t kdrv_storage_seek(uint32_t offset)
 {
-    if ( NULL == s_read )
+    if ( KDRV_STORAGE_NO_FD == s_read )
     {
         return KODE_ERROR;
     }
-    if ( fseek(s_read, (long)offset, SEEK_SET) != 0 )
+
+    /* From 2 GiB on the offset goes down as a negative 32-bit off_t (GCC
+     * converts modulo 2^32) and FatFs takes it back as the unsigned offset.
+     * lseek() answers the position the same way, so it is read back
+     * unsigned: 4 GiB - 1 comes back as the failure value, and only errno
+     * tells the two apart. */
+    errno = 0;
+    off_t const at = lseek(s_read, (off_t)offset, SEEK_SET);
+    if ( ((uint32_t)at != offset) || ((KDRV_STORAGE_LSEEK_FAILED == at) && (0 != errno)) )
     {
         return KODE_ERROR;
     }
@@ -989,19 +1073,26 @@ static char s_write_path[KDRV_REAL_PATH_MAX];
 
 bool kdrv_storage_fs_files_open(void)
 {
-    return ((NULL != s_read) && s_read_fs)
+    return ((KDRV_STORAGE_NO_FD != s_read) && s_read_fs)
         || ((NULL != s_write) && real_on_fs(s_write_path));
 }
 
-/* Whether the open write is an append onto a file that may already have held
- * good data, as opposed to a truncating create that started the file from
- * nothing. kdrv_storage_discard() reads this to decide whether removing
- * s_write_path whole is undoing this session's write or destroying a
- * caller's pre-existing file along with it - see the note on discard() in the
- * header for why the two cases cannot be treated the same. */
-static bool s_write_append;
+/* Whether the open write is onto a file that may already have held good data -
+ * an append, or a write over the start - as opposed to a truncating create
+ * that started the file from nothing. kdrv_storage_discard() reads this to
+ * decide whether removing s_write_path whole is undoing this session's write
+ * or destroying a caller's pre-existing file along with it - see the note on
+ * discard() in the header for why the two cases cannot be treated the same. */
+static bool s_write_onto;
 
-kode_status_t kdrv_storage_create_path(const char *path, bool append)
+/**
+ * @brief Open @p path for writing. No fallback.
+ * @param path Absolute, normalised, virtual.
+ * @param mode fopen()'s.
+ * @param onto The file may hold data this write did not put there.
+ * @return As kdrv_storage_create_path().
+ */
+static kode_status_t path_write_open(const char *path, const char *mode, bool onto)
 {
     /* The writer alone. A read in flight used to be refused here too, and
      * only because there was one handle to be in the way - not because
@@ -1018,12 +1109,6 @@ kode_status_t kdrv_storage_create_path(const char *path, bool append)
     if ( KODE_OK != rc )
     {
         return rc;
-    }
-
-    const char *mode = "wb";
-    if ( append )
-    {
-        mode = "ab";
     }
 
     FILE *f = fopen(real, mode);
@@ -1043,8 +1128,24 @@ kode_status_t kdrv_storage_create_path(const char *path, bool append)
     /* The real path, not the virtual one: kdrv_storage_discard() hands this
      * straight to remove(), which knows nothing about this layer's tree. */
     (void)snprintf(s_write_path, sizeof(s_write_path), "%s", real);
-    s_write_append = append;
+    s_write_onto = onto;
     return KODE_OK;
+}
+
+kode_status_t kdrv_storage_create_path(const char *path, bool append)
+{
+    const char *mode = "wb";
+
+    if ( append )
+    {
+        mode = "ab";
+    }
+    return path_write_open(path, mode, append);
+}
+
+kode_status_t kdrv_storage_over_path(const char *path)
+{
+    return path_write_open(path, "r+b", true);
 }
 
 kode_status_t kdrv_storage_create(const char *name, kdrv_medium_t first,
@@ -1093,12 +1194,12 @@ kode_status_t kdrv_storage_create(const char *name, kdrv_medium_t first,
 
 void kdrv_storage_discard(void)
 {
-    /* The name and the append flag are both taken before closing, because
+    /* The name and s_write_onto are both taken before closing, because
      * closing forgets both. That order is what keeps this function honest: it
      * can only ever act on the file that was open when it was called, and
      * only in the way that file was opened. */
     char       path[KDRV_REAL_PATH_MAX];
-    bool const was_append = s_write_append;
+    bool const onto = s_write_onto;
     (void)snprintf(path, sizeof(path), "%s", s_write_path);
 
     /* The status is ignored here and nowhere else. kdrv_storage_close()
@@ -1107,8 +1208,8 @@ void kdrv_storage_discard(void)
      * file, and to no caller of this one: a discard is already on its way to
      * removing that file, so "some of it did not land" is news about bytes
      * that are about to stop existing. The one case where it would matter is
-     * an append, and there the removal is refused below for a reason that
-     * has nothing to do with how the close went. */
+     * a file that was there, and there the removal is refused below for a
+     * reason that has nothing to do with how the close went. */
     (void)kdrv_storage_close();
 
     if ( '\0' == path[0] )
@@ -1116,9 +1217,10 @@ void kdrv_storage_discard(void)
         return;
     }
 
-    if ( was_append )
+    if ( onto )
     {
-        /* create_path(path, true) can reopen a file that already held good
+        /* over_path() opens a file whose data is somebody else's, and
+         * create_path(path, true) can reopen a file that already held good
          * data - a log from an earlier session, a capture resumed after a
          * reset - and this function's contract is to undo the write that
          * just failed, not to take the rest of the file down with it.
@@ -1128,7 +1230,7 @@ void kdrv_storage_discard(void)
          * removal is refused here instead of quietly carrying the old
          * assumption forward into the day something calls this after an
          * append - `write append=on` and `file_put` both will. */
-        KLOG_W(TAG, "discard: '%s' was opened for append, leaving it in place",
+        KLOG_W(TAG, "discard: '%s' was there before this write, leaving it in place",
                path);
         return;
     }
@@ -1157,14 +1259,14 @@ kode_status_t kdrv_storage_close(void)
 {
     kode_status_t rc = KODE_OK;
 
-    if ( NULL != s_read )
+    if ( KDRV_STORAGE_NO_FD != s_read )
     {
-        /* A reader's close is the only fclose() in this file whose answer is
+        /* A reader's close is the only close in this file whose answer is
          * genuinely worth nothing: there is no buffer of ours waiting to
          * reach the medium, so the worst it can report is an error the read
          * calls already returned. */
-        (void)fclose(s_read);
-        s_read    = NULL;
+        (void)close(s_read);
+        s_read    = KDRV_STORAGE_NO_FD;
         s_read_fs = false;
     }
 
@@ -1217,7 +1319,7 @@ kode_status_t kdrv_storage_close(void)
      * for a write that failed half way - remove a file that had been written
      * and closed cleanly, because nothing said a write was what was open.
      * create() then close() then open() then discard() deleted the first
-     * file; both halves are ordinary operations. The append flag is reset for
+     * file; both halves are ordinary operations. s_write_onto is reset for
      * the same reason and on the same schedule: it describes the write that
      * just ended, not whatever opens next. Cleared after the log lines above,
      * which need to be able to name the file they are complaining about.
@@ -1230,7 +1332,7 @@ kode_status_t kdrv_storage_close(void)
      * copy, which is what a host case does when an assertion abandons it
      * half way. */
     s_write_path[0]  = '\0';
-    s_write_append   = false;
+    s_write_onto     = false;
     s_copying        = false;
     return rc;
 }

@@ -669,3 +669,101 @@ TEST_CASE("a disc holds its whole outline, for every radius, and is whole and sy
         guards_hold();
     }
 }
+
+/* ---- A block of pixels --------------------------------------------------------- */
+
+/** @brief The grid of the block cases. */
+#define BLOCK_GRID_W 5U
+#define BLOCK_GRID_H 4U
+
+/** @brief The largest block the cases copy, and the pixels of one row of its buffer. */
+#define BLOCK_W_MAX  7U
+#define BLOCK_H_MAX  6U
+#define BLOCK_STRIDE 9U
+
+/** @brief What the source holds past a row's block and past its last row: never copied. */
+#define BLOCK_PAST 0xEEEEU
+
+/** @brief The source pixel (col, row): no two alike, none of them black or BLOCK_PAST. */
+static uint16_t block_src(uint32_t col, uint32_t row)
+{
+    return (uint16_t)(0x0101U + (row * 0x0100U) + col);
+}
+
+TEST_CASE("a block lands whole, at its place, by rows a stride apart", "[kode_canvas_t]")
+{
+    static const uint16_t PX[] = {
+        0x1111U, 0x2222U, 0x3333U, BLOCK_PAST,
+        0x4444U, 0x5555U, 0x6666U, BLOCK_PAST,
+    };
+
+    grid_make(BLOCK_GRID_W, BLOCK_GRID_H);
+    kode_raster_copy(&s_grid, 1, 2, PX, 4U, 3U, 2U);
+    for ( uint32_t y = 0U; BLOCK_GRID_H > y; y++ )
+    {
+        for ( uint32_t x = 0U; BLOCK_GRID_W > x; x++ )
+        {
+            uint16_t want = 0U;
+
+            if ( (2U <= y) && (1U <= x) && (4U > x) )
+            {
+                want = PX[((y - 2U) * 4U) + (x - 1U)];
+            }
+            TEST_ASSERT_EQUAL_HEX16(want, s_grid.px[(y * BLOCK_GRID_W) + x]);
+        }
+    }
+    guards_hold();
+}
+
+TEST_CASE("a block is clipped at every edge, whatever its size and place", "[kode_canvas_t]")
+{
+    static uint16_t src[BLOCK_STRIDE * BLOCK_H_MAX];
+
+    for ( uint32_t i = 0U; (BLOCK_STRIDE * BLOCK_H_MAX) > i; i++ )
+    {
+        src[i] = block_src(i % BLOCK_STRIDE, i / BLOCK_STRIDE);
+    }
+    for ( uint32_t w = 0U; BLOCK_W_MAX >= w; w++ )
+    {
+        for ( uint32_t h = 0U; BLOCK_H_MAX >= h; h++ )
+        {
+            for ( int32_t x = -9; 9 >= x; x++ )
+            {
+                for ( int32_t y = -8; 8 >= y; y++ )
+                {
+                    grid_make(BLOCK_GRID_W, BLOCK_GRID_H);
+                    kode_raster_copy(&s_grid, x, y, src, BLOCK_STRIDE, w, h);
+                    for ( int32_t at = 0; (int32_t)(BLOCK_GRID_W * BLOCK_GRID_H) > at; at++ )
+                    {
+                        const int32_t col  = (at % (int32_t)BLOCK_GRID_W) - x;
+                        const int32_t row  = (at / (int32_t)BLOCK_GRID_W) - y;
+                        uint16_t      want = 0U;
+
+                        if ( (0 <= col) && ((int32_t)w > col) && (0 <= row) && ((int32_t)h > row) )
+                        {
+                            want = block_src((uint32_t)col, (uint32_t)row);
+                        }
+                        TEST_ASSERT_EQUAL_HEX16(want, s_grid.px[at]);
+                    }
+                    guards_hold();
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("a block far off the grid draws nothing", "[kode_canvas_t]")
+{
+    static const uint16_t PX[] = { INK, INK, INK, INK };
+
+    grid_make(BLOCK_GRID_W, BLOCK_GRID_H);
+    kode_raster_copy(&s_grid, KODE_DRAW_RANGE, 0, PX, 2U, 2U, 2U);
+    kode_raster_copy(&s_grid, 0, KODE_DRAW_RANGE, PX, 2U, 2U, 2U);
+    kode_raster_copy(&s_grid, -KODE_DRAW_RANGE, 0, PX, 2U, 2U, 2U);
+    kode_raster_copy(&s_grid, 0, -KODE_DRAW_RANGE, PX, 2U, 2U, 2U);
+    for ( uint32_t i = 0U; (BLOCK_GRID_W * BLOCK_GRID_H) > i; i++ )
+    {
+        TEST_ASSERT_EQUAL_HEX16(0U, s_grid.px[i]);
+    }
+    guards_hold();
+}

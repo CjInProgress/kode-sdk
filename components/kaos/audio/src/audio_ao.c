@@ -57,13 +57,15 @@ _Static_assert(KODE_AUDIO_GUARD_MS > ((KDRV_ES8311_BUF_SECONDS * AUDIO_MS_PER_S)
 typedef enum {
     ACT_NONE = 0,
     ACT_TONE,    /**< A tone somebody asked for.                          */
-    ACT_PLAY,    /**< The facade is playing a buffer and waiting.         */
-    ACT_REC,     /**< The facade is recording into a buffer and waiting.  */
+    ACT_PLAY,    /**< An Active Object is playing its buffer.             */
+    ACT_REC,     /**< An Active Object is recording into its buffer.      */
     ACT_REC_FILE,/**< Recording, and then writing it out as a file.        */
     ACT_ROW,     /**< The production row.                                 */
     ACT_CLOSE,   /**< The board is going to sleep; the codec is closing.  */
     ACT_STREAM,  /**< The facade's stream is open: the codec is its until
                   *   the stream is closed and has drained.               */
+    ACT_MIC,     /**< The microphone's reader is open: the codec is its
+                  *   until its recording ends.                           */
 } act_t;
 
 /**
@@ -76,12 +78,12 @@ typedef enum {
 typedef struct {
     bool        busy;  /**< Somebody is waiting.                          */
     uint32_t   *rc;    /**< Where the outcome goes, as a kode_status_t.   */
-    uint32_t   *got;   /**< Recording: how many frames arrived. May be NULL. */
+    uint32_t   *got;   /**< The reader's open: its recording's number. May be NULL. */
     khal_sem_t  done;
     uint32_t    gen;
     uint32_t   *ack;
     QActive    *who;   /**< An ask's AO, answered with @c rsp or @c file; else NULL. */
-    AudioDoneEvt    *rsp;   /**< A play's, recording's or stream's answer. */
+    AudioDoneEvt    *rsp;   /**< Any other ask's answer.                  */
     AudioFileRspEvt *file;  /**< A file recording's answer.               */
     bool        late;  /**< The guard fired on a lent recording: answered
                         *   KODE_TIMEOUT once the worker lets go of it.   */
@@ -123,10 +125,9 @@ typedef struct {
     char     path[KODE_PATH_MAX]; /**< ACT_REC_FILE: where it is going.    */
     uint32_t bytes;               /**< ACT_REC_FILE: how long the file is. */
     uint32_t rec_ms;              /**< ACT_REC_FILE: how much sound.       */
-    uint32_t *bytes_out;          /**< A waiting task's copy of it.        */
     bool     rec_stop_held;       /**< A stop came while no RECORD was in flight. */
-    QActive *stream_who;          /**< ACT_STREAM: the ask's AO that opened it;
-                                   *   NULL for the waiting path.           */
+    QActive *opener;              /**< ACT_STREAM, ACT_MIC: the ask's AO that
+                                   *   opened it; NULL for the waiting path. */
 #if CONFIG_KODE_LOWPOWER
     uint8_t  lp_who;              /**< The id lowpower_join() gave.         */
     bool     lp_wait;             /**< A round waits for the close to end.  */
@@ -211,6 +212,8 @@ enum {
     AUDIO_ASK_FILE,      /**< audio_record_file_ask()  */
     AUDIO_ASK_OPEN,      /**< audio_stream_open_ask()  */
     AUDIO_ASK_CLOSE,     /**< audio_stream_close_ask() */
+    AUDIO_ASK_MIC_OPEN,  /**< audio_mic_open_ask()     */
+    AUDIO_ASK_MIC_CLOSE, /**< audio_mic_close_ask()    */
     AUDIO_ASK_KINDS      /**< How many there are.      */
 };
 
@@ -219,6 +222,10 @@ static kaos_ask_door_t s_audio_doors[AUDIO_ASK_KINDS];
 
 /** @brief The priority of the AO whose ask opened the stream; 0 for none or the waiting path. */
 static atomic_uint_least8_t s_audio_stream_asker;
+
+/** @brief The priority of the AO whose ask opened the reader last opened, its
+ *         recording running or ended; 0 for none or the waiting path. */
+static atomic_uint_least8_t s_audio_mic_asker;
 
 /**
  * @brief The door an answer belongs to, by its signal.
@@ -249,6 +256,14 @@ static uint8_t audio_ask_kind(QSignal sig)
     {
         kind = (uint8_t)AUDIO_ASK_CLOSE;
     }
+    else if ( (QSignal)AUDIO_MIC_OPEN_RSP_SIG == sig )
+    {
+        kind = (uint8_t)AUDIO_ASK_MIC_OPEN;
+    }
+    else if ( (QSignal)AUDIO_MIC_CLOSE_RSP_SIG == sig )
+    {
+        kind = (uint8_t)AUDIO_ASK_MIC_CLOSE;
+    }
     else
     {
         /* AUDIO_INFO_RSP_SIG */
@@ -267,7 +282,7 @@ static void audio_ask_answer(QActive *who, QEvt const *rsp)
 }
 
 /**
- * @brief Answer an ask of the play, recording or stream kind.
+ * @brief Answer an ask of the play, recording, stream or reader kind.
  * @param who    The asking AO.
  * @param rsp    Its answer.
  * @param rc     The outcome.
@@ -287,7 +302,8 @@ static void audio_ask_done(QActive *who, AudioDoneEvt *rsp, kode_status_t rc, ui
  *
  * @param me     The AO.
  * @param rc     What to tell them.
- * @param frames How many frames moved; only a recording reads it.
+ * @param frames How many frames moved, or the number of the recording a
+ *               reader opened.
  */
 static void wake(Audio * const me, kode_status_t rc, uint32_t frames)
 {
@@ -382,8 +398,14 @@ static void act_end(Audio * const me, kode_status_t rc, uint32_t frames)
     {
         (void)QTimeEvt_disarm(&me->idle);
         atomic_store(&s_audio_stream_asker, 0U);
-        me->stream_who = NULL;
     }
+    if ( ACT_MIC == me->act )
+    {
+        /* Whatever ended it, its job included, nothing more goes in: a read
+         * that waits is let go. Its opener keeps what the ring holds. */
+        kdrv_es8311_mic_end();
+    }
+    me->opener = NULL;
     wake(me, rc, frames);
     me->act           = ACT_NONE;
     me->opening       = false;
@@ -629,20 +651,17 @@ void audio_info_request(void *out, khal_sem_t done, uint32_t gen,
 }
 
 /**
- * @brief Post one of a waiter's buffer requests, or wake the caller at once.
+ * @brief Post one of a waiter's requests, or wake the caller at once.
  *
- * @param sig    The request: a recording, or the stream's open or close.
- * @param buf    The caller's frames.
- * @param frames How many to play, or the most to record.
- * @param got    Where the count goes. May be NULL.
- * @param rc     Where the outcome goes.
- * @param done   The semaphore to signal.
- * @param gen    The caller's tag.
- * @param ack    Where @p gen is written back.
+ * @param sig  The request: the stream's or the reader's open or close.
+ * @param got  Where the reader's number goes. May be NULL.
+ * @param rc   Where the outcome goes.
+ * @param done The semaphore to signal.
+ * @param gen  The caller's tag.
+ * @param ack  Where @p gen is written back.
  */
-static void buf_request(enum_t sig, int16_t *buf, uint32_t frames,
-                        uint32_t *got, uint32_t *rc, khal_sem_t done,
-                        uint32_t gen, uint32_t *ack)
+static void wait_request(enum_t sig, uint32_t *got, uint32_t *rc, khal_sem_t done,
+                         uint32_t gen, uint32_t *ack)
 {
     AudioBufEvt *e = Q_NEW_X(AudioBufEvt, 0U, sig);
 
@@ -664,8 +683,8 @@ static void buf_request(enum_t sig, int16_t *buf, uint32_t frames,
         }
         return;
     }
-    e->buf    = buf;
-    e->frames = frames;
+    e->buf    = NULL;
+    e->frames = 0U;
     e->got    = got;
     e->rc     = rc;
     e->done   = done;
@@ -676,57 +695,43 @@ static void buf_request(enum_t sig, int16_t *buf, uint32_t frames,
     QACTIVE_POST(AO_Audio, &e->super, NULL);
 }
 
-void audio_record_file_request(const char *path, uint32_t ms, uint32_t *rc,
-                               uint32_t *bytes, khal_sem_t done, uint32_t gen,
-                               uint32_t *ack)
+void audio_record_file_request(const char *path, uint32_t ms)
 {
     AudioFileReqEvt *e = Q_NEW_X(AudioFileReqEvt, 0U, AUDIO_REC_FILE_REQ_SIG);
 
     if ( NULL == e )
     {
-        if ( NULL != rc )
-        {
-            *rc = (uint32_t)KODE_NO_RESOURCES;
-        }
-        if ( NULL != ack )
-        {
-            *ack = gen;
-        }
-        if ( NULL != done )
-        {
-            khal_sem_signal(done);
-        }
         return;
     }
     (void)snprintf(e->path, sizeof(e->path), "%s", path);
-    e->ms    = ms;
-    e->rc    = rc;
-    e->bytes = bytes;
-    e->done  = done;
-    e->gen   = gen;
-    e->ack   = ack;
-    e->who   = NULL;
-    e->rsp   = NULL;
+    e->ms  = ms;
+    e->who = NULL;
+    e->rsp = NULL;
     QACTIVE_POST(AO_Audio, &e->super, NULL);
-}
-
-void audio_record_request(int16_t *buf, uint32_t frames, uint32_t *got,
-                          uint32_t *rc, khal_sem_t done, uint32_t gen,
-                          uint32_t *ack)
-{
-    buf_request(AUDIO_REC_REQ_SIG, buf, frames, got, rc, done, gen, ack);
 }
 
 void audio_stream_open_request(uint32_t *rc, khal_sem_t done, uint32_t gen,
                                uint32_t *ack)
 {
-    buf_request(AUDIO_STREAM_OPEN_REQ_SIG, NULL, 0U, NULL, rc, done, gen, ack);
+    wait_request(AUDIO_STREAM_OPEN_REQ_SIG, NULL, rc, done, gen, ack);
 }
 
 void audio_stream_close_request(uint32_t *rc, khal_sem_t done, uint32_t gen,
                                 uint32_t *ack)
 {
-    buf_request(AUDIO_STREAM_CLOSE_REQ_SIG, NULL, 0U, NULL, rc, done, gen, ack);
+    wait_request(AUDIO_STREAM_CLOSE_REQ_SIG, NULL, rc, done, gen, ack);
+}
+
+void audio_mic_open_request(uint32_t *id, uint32_t *rc, khal_sem_t done, uint32_t gen,
+                            uint32_t *ack)
+{
+    wait_request(AUDIO_MIC_OPEN_REQ_SIG, id, rc, done, gen, ack);
+}
+
+void audio_mic_close_request(uint32_t *rc, khal_sem_t done, uint32_t gen,
+                             uint32_t *ack)
+{
+    wait_request(AUDIO_MIC_CLOSE_REQ_SIG, NULL, rc, done, gen, ack);
 }
 
 void audio_rec_stop_request(void)
@@ -771,11 +776,11 @@ kode_status_t audio_info_ask(QActive *who)
 }
 
 /**
- * @brief Post one of the buffer asks: a play, a recording, a stream's open or close.
+ * @brief Post one of the buffer asks: a play, a recording, a stream's or a reader's open or close.
  * @param sig    The request's signal.
  * @param rsig   Its answer's signal.
  * @param who    The asking AO.
- * @param buf    The lent frames; NULL for the stream.
+ * @param buf    The lent frames; NULL for the stream and the reader.
  * @param frames How many.
  * @return As the asks in kaos.h.
  */
@@ -835,15 +840,41 @@ kode_status_t audio_stream_close_ask(QActive *who)
     return buf_ask(AUDIO_STREAM_CLOSE_REQ_SIG, AUDIO_STREAM_CLOSE_RSP_SIG, who, NULL, 0U);
 }
 
-bool audio_stream_writer_is(QActive const *who)
+kode_status_t audio_mic_open_ask(QActive *who)
+{
+    return buf_ask(AUDIO_MIC_OPEN_REQ_SIG, AUDIO_MIC_OPEN_RSP_SIG, who, NULL, 0U);
+}
+
+kode_status_t audio_mic_close_ask(QActive *who)
+{
+    return buf_ask(AUDIO_MIC_CLOSE_REQ_SIG, AUDIO_MIC_CLOSE_RSP_SIG, who, NULL, 0U);
+}
+
+/**
+ * @brief Whether an opener's mark is @p who's.
+ * @param mark The mark: s_audio_stream_asker or s_audio_mic_asker.
+ * @param who  An AO. May be NULL, or not started.
+ * @return true when @p who's ask left it.
+ */
+static bool asker_is(atomic_uint_least8_t *mark, QActive const *who)
 {
     bool is = false;
 
     if ( (NULL != who) && (0U != who->prio) )
     {
-        is = (atomic_load(&s_audio_stream_asker) == who->prio);
+        is = (atomic_load(mark) == who->prio);
     }
     return is;
+}
+
+bool audio_stream_writer_is(QActive const *who)
+{
+    return asker_is(&s_audio_stream_asker, who);
+}
+
+bool audio_mic_reader_is(QActive const *who)
+{
+    return asker_is(&s_audio_mic_asker, who);
 }
 
 kode_status_t audio_record_file_ask(QActive *who, const char *path, uint32_t ms)
@@ -867,14 +898,9 @@ kode_status_t audio_record_file_ask(QActive *who, const char *path, uint32_t ms)
         return kaos_ask_cancel(&s_audio_doors[AUDIO_ASK_FILE], who, &a->super);
     }
     (void)snprintf(e->path, sizeof(e->path), "%s", path);
-    e->ms    = ms;
-    e->rc    = NULL;
-    e->bytes = NULL;
-    e->done  = NULL;
-    e->gen   = 0U;
-    e->ack   = NULL;
-    e->who   = who;
-    e->rsp   = a;
+    e->ms  = ms;
+    e->who = who;
+    e->rsp = a;
     return kaos_ask_post(&s_audio_doors[AUDIO_ASK_FILE], who, AO_Audio, &e->super, &a->super,
                          KQP_AUDIO_CMD_MARGIN);
 }
@@ -1296,9 +1322,8 @@ static void say_busy(const char *what, uint32_t const *rc, khal_sem_t done,
 /**
  * @brief Say how a recording to a file ended, to everyone who cares.
  *
- * Published as well as delivered, because the two audiences are different:
- * a task is asleep on the waiter, and the console is holding a command open
- * with no idea who answered it.
+ * An ask is answered to its AO. Anybody else's is published: the console
+ * holds a command open with no idea who answered it.
  *
  * @param me The AO.
  * @param rc How it went.
@@ -1306,15 +1331,9 @@ static void say_busy(const char *what, uint32_t const *rc, khal_sem_t done,
 static void file_done(Audio * const me, kode_status_t rc)
 {
     AudioFileRspEvt *e;
-    uint32_t const   bytes = me->bytes;
-    QActive * const  who   = me->wait.who;
+    QActive * const  who = me->wait.who;
     AudioFileRspEvt * const a = me->wait.file;
 
-    if ( NULL != me->bytes_out )
-    {
-        *me->bytes_out = bytes;
-    }
-    me->bytes_out = NULL;
     if ( KODE_OK != rc )
     {
         me->bytes = 0U;
@@ -1349,8 +1368,7 @@ static void file_done(Audio * const me, kode_status_t rc)
  *
  * Answered through the request's own fields and path. Do not touch the state
  * the activity in flight owns (me->wait, me->act, me->path, the counters, the
- * guard). Both audiences are answered: the waiter, in wake()'s order (outcome,
- * length, generation, semaphore, each optional), and the published response.
+ * guard). As file_done(): an ask to its AO, anybody else published.
  *
  * @param me The AO, as the publisher.
  * @param q  The refused request.
@@ -1372,23 +1390,6 @@ static void file_refuse(Audio * const me, AudioFileReqEvt const * const q,
         audio_ask_answer(q->who, &a->super);
         return;
     }
-    if ( NULL != q->rc )
-    {
-        *q->rc = (uint32_t)rc;
-    }
-    if ( NULL != q->bytes )
-    {
-        *q->bytes = 0U;
-    }
-    if ( NULL != q->ack )
-    {
-        *q->ack = q->gen;
-    }
-    if ( NULL != q->done )
-    {
-        khal_sem_signal(q->done);
-    }
-
     e = Q_NEW_X(AudioFileRspEvt, 0U, AUDIO_FILE_RSP_SIG);
     if ( NULL == e )
     {
@@ -1596,6 +1597,25 @@ static void buf_refuse(AudioBufEvt const * const q, kode_status_t rc)
 }
 
 /**
+ * @brief Keep who waits on the activity, until wake() answers them.
+ * @param me The AO.
+ * @param q  Their request.
+ */
+static void wait_take(Audio * const me, AudioBufEvt const * const q)
+{
+    me->wait.busy = true;
+    me->wait.rc   = q->rc;
+    me->wait.got  = q->got;
+    me->wait.done = q->done;
+    me->wait.gen  = q->gen;
+    me->wait.ack  = q->ack;
+    me->wait.who  = q->who;
+    me->wait.rsp  = q->rsp;
+    me->wait.file = NULL;
+    me->wait.late = false;
+}
+
+/**
  * @brief Take one of the facade's buffer requests, or refuse it now.
  *
  * act_start() is asked FIRST and me->wait is written only once it said yes,
@@ -1606,7 +1626,7 @@ static void buf_refuse(AudioBufEvt const * const q, kode_status_t rc)
  * @param me  The AO.
  * @param q   The request.
  * @param job What to hand the worker.
- * @param act ACT_PLAY or ACT_REC.
+ * @param act ACT_PLAY, ACT_REC, ACT_STREAM or ACT_MIC.
  */
 static void buf_take(Audio * const me, AudioBufEvt const * const q,
                      kdrv_es8311_req_t *job, act_t act)
@@ -1620,16 +1640,7 @@ static void buf_take(Audio * const me, AudioBufEvt const * const q,
         buf_refuse(q, KODE_DENIED);
         return;
     }
-    me->wait.busy = true;
-    me->wait.rc   = q->rc;
-    me->wait.got  = q->got;
-    me->wait.done = q->done;
-    me->wait.gen  = q->gen;
-    me->wait.ack  = q->ack;
-    me->wait.who  = q->who;
-    me->wait.rsp  = q->rsp;
-    me->wait.file = NULL;
-    me->wait.late = false;
+    wait_take(me, q);
 }
 
 /**
@@ -1647,12 +1658,138 @@ static void stream_started(Audio * const me)
 {
     audio_guard_stop(me);
     stream_idle_start(me, KODE_SYS_AUDIO_STREAM_IDLE_MS);
-    if ( NULL != me->stream_who )
+    if ( NULL != me->opener )
     {
         /* Published before the answer, so the opener's first write finds it. */
-        atomic_store(&s_audio_stream_asker, me->stream_who->prio);
+        atomic_store(&s_audio_stream_asker, me->opener->prio);
     }
     wake(me, KODE_OK, 0U);
+}
+
+/**
+ * @brief The reader's job is with the worker: tell whoever opened it.
+ *
+ * Like the stream, a recording that is read has no end to guard until
+ * somebody ends it. It needs no idle count: a reader that stops reading fills
+ * the ring, and the job ends with it.
+ *
+ * @param me The AO.
+ */
+static void mic_started(Audio * const me)
+{
+    audio_guard_stop(me);
+    if ( NULL != me->opener )
+    {
+        /* Published before the answer, so the opener's first read finds it. */
+        atomic_store(&s_audio_mic_asker, me->opener->prio);
+    }
+    wake(me, KODE_OK, kdrv_es8311_mic_id());
+}
+
+/**
+ * @brief The reader's job has ended: say why when nobody asked it to.
+ * @param rc What the job answered.
+ */
+static void mic_say_end(kode_status_t rc)
+{
+    if ( KODE_NO_RESOURCES == rc )
+    {
+        KLOG_W(TAG, "the microphone's recording ended: nobody read it for %u s",
+               (unsigned)KDRV_ES8311_MIC_SECONDS);
+    }
+    else if ( KODE_OK != rc )
+    {
+        KLOG_E(TAG, "the microphone's recording ended: the codec failed (%u)", (unsigned)rc);
+    }
+    else
+    {
+        /* Ended as asked. */
+    }
+}
+
+/**
+ * @brief AUDIO_MIC_OPEN_REQ_SIG: empty the ring and start the reader's job.
+ *
+ * The ring is emptied and opened only once the codec is known to be free, so
+ * a refused open leaves the recording of whoever holds the codec as it was.
+ *
+ * @param me The AO.
+ * @param q  The request.
+ */
+static void mic_open(Audio * const me, AudioBufEvt const * const q)
+{
+    kdrv_es8311_req_t job   = { .type = KDRV_ES8311_JOB_MIC };
+    kode_status_t     ready = KODE_DENIED;
+
+    if ( act_free(me) )
+    {
+        /* Before the ring: a reader that asks from here on is not the one
+         * whose recording this empties. */
+        atomic_store(&s_audio_mic_asker, 0U);
+        ready = kdrv_es8311_mic_reset();
+    }
+    else
+    {
+        say_busy("the microphone's reader", q->rc, q->done, q->ack, q->who);
+    }
+    if ( KODE_OK != ready )
+    {
+        buf_refuse(q, ready);
+        return;
+    }
+    buf_take(me, q, &job, ACT_MIC);
+    if ( ACT_MIC != me->act )
+    {
+        /* Refused by the worker after all: a read would wait for a job that
+         * never started. */
+        kdrv_es8311_mic_end();
+        return;
+    }
+    me->opener = q->who;
+    if ( !me->opening )
+    {
+        mic_started(me);
+    }
+    /* Otherwise the codec is opening first; job_done() starts the reader and
+     * answers once it has. */
+}
+
+/**
+ * @brief AUDIO_MIC_CLOSE_REQ_SIG: end the recording, or refuse.
+ *
+ * Refused when no reader records, when another asker opened it, and while its
+ * open is still owed an answer. The answer is the end of the job, which the
+ * guard armed here bounds. A close nobody waits for ends the recording also
+ * while its open is owed: it is the one a caller that gave the open up leaves.
+ *
+ * @param me The AO.
+ * @param q  The request.
+ */
+static void mic_close(Audio * const me, AudioBufEvt const * const q)
+{
+    bool const owed   = (ACT_MIC == me->act) && (me->wait.busy || me->opening);
+    bool const nobody = (NULL == q->who) && (NULL == q->done) && (NULL == q->rc);
+
+    if ( (ACT_MIC == me->act) && (q->who == me->opener) && !owed )
+    {
+        kdrv_es8311_mic_end();
+        wait_take(me, q);
+        audio_guard_start(me);
+    }
+    else if ( owed && nobody && (NULL == me->opener) )
+    {
+        /* The job starts ended and reads nothing. */
+        kdrv_es8311_mic_end();
+    }
+    else
+    {
+        buf_refuse(q, KODE_DENIED);
+    }
+    if ( asker_is(&s_audio_mic_asker, q->who) )
+    {
+        /* Its opener gives it up, the recording ended or not. */
+        atomic_store(&s_audio_mic_asker, 0U);
+    }
 }
 
 /**
@@ -1753,6 +1890,10 @@ static void job_done(Audio * const me, KqpWorkerDoneEvt const * const j)
                 {
                     stream_started(me);
                 }
+                else if ( ACT_MIC == me->act )
+                {
+                    mic_started(me);
+                }
                 else
                 {
                     /* Answered when the job ends, like every other sound. */
@@ -1820,6 +1961,14 @@ static void job_done(Audio * const me, KqpWorkerDoneEvt const * const j)
             act_end(me, rc, r.frames);
             break;
 
+        case KDRV_ES8311_JOB_MIC:
+            /* Whoever closed it is told the codec is free. What ended the
+             * recording is the driver's to say, at the read that finds the
+             * ring empty. */
+            mic_say_end(rc);
+            act_end(me, KODE_OK, 0U);
+            break;
+
         case KDRV_ES8311_JOB_RECORD:
             kdrv_es8311_result(&r);
             if ( ACT_REC_FILE != me->act )
@@ -1876,7 +2025,7 @@ static const char *audio_rest_refusal(Audio const * const me)
     {
         why = "audio test";
     }
-    else if ( (ACT_REC == me->act) || (ACT_REC_FILE == me->act) )
+    else if ( (ACT_REC == me->act) || (ACT_REC_FILE == me->act) || (ACT_MIC == me->act) )
     {
         why = "audio recording";
     }
@@ -2183,7 +2332,9 @@ static QState Audio_dead(Audio * const me, QEvt const * const e)
         case AUDIO_PLAY_REQ_SIG:
         case AUDIO_REC_REQ_SIG:
         case AUDIO_STREAM_OPEN_REQ_SIG:
-        case AUDIO_STREAM_CLOSE_REQ_SIG: {
+        case AUDIO_STREAM_CLOSE_REQ_SIG:
+        case AUDIO_MIC_OPEN_REQ_SIG:
+        case AUDIO_MIC_CLOSE_REQ_SIG: {
             /* The same refusal buf_take() gives a busy codec, and for the
              * same reason: a request that is never taken leaves no wait
              * record behind it. A play is answered here too, so a board
@@ -2327,6 +2478,20 @@ static QState Audio_ready(Audio * const me, QEvt const * const e)
                     me->rec_stop_held = true;
                 }
             }
+            else if ( ACT_MIC == me->act )
+            {
+                /* Before the job too: the job that starts ended reads nothing. */
+                kdrv_es8311_mic_end();
+                if ( me->winflight && (KDRV_ES8311_JOB_MIC == me->wreq.type) )
+                {
+                    /* The job's end is what has to answer now, as after a close. */
+                    audio_guard_start(me);
+                }
+            }
+            else
+            {
+                /* Nothing that a stop ends. */
+            }
             status = Q_HANDLED();
             break;
         }
@@ -2354,7 +2519,7 @@ static QState Audio_ready(Audio * const me, QEvt const * const e)
             }
             job.type = KDRV_ES8311_JOB_STREAM;
             buf_take(me, q, &job, ACT_STREAM);
-            me->stream_who = q->who;
+            me->opener = q->who;
             if ( ACT_STREAM != me->act )
             {
                 /* Refused by the worker after all: shut the ring again, or a
@@ -2377,7 +2542,7 @@ static QState Audio_ready(Audio * const me, QEvt const * const e)
         case AUDIO_STREAM_CLOSE_REQ_SIG: {
             AudioBufEvt const * const q = Q_EVT_CAST(AudioBufEvt);
 
-            if ( (ACT_STREAM != me->act) || (q->who != me->stream_who) )
+            if ( (ACT_STREAM != me->act) || (q->who != me->opener) )
             {
                 /* No stream to close: it was never opened, the job has
                  * already ended on its own, or another asker holds it. */
@@ -2398,17 +2563,20 @@ static QState Audio_ready(Audio * const me, QEvt const * const e)
              * the end of the stream's job, which wakes this caller. The guard
              * is armed now because the drain is what has to answer. */
             kdrv_es8311_stream_end();
-            me->wait.busy = true;
-            me->wait.rc   = q->rc;
-            me->wait.got  = q->got;
-            me->wait.done = q->done;
-            me->wait.gen  = q->gen;
-            me->wait.ack  = q->ack;
-            me->wait.who  = q->who;
-            me->wait.rsp  = q->rsp;
-            me->wait.file = NULL;
-            me->wait.late = false;
+            wait_take(me, q);
             audio_guard_start(me);
+            status = Q_HANDLED();
+            break;
+        }
+
+        case AUDIO_MIC_OPEN_REQ_SIG: {
+            mic_open(me, Q_EVT_CAST(AudioBufEvt));
+            status = Q_HANDLED();
+            break;
+        }
+
+        case AUDIO_MIC_CLOSE_REQ_SIG: {
+            mic_close(me, Q_EVT_CAST(AudioBufEvt));
             status = Q_HANDLED();
             break;
         }
@@ -2454,7 +2622,7 @@ static QState Audio_ready(Audio * const me, QEvt const * const e)
              * be named before the shared PSRAM buffer is claimed. */
             if ( !act_free(me) )
             {
-                say_busy("the recording", q->rc, q->done, q->ack, q->who);
+                say_busy("the recording", NULL, NULL, NULL, q->who);
                 file_refuse(me, q, KODE_DENIED);
                 status = Q_HANDLED();
                 break;
@@ -2489,16 +2657,15 @@ static QState Audio_ready(Audio * const me, QEvt const * const e)
             }
 
             me->wait.busy  = true;
-            me->wait.rc    = q->rc;
+            me->wait.rc    = NULL;
             me->wait.got   = NULL;
-            me->wait.done  = q->done;
-            me->wait.gen   = q->gen;
-            me->wait.ack   = q->ack;
+            me->wait.done  = NULL;
+            me->wait.gen   = 0U;
+            me->wait.ack   = NULL;
             me->wait.who   = q->who;
             me->wait.rsp   = NULL;
             me->wait.file  = q->rsp;
             me->wait.late  = false;
-            me->bytes_out  = q->bytes;
             me->bytes      = 0U;
             me->rec_ms     = 0U;
             (void)snprintf(me->path, sizeof(me->path), "%s", q->path);
@@ -2648,11 +2815,11 @@ void Audio_ctor(void)
     (void)memset(me->path,  0, sizeof(me->path));
     me->bytes     = 0U;
     me->rec_ms    = 0U;
-    me->bytes_out = NULL;
     me->rec_stop_held = false;
-    me->stream_who    = NULL;
+    me->opener    = NULL;
     atomic_store(&s_rec_stop_pending, false);
     atomic_store(&s_audio_stream_asker, 0U);
+    atomic_store(&s_audio_mic_asker, 0U);
     for ( uint32_t i = 0U; (uint32_t)SETTING_COUNT > i; i++ )
     {
         atomic_store(&s_setting[i].pending, false);

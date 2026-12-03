@@ -213,6 +213,21 @@ TEST_CASE("the startup order: AO_Boot first, AO_Storage before AO_AppMgr, "
     TEST_ASSERT_LESS_THAN_size_t(radio, display);
 }
 
+/* Whatever links AO_Touch links AO_Display (tools/check_starts.sh, check 4).
+ * AO_Touch subscribes to the panel's state in its initial transition and asks
+ * nothing, so its row comes first: the state AO_Display publishes once the
+ * panel is up finds the subscription in place. */
+TEST_CASE("AO_Touch starts before AO_Display, which publishes the state it waits for",
+          "[kode_init]")
+{
+    size_t const touch   = row_of(&kaos_touch_start);
+    size_t const display = row_of(&kaos_display_start);
+
+    TEST_ASSERT_LESS_THAN_size_t(KODE_SYS_ROWS, display);
+    TEST_ASSERT_LESS_THAN_size_t(display, touch);
+    TEST_ASSERT_TRUE(kode_sys_rows[display].park == &kaos_park_display);
+}
+
 TEST_CASE("this binary links every module, so kode_init() would park nothing",
           "[kode_init]")
 {
@@ -481,6 +496,7 @@ TEST_CASE("touch_subscribe() makes its caller hear AO_Touch's reports",
     touch_subscribe(spy);
     touch.super   = (QEvt)QEVT_INITIALIZER(TOUCH_EVT_SIG);
     touch.pressed = true;
+    touch.remote  = false;
     QACTIVE_PUBLISH(&touch.super, NULL);
 
     TEST_ASSERT_EQUAL_UINT(1U, ao_spy_count());
@@ -570,16 +586,32 @@ TEST_CASE("an absent AO_Touch's park, with AO_Display linked, only claims", "[ko
     owners_return(KBSP_RES_TOUCH, AO_Touch, "AO_Touch", held);
 }
 
+/** @brief Whether SD_PWR was last driven high, which cuts the card's supply. */
+static bool s_supply_off;
+
+/** @brief A drive of SD_PWR, as an output or by its level alone. */
+static kode_status_t supply_level(uint8_t pin, bool level, int calls)
+{
+    (void)calls;
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)KBSP_PIN_SD_PWR, pin);
+    s_supply_off = level;
+    return KODE_OK;
+}
+
 TEST_CASE("an absent AO_Storage's park switches the card's supply off", "[kode_init]")
 {
     bool const sdmmc = owners_lend(KBSP_RES_SDMMC, AO_Storage);
     bool const fatfs = owners_lend(KBSP_RES_FATFS, AO_Storage);
 
     Mockkhal_gpio_Init();
-    khal_gpio_output_ExpectAndReturn(KBSP_PIN_SD_PWR, true, KODE_OK);
+    khal_gpio_release_Ignore();
+    khal_gpio_output_StubWithCallback(&supply_level);
+    khal_gpio_write_StubWithCallback(&supply_level);   /* the pin is an output once a boot */
+    s_supply_off = false;
 
     kaos_park_storage();
 
+    TEST_ASSERT_TRUE(s_supply_off);
     Mockkhal_gpio_Verify();
     Mockkhal_gpio_Destroy();
     owners_return(KBSP_RES_SDMMC, AO_Storage, "AO_Storage", sdmmc);

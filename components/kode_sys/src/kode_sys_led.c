@@ -9,6 +9,10 @@
 #include "kode_sys_priv.h"
 
 #include "kaos.h"
+#include "kdrv_led.h"
+
+_Static_assert(KODE_SYS_LED_MA_MAX == KDRV_LED_MA_MAX, "the most the LED takes is the driver's");
+_Static_assert(KODE_SYS_LED_MA_DEFAULT == KDRV_LED_MA_DEFAULT, "what the LED starts with is the driver's");
 
 /**
  * @brief Post a LedEvt-carrying signal to AO_LedMgr.
@@ -52,4 +56,23 @@ kode_status_t kode_sys_led_set_rgb(uint8_t r, uint8_t g, uint8_t b)
         evt  = &e->super;
     }
     return kode_sys_cmd_post(AO_LedMgr, evt, KQP_LEDMGR_CMD_MARGIN);
+}
+
+kode_status_t kode_sys_led_set_max_current(uint32_t ma)
+{
+    kode_status_t rc = KODE_DENIED;
+
+    if ( (0U < ma) && (KODE_SYS_LED_MA_MAX >= ma) )
+    {
+        LedCurrentEvt *e   = Q_NEW_X(LedCurrentEvt, 0U, LED_CURRENT_SIG);
+        QEvt const    *evt = NULL;
+
+        if ( NULL != e )
+        {
+            e->ma = (uint8_t)ma;
+            evt   = &e->super;
+        }
+        rc = kode_sys_cmd_post(AO_LedMgr, evt, KQP_LEDMGR_CMD_MARGIN);
+    }
+    return rc;
 }

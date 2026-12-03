@@ -224,13 +224,22 @@ typedef enum {
                                *   with a drain of silence, so its outcome
                                *   means the SPEAKER has heard the sound and
                                *   not merely that the ring has taken it.     */
-    KDRV_ES8311_JOB_RECORD,   /**< Read up to @c frames mono frames into @c buf. */
+    KDRV_ES8311_JOB_RECORD,   /**< Read up to @c frames mono frames into @c buf.
+                               *   The first one after an open reads and
+                               *   throws away the microphone's start-up step
+                               *   first, about 224 ms, uncounted; a window
+                               *   since the open has read past it already.   */
     KDRV_ES8311_JOB_STREAM,   /**< Play the stream's ring for as long as the
                                *   stream is open: whatever the writer put in,
                                *   a block at a time, and silence while it is
                                *   dry. Once kdrv_es8311_stream_end() has been
                                *   called it plays what is left and ends with
                                *   the usual drain.                           */
+    KDRV_ES8311_JOB_MIC,      /**< Put what the microphone hears into the
+                               *   reader's ring, a block at a time, until
+                               *   kdrv_es8311_mic_end() or until the ring has
+                               *   no room for a block. The start-up step is
+                               *   thrown away first, as RECORD does.         */
 } kdrv_es8311_job_t;
 
 /**
@@ -265,10 +274,10 @@ typedef struct {
  */
 kode_status_t kdrv_es8311_run(const kdrv_es8311_req_t *req);
 
-/** @brief What a FLOOR, PROBE, PLAY, RECORD or STREAM job came back with. */
+/** @brief What a FLOOR, PROBE, PLAY, RECORD, STREAM or MIC job came back with. */
 typedef struct {
     ktone_measure_t win;    /**< FLOOR and PROBE: the window.                */
-    uint32_t        frames; /**< PLAY, RECORD, STREAM: how many frames moved. */
+    uint32_t        frames; /**< PLAY, RECORD, STREAM, MIC: how many moved.   */
     uint8_t         bin;    /**< PROBE and TONE: which candidate was emitted. */
 } kdrv_es8311_result_t;
 
@@ -369,6 +378,81 @@ uint32_t kdrv_es8311_stream_id(void);
  * @return The milliseconds, by khal_time_ms().
  */
 uint32_t kdrv_es8311_stream_idle_ms(void);
+
+/* ---- The microphone's reader -----------------------------------------------
+ * A recording as long as its reader likes, taken a piece at a time: the stream
+ * turned round. KDRV_ES8311_JOB_MIC puts, the reader takes, and nothing but a
+ * ring sits between the two. A ring with no room ends the recording instead of
+ * losing a block of it, so what is read has no holes of the ring's. A write to
+ * the internal flash stops the job for longer than its blocks wait: what comes
+ * in meanwhile is lost, and nothing says so.
+ */
+
+/** @brief How long a reader may be away before the ring fills, in seconds. */
+#define KDRV_ES8311_MIC_SECONDS   5U
+/** @brief The same, in frames: what the reader's ring holds. */
+#define KDRV_ES8311_MIC_FRAMES  (KDRV_ES8311_MIC_SECONDS * KDRV_ES8311_RATE_HZ)
+
+/**
+ * @brief Empty the reader's ring and open a recording.
+ *
+ * FOR AO_AUDIO'S THREAD ONLY, before it submits KDRV_ES8311_JOB_MIC. The ring
+ * is allocated in PSRAM on first use and never freed, for the reason
+ * kdrv_es8311_buf() gives. Every recording has a number of its own, never 0
+ * and never the one before.
+ *
+ * @return KODE_OK; KODE_NO_RESOURCES when there is no PSRAM for the ring;
+ *         KODE_DENIED while a reader of the recording before is still taking
+ *         the last of it, which no longer lasts than that one take.
+ */
+kode_status_t kdrv_es8311_mic_reset(void);
+
+/**
+ * @brief Take frames from a recording. The reader's call, from its own task.
+ *
+ * Waits until @p n frames have arrived, for at most @p ms in all, and never
+ * from an Active Object with an @p ms above 0. One reader at a time. A
+ * recording that has ended still hands out what its ring holds, until the
+ * next one opens.
+ *
+ * @param id     The recording, as kdrv_es8311_mic_id() said when it was opened.
+ * @param frames Where they go: room for @p n mono samples.
+ * @param n      How many frames.
+ * @param ms     The longest to wait for them.
+ * @param got    Out: how many arrived. May be NULL.
+ * @return KODE_OK when all @p n arrived. Otherwise @p got says how many did,
+ *         and: KODE_TIMEOUT when @p ms ran out first; KODE_NO_RESOURCES when
+ *         the ring ran full and the recording ended there; KODE_IO_ERROR when
+ *         the codec failed; KODE_ERROR when another recording has been opened
+ *         since @p id; KODE_DENIED when its owner ended it, and for an @p id of
+ *         0 or a NULL @p frames.
+ */
+kode_status_t kdrv_es8311_mic_read(uint32_t id, int16_t *frames, size_t n, uint32_t ms,
+                                   size_t *got);
+
+/**
+ * @brief End the recording at its next block.
+ *
+ * FOR AO_AUDIO'S THREAD ONLY. The job returns, and the reader takes what is
+ * in the ring and is then told KODE_DENIED. A reader that waits is let go.
+ */
+void kdrv_es8311_mic_end(void);
+
+/**
+ * @brief Which recording was opened last. From any task.
+ *
+ * @return The number kdrv_es8311_mic_reset() gave it, running or ended; 0
+ *         before the first.
+ */
+uint32_t kdrv_es8311_mic_id(void);
+
+/**
+ * @brief Whether a recording is running. From any task.
+ *
+ * @param id The recording's number.
+ * @return true from its kdrv_es8311_mic_reset() until it ends, whatever ends it.
+ */
+bool kdrv_es8311_mic_on(uint32_t id);
 
 /**
  * @brief Clear a recording's early end, before its job is submitted.

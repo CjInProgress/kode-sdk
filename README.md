@@ -70,7 +70,8 @@ To start an app of your own, use the [app template](https://github.com/kodediy/k
 | `network` / `mqtt` | ping, HTTP and MQTT over Wi-Fi |
 | `ble_peripheral` | a Bluetooth service of your own |
 | `display_lvgl` | LVGL on the screen |
-| `arduino_hello` | the same idea as an Arduino sketch |
+
+The Arduino sketches are the examples of the package's library, in `arduino/libraries/Kode/examples/`.
 
 ## Use it in your project
 
@@ -80,7 +81,7 @@ dependencies:
   kodediy/kode:
     git: https://github.com/kodediy/kode-sdk.git
     path: components/kode
-    version: v0.1.5
+    version: v0.1.6
 ```
 
 Your project also sets `set(IDF_TARGET esp32p4)` in `CMakeLists.txt` and the board's partition table in `sdkconfig.defaults`. Copy both from an example: [Use the SDK](https://docs.kode.diy/sdk/overview) explains why.

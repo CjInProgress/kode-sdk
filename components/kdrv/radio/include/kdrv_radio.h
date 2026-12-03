@@ -44,11 +44,16 @@ typedef enum {
                                   *   radio held to the band of req.channel,
                                   *   the bits cleared
                                   *   (kdrv_wifi_prepare()).               */
-    KDRV_RADIO_JOB_WIFI_AWAIT,   /**< Wait for that join's lease
+    KDRV_RADIO_JOB_WIFI_AWAIT,   /**< Wait for that join's lease, or with
+                                  *   req.ssid empty an adoption's
                                   *   (kdrv_wifi_await()); ends as
                                   *   a join this side made does, with the
                                   *   status of the wait.                 */
-    KDRV_RADIO_JOB_C5_BEGIN,     /**< Open an OTA session on the C5.        */
+    KDRV_RADIO_JOB_C5_BEGIN,     /**< Open an OTA session on the C5 for the
+                                  *   whole image at req.data/req.len. An
+                                  *   image built closed is KODE_DENIED on an
+                                  *   open C5, which would take it and never
+                                  *   boot again.                            */
     KDRV_RADIO_JOB_C5_WRITE,     /**< Push req.data/req.len into it.        */
     KDRV_RADIO_JOB_C5_FINISH,    /**< Close it and activate: the C5 reboots
                                   *   into the slot just written.           */
@@ -84,8 +89,8 @@ typedef enum {
     KDRV_RADIO_JOB_WIFI_ADOPT,   /**< Take over the station a parked C5 still
                                   *   holds (kdrv_wifi_adopt()): netif and
                                   *   Wi-Fi up with no stop, no disconnect,
-                                  *   then wait for the lease. Ends as a
-                                  *   join does, with the adopt's status.   */
+                                  *   and the connect asked. A WIFI_AWAIT
+                                  *   with no name waits for the lease.     */
     KDRV_RADIO_JOB_BLE_RSP,      /**< Set the scan response
                                   *   (kdrv_ble_set_scan_rsp()): req.ssid the
                                   *   name, "" for the serial; req.data and
@@ -555,17 +560,19 @@ kode_status_t kdrv_radio_peer_send(uint32_t msg_id, const uint8_t *data,
                                    size_t len);
 
 /**
- * @brief Does @p head look like the start of an ESP firmware image?
+ * @brief Is this an image a Kode Dot's C5 can be given?
  *
- * The cheap gate before 1.3 MB goes over the RPC one chunk at a time: a
- * file that is not an image at all should cost one chunk to find out, not a
- * whole transfer and a rebooted coprocessor. It is not a verification -
- * the C5's own bootloader does that - it is a typo check, and since the
- * console learned to stream images straight at the coprocessor it also
- * reads the header's chip id: a kodeOS or app image, built for the P4,
- * shares the file format and is refused here by name.
+ * The gate before 1.3 MB goes over the RPC one chunk at a time, to a chip
+ * with no way back but this link. Refused, and named in the log: what is no
+ * image, an image for another chip (a kodeOS or an app, built for the P4,
+ * shares the file format), one that reads its partition table from another
+ * place, and one that does not say where (kdrv_c5img.h).
+ *
+ * @param img The whole image.
+ * @param len Its length in bytes.
+ * @return true when it can be sent.
  */
-bool kdrv_radio_image_header_ok(const uint8_t *head, uint32_t len);
+bool kdrv_radio_image_ok(const uint8_t *img, uint32_t len);
 
 /**
  * @brief The coprocessor version cached by the last successful CONNECT.

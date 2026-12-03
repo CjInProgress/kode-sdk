@@ -17,6 +17,7 @@ set(srcs "src/kode_sys.c"
          "src/kode_sys_display.c"
          "src/kode_sys_buttons.c"
          "src/kode_sys_ir.c"
+         "src/kode_sys_jpeg.c"
          "src/kode_sys_audio.c"
          "src/kode_sys_haptic.c"
          "src/kode_sys_imu.c"
@@ -41,6 +42,7 @@ set(srcs "src/kode_sys.c"
          "src/kode_sys_touch.c"
          "src/kode_sys_console.c"
          "src/kode_gate.c"
+         "src/kode_region.c"
          "src/kode_cert_rfid.c" "src/kode_banner.c" "src/kode_banner_text.c")
 if(CONFIG_KODEOS_NFC)
     # The NFC doors. Off, the reader is the app's, and a call to them fails to link.

@@ -188,6 +188,40 @@ TEST_CASE("krfid_mod: the EM4100 levels of 12 34 00 00 00 are the branch's, "
     TEST_ASSERT_EQUAL_UINT8_ARRAY(ref, s_lv, KRFID_MOD_EM4100_LEVELS);
 }
 
+TEST_CASE("krfid_mod: a tag plays in blocks, the first as its frame and the second turned round",
+          "[krfid_mod]")
+{
+    static const uint8_t lv[4] = { 1U, 1U, 0U, 1U };
+    uint32_t const       block = KRFID_MOD_BLOCK_FRAMES * sizeof(lv);
+    uint32_t             at;
+
+    for ( at = 0U; block > at; ++at )
+    {
+        TEST_ASSERT_EQUAL_UINT8(lv[at % sizeof(lv)], krfid_mod_play(lv, sizeof(lv), at));
+        TEST_ASSERT_EQUAL_UINT8(1U - lv[at % sizeof(lv)], krfid_mod_play(lv, sizeof(lv), block + at));
+    }
+}
+
+TEST_CASE("krfid_mod: after the two blocks a tag plays from its start again", "[krfid_mod]")
+{
+    static const uint8_t lv[4] = { 1U, 0U, 0U, 0U };
+    uint32_t const       loop = KRFID_MOD_LOOP_FRAMES * sizeof(lv);
+    uint32_t             at;
+
+    for ( at = 0U; loop > at; ++at )
+    {
+        TEST_ASSERT_EQUAL_UINT8(krfid_mod_play(lv, sizeof(lv), at), krfid_mod_play(lv, sizeof(lv), loop + at));
+    }
+}
+
+TEST_CASE("krfid_mod: nothing to play is the unloaded coil", "[krfid_mod]")
+{
+    static const uint8_t lv[1] = { 1U };
+
+    TEST_ASSERT_EQUAL_UINT8(0U, krfid_mod_play(NULL, 1U, 0U));
+    TEST_ASSERT_EQUAL_UINT8(0U, krfid_mod_play(lv, 0U, 0U));
+}
+
 TEST_CASE("krfid_mod: the nine header ones of an EM4100 frame load the first "
           "half of every bit", "[krfid_mod]")
 {

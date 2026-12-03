@@ -54,6 +54,7 @@ static void link_standard_layer(void)
 
     (void)kode_led_set_color(kode_rgb(0U, 0U, 0U));
     (void)kode_led_set_rgb(0U, 0U, 0U);
+    (void)kode_led_set_max_current(KODE_LED_CURRENT_DEFAULT_MA);
     (void)kode_led_off();
 
     (void)kode_imu_read_axis("temp");
@@ -82,6 +83,9 @@ static void link_standard_layer(void)
     (void)kode_audio_record_status();
     (void)kode_audio_record_stop();
     (void)kode_audio_record_save("flash/x.wav");
+    (void)kode_audio_mic_open();
+    (void)kode_audio_mic_read(NULL, 0U, 0U, NULL);
+    (void)kode_audio_mic_close();
 
     (void)kode_file_read("flash/x");
     (void)kode_file_read_bytes("flash/x", NULL);
@@ -117,7 +121,19 @@ static void link_standard_layer(void)
     (void)kode_draw_circle(canvas, 5, 5, 3, KODE_YELLOW);
     (void)kode_draw_text(canvas, 1, 1, "text", KODE_WHITE, KODE_ALIGN_CENTER);
     (void)kode_draw_png(canvas, 0, 0, "flash/x.png");
+
+    static const uint16_t pixel = 0U;
+
+    (void)kode_draw_pixels(canvas, 0, 0, 1, 1, &pixel, 1U);
     (void)kode_screen_add_image("flash/x.png");
+
+    static uint16_t jpeg_px[4];
+    static uint8_t  jpeg_file[KODE_JPEG_BYTES_MIN];
+    uint32_t        jpeg_w = 0U;
+    uint32_t        jpeg_h = 0U;
+
+    (void)kode_jpeg_encode(jpeg_px, 2U, 2U, 80U, jpeg_file, sizeof(jpeg_file));
+    (void)kode_jpeg_decode(jpeg_file, sizeof(jpeg_file), jpeg_px, 4U, &jpeg_w, &jpeg_h);
     (void)kode_mag_calibrate();
 
     (void)kode_event_add_listener("button_top_pressed", link_listener);
@@ -144,8 +160,8 @@ static void link_standard_layer(void)
     (void)kode_ble_set_value("x", NULL, 0U);
     (void)kode_ble_notify("x", NULL, 0U);
 
-    (void)kode_http_get("http://x");
-    (void)kode_http_post("http://x", "y");
+    (void)kode_http_get("http://x", NULL);
+    (void)kode_http_post("http://x", "y", NULL);
     (void)kode_http_status();
     (void)kode_net_ping("x", 1U);
     (void)kode_net_resolve("x", NULL);
@@ -213,6 +229,9 @@ static void link_motion_audio_requests(void)
     (void)kode_sys_audio_stream_open(&s_link_ao);
     (void)kode_sys_audio_stream_write(&s_link_ao, frames, 1U, KODE_SYS_AUDIO_CHANNELS_MONO, &taken);
     (void)kode_sys_audio_stream_close(&s_link_ao);
+    (void)kode_sys_audio_mic_open(&s_link_ao);
+    (void)kode_sys_audio_mic_read(&s_link_ao, frames, 1U, &taken);
+    (void)kode_sys_audio_mic_close(&s_link_ao);
 }
 
 /**
@@ -228,12 +247,17 @@ static void link_ir_nfc_rfid_requests(void)
     static const kode_sys_nfc_card_t  card;
     static const uint8_t              id[KODE_SYS_RFID_ID_BYTES] = { 0x12U, 0x34U, 0x00U, 0x00U, 0x00U };
     static uint16_t                   wave[1];
+    static uint8_t                    message[1];
+    kode_sys_nfc_record_t             record;
+    uint32_t                          pos = 0U;
 
     (void)kode_sys_ir_send_raw(&s_link_ao, sym, 1U, 38000U);
     (void)kode_sys_ir_capture(&s_link_ao, rx, 1U, 1U);
     (void)kode_sys_ir_last(&s_link_ao);
     (void)kode_sys_nfc_read_tag(&s_link_ao, 1U);
     (void)kode_sys_nfc_ndef_read(&s_link_ao, 1U);
+    (void)kode_sys_nfc_ndef_read_message(&s_link_ao, message, sizeof(message), 1U);
+    (void)kode_sys_nfc_record(message, sizeof(message), &pos, &record);
     (void)kode_sys_nfc_ndef_write_uri(&s_link_ao, "https://x", 1U);
     (void)kode_sys_nfc_ndef_write_text(&s_link_ao, "x", 1U);
     (void)kode_sys_nfc_emulate_start(&s_link_ao, &card);
@@ -267,8 +291,8 @@ static void link_file_net_requests(void)
     (void)kode_sys_file_write(&s_link_ao, "/storage/x", buf, 1U, false);
     (void)kode_sys_net_lookup(&s_link_ao, "example.com");
     (void)kode_sys_net_ping(&s_link_ao, "example.com", 1U);
-    (void)kode_sys_http_get(&s_link_ao, "http://example.com/", buf, 1U);
-    (void)kode_sys_http_post(&s_link_ao, "http://example.com/", buf, 1U, NULL, buf, 1U);
+    (void)kode_sys_http_get(&s_link_ao, "http://example.com/", buf, 1U, NULL);
+    (void)kode_sys_http_post(&s_link_ao, "http://example.com/", buf, 1U, NULL, buf, 1U, NULL);
     (void)kode_sys_udp_send(&s_link_ao, "example.com", 9U, buf, 1U);
 }
 
@@ -359,7 +383,7 @@ static void link_pin(void)
     (void)kode_pin_read_analog(KODE_PIN_LAST);
     (void)kode_pin_write_pwm(KODE_PIN_FIRST, KODE_PIN_PWM_HZ_MIN, 0U);
     (void)kode_pin_power_3v3(false);
-    (void)kode_sys_exp_info(KODE_PIN_FIRST, &info);
+    (void)kode_sys_exp_info(KODE_SYS_EXP_IO_FIRST, &info);
     (void)kode_i2c_begin(KODE_PIN_FIRST, KODE_PIN_LAST, KODE_I2C_HZ_MIN);
     (void)kode_i2c_probe(0U);
     (void)kode_i2c_write(0U, NULL, 0U);
@@ -412,7 +436,9 @@ static void link_infrared(void)
  */
 static void link_nfc(void)
 {
-    kode_tag_t tag;
+    static uint8_t message[1];
+    uint32_t       len = 0U;
+    kode_tag_t     tag;
 
     (void)kode_nfc_scan_start();
     (void)kode_nfc_scan_stop();
@@ -420,7 +446,10 @@ static void link_nfc(void)
     (void)tag.ok;
     (void)kode_nfc_read("text", 0U);
     (void)kode_nfc_write("uri", "https://kode.diy", 0U);
+    (void)kode_nfc_read_message(message, sizeof(message), &len, 0U);
+    (void)kode_nfc_record(message, len, 0U).ok;
     (void)kode_nfc_add_profile("door", "uid", "04:A2:3B:91");
+    (void)kode_nfc_add_message_profile("contact", message, sizeof(message));
     (void)kode_nfc_emulate_start("door");
     (void)kode_nfc_emulate_stop();
 }
@@ -461,6 +490,7 @@ static void link_sys_commands(void)
     (void)kode_sys_led_set(false);
     (void)kode_sys_led_toggle();
     (void)kode_sys_led_set_rgb(0U, 0U, 0U);
+    (void)kode_sys_led_set_max_current(1U);
     (void)kode_sys_ir_send_nec(0U, 0U);
     (void)kode_sys_audio_tone(KODE_SYS_AUDIO_HZ_MIN, 1U, 1U);
     (void)kode_sys_audio_volume(0U);
@@ -496,7 +526,7 @@ static void link_irq(void *arg)
  */
 static void link_sys_immediate(void)
 {
-    static const uint8_t pos[1] = { KODE_SYS_EXP_POS_MIN };
+    static const uint8_t pos[1] = { KODE_SYS_EXP_IO_FIRST };
     int64_t              unix_s = 0;
     char                 out[KODE_SYS_NVS_VALUE_MAX];
     uint16_t             raw = 0U;
@@ -514,15 +544,15 @@ static void link_sys_immediate(void)
     (void)kode_sys_mqtt_is_connected();
     (void)kode_sys_touch_subscribe(&s_link_ao);
     (void)kode_sys_console_congested();
-    (void)kode_sys_exp_input(KODE_SYS_EXP_POS_MIN, KODE_SYS_GPIO_PULL_NONE);
-    (void)kode_sys_exp_output(KODE_SYS_EXP_POS_MIN, false);
-    (void)kode_sys_exp_write(KODE_SYS_EXP_POS_MIN, false);
-    (void)kode_sys_exp_level(KODE_SYS_EXP_POS_MIN);
-    (void)kode_sys_exp_adc(KODE_SYS_EXP_POS_MIN, &raw, &mv, &cal);
-    (void)kode_sys_exp_pwm(KODE_SYS_EXP_POS_MIN, KODE_SYS_EXP_PWM_HZ_MIN, 0U);
-    (void)kode_sys_exp_irq(KODE_SYS_EXP_POS_MIN, KODE_SYS_GPIO_IRQ_ANY_EDGE, link_irq, NULL);
-    kode_sys_exp_irq_enable(KODE_SYS_EXP_POS_MIN);
-    (void)kode_sys_exp_release(KODE_SYS_EXP_POS_MIN);
+    (void)kode_sys_exp_input(KODE_SYS_EXP_IO_FIRST, KODE_SYS_GPIO_PULL_NONE);
+    (void)kode_sys_exp_output(KODE_SYS_EXP_IO_FIRST, false);
+    (void)kode_sys_exp_write(KODE_SYS_EXP_IO_FIRST, false);
+    (void)kode_sys_exp_level(KODE_SYS_EXP_IO_FIRST);
+    (void)kode_sys_exp_adc(KODE_SYS_EXP_IO_FIRST, &raw, &mv, &cal);
+    (void)kode_sys_exp_pwm(KODE_SYS_EXP_IO_FIRST, KODE_SYS_EXP_PWM_HZ_MIN, 0U);
+    (void)kode_sys_exp_irq(KODE_SYS_EXP_IO_FIRST, KODE_SYS_GPIO_IRQ_ANY_EDGE, link_irq, NULL);
+    kode_sys_exp_irq_enable(KODE_SYS_EXP_IO_FIRST);
+    (void)kode_sys_exp_release(KODE_SYS_EXP_IO_FIRST);
     (void)kode_sys_exp_lend(pos, 1U, "x", gpio);
     (void)kode_sys_exp_ctrl(KODE_SYS_EXP_I2C, "x", &id);
     (void)kode_sys_exp_return("x");

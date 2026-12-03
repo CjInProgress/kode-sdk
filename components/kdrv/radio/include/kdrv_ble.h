@@ -290,6 +290,15 @@ kdrv_ble_pulse_do_t kdrv_ble_pulse_next(const kdrv_ble_pulse_t *in, uint32_t *wa
 bool kdrv_ble_link_secure(void);
 
 /**
+ * @brief Whether the last link was hung up on: a host of the board's mouse or
+ *        keyboard that came back while neither is served. Still true after that
+ *        link ended, until the next one opens.
+ *
+ * @return true when it was.
+ */
+bool kdrv_ble_link_turned_away(void);
+
+/**
  * @brief Start or stop advertising as this board.
  *
  * Connectable, and general-discoverable unless kdrv_ble_adv_plan() hid it, at

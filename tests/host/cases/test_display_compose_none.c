@@ -15,7 +15,7 @@
 
 /* This binary is built with the option on, so display_compose_none.c is
  * compiled beside the real call under another name (main/CMakeLists.txt). */
-kode_status_t display_compose_run_none(display_compose_ask_t *ask, display_compose_t const *job,
+kode_status_t display_compose_run_none(display_ask_t *ask, display_compose_t const *job,
                                        uint32_t timeout_ms, uint32_t *us);
 
 /** @brief Whether a log line holds @p what. */
@@ -35,10 +35,10 @@ static bool logged(const char *what)
 TEST_CASE("without the option a compose pass is refused at once, and the log says it is not built",
           "[display_compose_none]")
 {
-    static display_compose_ask_t ask;
-    display_compose_t            job;
-    uint32_t                     us      = 7U;
-    unsigned const               created = fake_sem_creates();
+    static display_ask_t ask;
+    display_compose_t    job;
+    uint32_t             us      = 7U;
+    unsigned const       created = fake_sem_creates();
 
     (void)memset(&job, 0, sizeof(job));
     fake_klog_reset();

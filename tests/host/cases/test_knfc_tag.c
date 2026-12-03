@@ -65,7 +65,7 @@ static uint8_t s_area[16] = {
 static uint16_t s_read16 = 16U;
 
 /* Every block a write was offered, in order. */
-#define WRITES_MAX 64
+#define WRITES_MAX 80
 static uint8_t s_written[WRITES_MAX][4];
 static uint8_t s_write_block[WRITES_MAX];
 static int     s_writes;
@@ -554,5 +554,310 @@ TEST_CASE("a tag type this cannot read is refused, not guessed at",
     TEST_ASSERT_EQUAL(KODE_DENIED,
         knfc_tag_ndef_read(NULL, out, sizeof(out), NULL, NULL));
     TEST_ASSERT_EQUAL(KODE_DENIED, knfc_tag_ndef_write(&tag, NULL, false));
+    Mockkdrv_st25r3916_Verify();
+}
+
+/* ---- messages longer than a short record -------------------------------- */
+
+#define IMG_BYTES   540U   /* An NTAG215: 135 pages.               */
+#define IMG_AREA     16U   /* Where its data area starts.          */
+#define TYPE4_FILE  700U   /* More than the reader takes.          */
+
+/** @brief The tag a read is served from, and what was asked of it. */
+static uint8_t  s_img[IMG_BYTES];
+static size_t   s_img_len;
+static int      s_img_reads;
+static int      s_img_dies_at;   /* The read that gets no answer; 0 for none. */
+/** @brief A Type-4's NDEF file: its length, then the message. */
+static uint8_t  s_file[TYPE4_FILE];
+
+/** @brief Serves a Type-2 READ out of s_img, as a tag does: modulo its pages. */
+static kode_status_t img_read_cb(uint8_t block, uint8_t *buf, uint16_t cap,
+                                 uint16_t *got, int calls)
+{
+    (void)calls;
+    (void)cap;
+    ++s_img_reads;
+    if ( s_img_dies_at == s_img_reads )
+    {
+        return KODE_TIMEOUT;
+    }
+    for ( size_t i = 0U; 16U > i; ++i )
+    {
+        buf[i] = s_img[(((size_t)block * 4U) + i) % s_img_len];
+    }
+    *got = 16U;
+    return KODE_OK;
+}
+
+/** @brief Serves a Type-4's APDUs: SELECTs, the CC file, then s_file. */
+static kode_status_t file_apdu_cb(const uint8_t *tx, uint16_t tx_len, uint8_t *rx,
+                                  uint16_t rx_cap, uint16_t *rx_len, int calls)
+{
+    static bool s_in_cc;
+    size_t      n = 0U;
+
+    (void)tx_len;
+    (void)rx_cap;
+    (void)calls;
+    if ( 0xA4U == tx[1] )
+    {
+        s_in_cc = (0x00U == tx[2]) && (0x03U == tx[6]);
+    }
+    else
+    {
+        const size_t off = ((size_t)tx[2] << 8) | (size_t)tx[3];
+
+        n = tx[4];
+        if ( s_in_cc )
+        {
+            (void)memcpy(rx, CC_FILE, n);
+        }
+        else
+        {
+            (void)memcpy(rx, &s_file[off], n);
+        }
+    }
+    rx[n]      = 0x90U;
+    rx[n + 1U] = 0x00U;
+    *rx_len    = (uint16_t)(n + 2U);
+    return KODE_OK;
+}
+
+/** @brief An NTAG whose area carries @p msg; @p msg_len bytes of message. */
+static void img_with(const uint8_t *msg, size_t msg_len)
+{
+    size_t used = 0U;
+
+    (void)memset(s_img, 0, sizeof(s_img));
+    s_img[12]     = 0xE1U;
+    s_img[13]     = 0x10U;
+    s_img[14]     = 0x3EU;   /* 62 * 8 = 496 bytes */
+    s_img_len     = sizeof(s_img);
+    s_img_reads   = 0;
+    s_img_dies_at = 0;
+    TEST_ASSERT_EQUAL(KODE_OK,
+        knfc_ndef_wrap_tlv(msg, msg_len, &s_img[IMG_AREA], 496U, &used));
+}
+
+/** @brief A message of exactly @p total bytes: one record whose payload counts up. */
+static void counting_message(uint8_t *msg, size_t total)
+{
+    const size_t pay = total - 8U;   /* A long record of type "x", one byte. */
+
+    msg[0] = 0xC4U;
+    msg[1] = 2U;
+    msg[2] = 0U;
+    msg[3] = 0U;
+    msg[4] = (uint8_t)(pay >> 8);
+    msg[5] = (uint8_t)(pay & 0xFFU);
+    msg[6] = 'x';
+    msg[7] = 'y';
+    for ( size_t i = 0U; pay > i; ++i )
+    {
+        msg[8U + i] = (uint8_t)(i * 7U);
+    }
+}
+
+TEST_CASE("a link of 200 characters is read whole from a Type-2", "[knfc_tag]")
+{
+    knfc_tag_t tag = { .type = KNFC_TAG_T2T };
+    char       link[201];
+    uint8_t    rec[256];
+    size_t     rec_len = 0U;
+    char       out[256];
+    size_t     n = 0U;
+
+    (void)memset(link, 'a', sizeof(link));
+    (void)memcpy(link, "https://", 8U);
+    link[200] = '\0';
+    fresh();
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_make_uri(link, rec, sizeof(rec), &rec_len));
+    img_with(rec, rec_len);
+    kdrv_st25r3916_t2t_read_StubWithCallback(&img_read_cb);
+
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_tag_ndef_read(&tag, out, sizeof(out), &n, NULL));
+    TEST_ASSERT_EQUAL_UINT(200U, n);
+    TEST_ASSERT_EQUAL_STRING(link, out);
+    Mockkdrv_st25r3916_Verify();
+}
+
+TEST_CASE("a Type-2 read stops where the message ends", "[knfc_tag]")
+{
+    knfc_tag_t    tag   = { .type = KNFC_TAG_T2T };
+    const uint8_t msg[] = { 0xD1U, 0x01U, 0x05U, 'U', 0x04U, 'a', '.', 'i', 'o' };
+    char          out[32];
+
+    fresh();
+    img_with(msg, sizeof(msg));
+    kdrv_st25r3916_t2t_read_StubWithCallback(&img_read_cb);
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_tag_ndef_read(&tag, out, sizeof(out), NULL, NULL));
+    TEST_ASSERT_EQUAL_STRING("https://a.io", out);
+    /* The CC and the one block the message is in. */
+    TEST_ASSERT_EQUAL_INT(2, s_img_reads);
+}
+
+TEST_CASE("the whole message of a Type-2 is handed as it is, to 491 bytes", "[knfc_tag]")
+{
+    knfc_tag_t tag = { .type = KNFC_TAG_T2T };
+    uint8_t    msg[491];
+    uint8_t    out[491];
+    size_t     n = 0U;
+
+    fresh();
+    counting_message(msg, sizeof(msg));
+    img_with(msg, sizeof(msg));
+    kdrv_st25r3916_t2t_read_StubWithCallback(&img_read_cb);
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_tag_ndef_message(&tag, out, sizeof(out), &n));
+    TEST_ASSERT_EQUAL_UINT(sizeof(msg), n);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(msg, out, sizeof(msg));
+}
+
+TEST_CASE("a message longer than the buffer is refused, and nothing is written over",
+          "[knfc_tag]")
+{
+    knfc_tag_t tag = { .type = KNFC_TAG_T2T };
+    uint8_t    msg[300];
+    uint8_t    out[300];
+    size_t     n = 77U;
+
+    fresh();
+    counting_message(msg, sizeof(msg));
+    img_with(msg, sizeof(msg));
+    kdrv_st25r3916_t2t_read_StubWithCallback(&img_read_cb);
+    (void)memset(out, 0xA5, sizeof(out));
+    TEST_ASSERT_EQUAL(KNFC_NDEF_TOO_LONG, knfc_tag_ndef_message(&tag, out, 299U, &n));
+    TEST_ASSERT_EQUAL_UINT(77U, n);
+    TEST_ASSERT_EACH_EQUAL_UINT8(0xA5U, out, sizeof(out));
+}
+
+TEST_CASE("a tag that leaves in the middle of a message is lost, not short", "[knfc_tag]")
+{
+    knfc_tag_t tag = { .type = KNFC_TAG_T2T };
+    uint8_t    msg[300];
+    uint8_t    out[300];
+    char       text[256];
+    size_t     n = 0U;
+
+    counting_message(msg, sizeof(msg));
+    fresh();
+    img_with(msg, sizeof(msg));
+    s_img_dies_at = 6;
+    kdrv_st25r3916_t2t_read_StubWithCallback(&img_read_cb);
+    TEST_ASSERT_EQUAL(KODE_TIMEOUT, knfc_tag_ndef_message(&tag, out, sizeof(out), &n));
+
+    s_img_reads = 0;
+    TEST_ASSERT_EQUAL(KODE_TIMEOUT, knfc_tag_ndef_read(&tag, text, sizeof(text), NULL, NULL));
+}
+
+TEST_CASE("a first record that is whole is read though the tag leaves after it", "[knfc_tag]")
+{
+    knfc_tag_t    tag     = { .type = KNFC_TAG_T2T };
+    const uint8_t first[] = { 0x91U, 0x01U, 0x05U, 'U', 0x04U, 'a', '.', 'i', 'o' };
+    uint8_t       msg[200];
+    char          out[32];
+
+    fresh();
+    (void)memset(msg, 0, sizeof(msg));
+    (void)memcpy(msg, first, sizeof(first));
+    img_with(msg, sizeof(msg));
+    s_img_dies_at = 4;
+    kdrv_st25r3916_t2t_read_StubWithCallback(&img_read_cb);
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_tag_ndef_read(&tag, out, sizeof(out), NULL, NULL));
+    TEST_ASSERT_EQUAL_STRING("https://a.io", out);
+}
+
+TEST_CASE("a tag that claims more than its area holds is no message", "[knfc_tag]")
+{
+    knfc_tag_t tag = { .type = KNFC_TAG_T2T };
+    uint8_t    out[491];
+    size_t     n = 0U;
+
+    fresh();
+    img_with((const uint8_t *)"x", 1U);
+    s_img[14] = 0x06U;          /* 48 bytes of area...      */
+    s_img[17] = 200U;           /* ...and a message of 200. */
+    kdrv_st25r3916_t2t_read_StubWithCallback(&img_read_cb);
+    TEST_ASSERT_EQUAL(KNFC_NDEF_NO_MESSAGE, knfc_tag_ndef_message(&tag, out, sizeof(out), &n));
+}
+
+TEST_CASE("a Type-4's message past 255 bytes is read whole", "[knfc_tag]")
+{
+    knfc_tag_t tag = { .type = KNFC_TAG_T4T };
+    char       text[256];
+    char       out[256];
+    uint8_t    raw[491];
+    size_t     rec_len = 0U;
+    size_t     n       = 0U;
+
+    /* The read passes 250 bytes, so it takes two pieces. */
+    (void)memset(text, 't', sizeof(text));
+    text[255] = '\0';
+    fresh();
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_ndef_make_text(text, "en", &s_file[2],
+                                                   sizeof(s_file) - 2U, &rec_len));
+    s_file[0] = (uint8_t)(rec_len >> 8);
+    s_file[1] = (uint8_t)(rec_len & 0xFFU);
+    kdrv_st25r3916_apdu_StubWithCallback(&file_apdu_cb);
+
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_tag_ndef_read(&tag, out, sizeof(out), NULL, NULL));
+    TEST_ASSERT_EQUAL_STRING(text, out);
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_tag_ndef_message(&tag, raw, sizeof(raw), &n));
+    TEST_ASSERT_EQUAL_UINT(rec_len, n);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(&s_file[2], raw, n);
+}
+
+TEST_CASE("a Type-4's message that does not fit is refused", "[knfc_tag]")
+{
+    knfc_tag_t tag = { .type = KNFC_TAG_T4T };
+    uint8_t    raw[491];
+    char       text[32];
+    size_t     n = 0U;
+
+    (void)memset(s_file, 0, sizeof(s_file));
+    s_file[0] = 0x02U;   /* 600 bytes: one record that is not whole in 512. */
+    s_file[1] = 0x58U;
+    counting_message(&s_file[2], 600U);
+    s_file[2] = 0xC1U;
+    s_file[3] = 1U;
+    fresh();
+    kdrv_st25r3916_apdu_StubWithCallback(&file_apdu_cb);
+    TEST_ASSERT_EQUAL(KNFC_NDEF_TOO_LONG, knfc_tag_ndef_message(&tag, raw, sizeof(raw), &n));
+    TEST_ASSERT_EQUAL(KNFC_NDEF_TOO_LONG,
+        knfc_tag_ndef_read(&tag, text, sizeof(text), NULL, NULL));
+}
+
+TEST_CASE("a text of 255 bytes is written whole to a Type-2 that holds it", "[knfc_tag]")
+{
+    knfc_tag_t tag = { .type = KNFC_TAG_T2T };
+    char       text[256];
+
+    (void)memset(text, 'w', sizeof(text));
+    text[255] = '\0';
+    fresh();
+    img_with((const uint8_t *)"x", 1U);
+    kdrv_st25r3916_t2t_read_StubWithCallback(&img_read_cb);
+    kdrv_st25r3916_t2t_write_StubWithCallback(&t2t_write_cb);
+    TEST_ASSERT_EQUAL(KODE_OK, knfc_tag_ndef_write(&tag, text, false));
+    /* Four of TLV, seven of header, three and 255 of payload, the terminator:
+     * 270 bytes in 68 pages. */
+    TEST_ASSERT_EQUAL_INT(68, s_writes);
+    TEST_ASSERT_EQUAL_HEX8(0xFFU, s_written[0][1]);
+    TEST_ASSERT_EQUAL_HEX8(0x01U, s_written[0][2]);
+    TEST_ASSERT_EQUAL_HEX8(0x09U, s_written[0][3]);
+}
+
+TEST_CASE("the message read refuses what it cannot serve", "[knfc_tag]")
+{
+    knfc_tag_t tag = { .type = KNFC_TAG_UNKNOWN };
+    uint8_t    out[16];
+    size_t     n = 0U;
+
+    fresh();
+    TEST_ASSERT_EQUAL(KNFC_NDEF_LOCKED, knfc_tag_ndef_message(&tag, out, sizeof(out), &n));
+    TEST_ASSERT_EQUAL(KODE_DENIED, knfc_tag_ndef_message(NULL, out, sizeof(out), &n));
+    TEST_ASSERT_EQUAL(KODE_DENIED, knfc_tag_ndef_message(&tag, NULL, sizeof(out), &n));
+    TEST_ASSERT_EQUAL(KODE_DENIED, knfc_tag_ndef_message(&tag, out, 0U, &n));
+    TEST_ASSERT_EQUAL(KODE_DENIED, knfc_tag_ndef_message(&tag, out, sizeof(out), NULL));
     Mockkdrv_st25r3916_Verify();
 }

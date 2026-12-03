@@ -203,7 +203,7 @@ static void h_audio_rec(const kverb_t *c, const karg_val_t *v)
     /* The recording's length plus the write; the margin is sized for a
      * megabyte of WAV onto the internal FAT. */
     console_extend(ms + AUDIO_V_REC_MARGIN_MS);
-    audio_record_file_request(path, ms, NULL, NULL, NULL, 0U, NULL);
+    audio_record_file_request(path, ms);
 }
 
 /** @brief AO_Audio's answers: the field table's, and the recording's. */

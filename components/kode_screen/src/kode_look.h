@@ -1,0 +1,142 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/**
+ * @file kode_look.h
+ * @brief How a screen is drawn from what it holds: the decisions, with no LVGL. Private; never installed.
+ *
+ * The less a screen holds, the bigger it is drawn. kode_screen.c asks here
+ * what a screen and a text are, and draws the answer.
+ */
+#ifndef KODE_LOOK_H_
+#define KODE_LOOK_H_
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/** @brief The most widgets a screen holds and still draws each as a big line. */
+#define KODE_LOOK_FEW_MAX 3U
+
+/** @brief The longest number of a `name: number` text, characters. */
+#define KODE_LOOK_NUMBER_MAX 9U
+
+/** @brief The longest unit of a `name: number unit` text, bytes. */
+#define KODE_LOOK_UNIT_MAX 15U
+
+/** @brief What marking one number adds to a text: '#', six hex digits, a space, and the '#' that closes it. */
+#define KODE_LOOK_MARK_BYTES 9U
+
+/** @brief How big a screen's widgets are drawn. */
+typedef enum {
+    KODE_LOOK_PLAIN = 0,  /**< It holds a canvas or an image: each widget in the room kode.h counts for it. */
+    KODE_LOOK_ONE,        /**< One widget: as big as the glass allows. */
+    KODE_LOOK_FEW,        /**< Two or three: big lines. */
+    KODE_LOOK_MANY        /**< Four or more: rows. */
+} kode_look_mode_t;
+
+/** @brief What a text alone on its screen is. */
+typedef enum {
+    KODE_LOOK_SENTENCE = 0,  /**< Words. */
+    KODE_LOOK_NAMED,         /**< `name: number` or `name: number unit`. */
+    KODE_LOOK_NUMBER         /**< Only what the number faces draw, a digit among it. */
+} kode_look_shape_t;
+
+/** @brief A text read: what it is, and where its parts stand in it. */
+typedef struct {
+    kode_look_shape_t shape;       /**< What the text is.                                    */
+    size_t            name_len;    /**< NAMED: the name's bytes, from the text's start.      */
+    size_t            number_at;   /**< NAMED: where the number starts. NUMBER: 0.           */
+    size_t            number_len;  /**< NAMED and NUMBER: the number's bytes.                */
+    size_t            unit_at;     /**< NAMED: where the unit starts.                        */
+    size_t            unit_len;    /**< NAMED: the unit's bytes; 0 for none.                 */
+} kode_look_text_t;
+
+/** @brief The faces a number is drawn in, biggest first. */
+typedef enum {
+    KODE_LOOK_FACE_160 = 0,  /**< Digits, a space and `%`.                                */
+    KODE_LOOK_FACE_80,       /**< Those and `+ - . / :`.                                  */
+    KODE_LOOK_FACE_64,       /**< Any character: what it lacks comes from another face.   */
+    KODE_LOOK_FACE_COUNT     /**< How many there are.                                     */
+} kode_look_face_t;
+
+/** @brief How a number and its unit are drawn. */
+typedef struct {
+    kode_look_face_t face;    /**< The number's face.                                           */
+    bool             beside;  /**< true: the unit beside the number. false: under it, in the 64 px face. */
+} kode_look_fit_t;
+
+/**
+ * @brief How big a screen's widgets are drawn.
+ * @param count  Its widgets.
+ * @param pixels true when one of them is a canvas or an image.
+ * @return The mode.
+ */
+kode_look_mode_t kode_look_mode(uint32_t count, bool pixels);
+
+/**
+ * @brief Read a text that stands alone on its screen.
+ *
+ * NAMED is a name, a colon, a space and a number, with nothing after it or a
+ * space and one word: the number an optional minus, digits and an optional
+ * point and digits, KODE_LOOK_NUMBER_MAX characters at most, the word
+ * KODE_LOOK_UNIT_MAX bytes at most. NUMBER is a text of digits, spaces and
+ * `% + - . / :` with a digit among them. Anything else is a SENTENCE.
+ *
+ * @param text The text, NUL terminated.
+ * @param out  What it is and where its parts stand.
+ */
+void kode_look_read(const char *text, kode_look_text_t *out);
+
+/**
+ * @brief The biggest face a mode draws a number in.
+ * @param mode The screen's mode.
+ * @return The face; the smaller ones follow it.
+ */
+kode_look_face_t kode_look_face_first(kode_look_mode_t mode);
+
+/**
+ * @brief The biggest face a number fits in with its unit beside it.
+ *
+ * The search starts at the mode's biggest face and takes the first that has
+ * every character of the number and whose width, unit included, is no more
+ * than the room. When none does, the number is drawn in the 64 px face with
+ * its unit under it.
+ *
+ * @param mode   The screen's mode.
+ * @param number The number's first byte.
+ * @param len    Its bytes.
+ * @param need   By face: the pixels the number takes in it with its unit beside.
+ * @param room   The pixels there are.
+ * @return The face, and whether the unit stands beside the number.
+ */
+kode_look_fit_t kode_look_fit(kode_look_mode_t mode, const char *number, size_t len,
+                              const int32_t need[KODE_LOOK_FACE_COUNT], int32_t room);
+
+/**
+ * @brief Whether a face has every character of a number.
+ * @param face   The face.
+ * @param number The number's first byte.
+ * @param len    Its bytes.
+ * @return true when it draws all of them itself.
+ */
+bool kode_look_face_has(kode_look_face_t face, const char *number, size_t len);
+
+/**
+ * @brief Write a text with each number in it marked for a label's recolour.
+ *
+ * A number is digits, a point or a colon between digits, and a minus right
+ * before them that follows nothing of a word and no digit, with no ASCII
+ * letter and no underscore touching it: the digits of `IO8`, of `GPIO_8`, of
+ * a serial or of `5V` are part of a word and stay as they are. Each number is
+ * written as `#RRGGBB number#`.
+ *
+ * @param text The text, NUL terminated.
+ * @param rgb  The numbers' colour, 0xRRGGBB.
+ * @param out  Where the marked text goes, NUL terminated.
+ * @param cap  Its room, bytes.
+ * @return The marked text's bytes; 0 when the text holds no number, holds a
+ *         `#` (which the recolour would read as its own), or does not fit:
+ *         it is then drawn as it is.
+ */
+size_t kode_look_mark(const char *text, uint32_t rgb, char *out, size_t cap);
+
+#endif /* KODE_LOOK_H_ */

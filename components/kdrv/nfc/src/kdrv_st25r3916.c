@@ -38,9 +38,10 @@
 
 #define TAG "kdrv.nfc"
 
-/** @brief The host these five pins are on (kbsp's KBSP_SPI_NFC, SPI2), and
- *         the reader is alone on it. */
+/** @brief The host these five pins are on (kbsp's KBSP_SPI_NFC), and the
+ *         reader is alone on it. */
 #define KDRV_ST25_SPI_HOST      ((spi_host_device_t)KBSP_SPI_NFC)
+#define KDRV_ST25_SPI_NAME      ((unsigned)KBSP_SPI_NFC + 1U) /**< The number in the host's name, for %u: SPI2_HOST is SPI2. */
 _Static_assert((KBSP_SPI_NFC > (uint32_t)SPI1_HOST)
                && (KBSP_SPI_NFC < (uint32_t)SOC_SPI_PERIPH_NUM),
                "KBSP_SPI_NFC must name a general SPI host, not the flash's");
@@ -88,12 +89,16 @@ static SemaphoreHandle_t    s_spi_lock;  /**< One SPI transaction at a time. */
 static SemaphoreHandle_t    s_comm;      /**< Recursive: RFAL nests it.     */
 static SemaphoreHandle_t    s_worker;    /**< Recursive, and independent.   */
 static SemaphoreHandle_t    s_irq_sem;   /**< The ISR wakes the servicer.   */
+static SemaphoreHandle_t    s_emu_sem;   /**< The servicer wakes the card's worker. */
 static TaskHandle_t         s_irq_task;
 static void               (*s_chip_isr)(void);
 static bool                 s_present;
 static bool                 s_field;
 static bool                 s_listening; /**< A listen window is open.      */
 static bool                 s_emulating; /**< An emulation window is open.   */
+static bool                 s_watching;  /**< The chip watches its antenna.  */
+static bool                 s_wake_kept; /**< s_wake_ref holds a reference.   */
+static uint8_t              s_wake_ref;  /**< What the last watch measured last. */
 static knfc_power_state_t   s_power;     /**< Rest/wake state; see nfc_power_set. */
 static uint8_t              s_identity;
 static uint32_t             s_tags;
@@ -316,6 +321,7 @@ static void irq_service(void *arg)
         {
             s_chip_isr();
         }
+        (void)xSemaphoreGive(s_emu_sem);
         khal_gpio_irq_enable(KBSP_PIN_NFC_IRQ);
     }
 }
@@ -374,7 +380,7 @@ static kode_status_t nfc_power_set(knfc_power_state_t want)
 }
 
 /**
- * @brief Open SPI2 with CS as a plain output and the reader as its only device.
+ * @brief Open the reader's SPI host with CS as a plain output and the reader as its only device.
  *
  * @return KODE_OK, or KODE_ERROR when the bus or the device refused.
  */
@@ -406,7 +412,7 @@ static kode_status_t spi_open(void)
                                        SPI_DMA_DISABLED);
     if ( (ESP_OK != err) && (ESP_ERR_INVALID_STATE != err) )
     {
-        KLOG_E(TAG, "SPI2 would not initialise");
+        KLOG_E(TAG, "SPI%u would not initialise", KDRV_ST25_SPI_NAME);
         return KODE_ERROR;
     }
 
@@ -418,7 +424,7 @@ static kode_status_t spi_open(void)
     };
     if ( spi_bus_add_device(KDRV_ST25_SPI_HOST, &dev, &s_spi) != ESP_OK )
     {
-        KLOG_E(TAG, "the reader would not join SPI2");
+        KLOG_E(TAG, "the reader would not join SPI%u", KDRV_ST25_SPI_NAME);
         return KODE_ERROR;
     }
     return KODE_OK;
@@ -451,8 +457,9 @@ kode_status_t kdrv_st25r3916_init(void)
     s_comm    = xSemaphoreCreateRecursiveMutex();
     s_worker  = xSemaphoreCreateRecursiveMutex();
     s_irq_sem = xSemaphoreCreateBinary();
+    s_emu_sem = xSemaphoreCreateBinary();
     if ( (NULL == s_comm) || (NULL == s_worker) || (NULL == s_irq_sem)
-        || (NULL == s_spi_lock) )
+        || (NULL == s_emu_sem) || (NULL == s_spi_lock) )
     {
         KLOG_E(TAG, "no memory for the reader's locks");
         return KODE_ERROR;
@@ -562,7 +569,7 @@ kode_status_t kdrv_st25r3916_park(void)
         }
         rfal_port_spi_deselect();
     }
-    /* SPI2 is left as it was opened: the bus is the reader's and nobody
+    /* The host is left as it was opened: the bus is the reader's and nobody
      * else's, and taking the device off it would link the bus's acquire and
      * release into IRAM for one call at boot. */
     return rc;
@@ -587,8 +594,9 @@ kode_status_t kdrv_st25r3916_discover_start(void)
     /* A listen window measures with the transmitter off; a field raised under
      * it would be the Dot measuring itself. Its owner ends it first. An
      * emulation window is the same argument inverted - the chip is a target,
-     * not a poller - so a field refuses under it too. */
-    if ( !s_present || s_listening || s_emulating )
+     * not a poller - so a field refuses under it too, and under a watch, whose
+     * chip sleeps. */
+    if ( !s_present || s_listening || s_emulating || s_watching )
     {
         return KODE_DENIED;
     }
@@ -608,7 +616,10 @@ kode_status_t kdrv_st25r3916_discover_start(void)
     s_disc.compMode      = RFAL_COMPLIANCE_MODE_NFC;
     s_disc.techs2Find    = RFAL_NFC_POLL_TECH_A;
     s_disc.devLimit      = 1U;
-    s_disc.totalDuration = 1000U;
+    /* Short, so that a tag the first poll misses is found inside the window
+     * kode_sys_nfc_await() gives a request: KODE_NFC_POLL_MS plus
+     * KODE_NFC_WAIT_MARGIN_MS. */
+    s_disc.totalDuration = KDRV_ST25R3916_DISC_CYCLE_MS;
 
     ReturnCode rc = rfalNfcDiscover(&s_disc);
     if ( RFAL_ERR_NONE != rc )
@@ -802,9 +813,9 @@ static void cert_carrier_stop(void)
 kode_status_t kdrv_st25r3916_cert_carrier(bool modulated)
 {
     /* Refused before the field_off() below, which would close an open listen
-     * or emulation window behind its owner's back: the owner ends it, not
-     * this. */
-    if ( !s_present || s_listening || s_emulating )
+     * or emulation window, or a watch, behind its owner's back: the owner ends
+     * it, not this. */
+    if ( !s_present || s_listening || s_emulating || s_watching )
     {
         return KODE_DENIED;
     }
@@ -1010,7 +1021,7 @@ kode_status_t kdrv_st25r3916_listen_begin(void)
     uint8_t       aux   = 0U;
     kode_status_t st    = KODE_OK;
 
-    if ( !s_present || s_field || s_listening || s_emulating )
+    if ( !s_present || s_field || s_listening || s_emulating || s_watching )
     {
         return KODE_DENIED;
     }
@@ -1183,6 +1194,8 @@ void kdrv_st25r3916_field_off(void)
     {
         (void)listen_close();
     }
+    /* And an open watch, for the same reason. */
+    kdrv_st25r3916_wakeup_stop();
 
 #if CONFIG_KODEOS_NFC_CERT
     /* A certification carrier is taken down here like any other field, but it
@@ -1200,6 +1213,88 @@ void kdrv_st25r3916_field_off(void)
     /* The request is over: drop the oscillator too, back to the resting state
      * the reader holds between uses. Harmless when already resting. */
     (void)nfc_power_set(KNFC_POWER_RESTING);
+}
+
+/* ==========================================================================
+ * The watch: the chip's wake-up mode, with the field and the oscillator down
+ * ========================================================================== */
+
+/** @brief How often the chip measures its antenna: a touch is noticed as soon as a discovery's next poll would see it. */
+#define WAKE_PERIOD  RFAL_WUM_PERIOD_100MS
+
+/** @brief How far the amplitude moves from its reference before it is a change, in the chip's steps. */
+#define WAKE_DELTA   2U
+
+kode_status_t kdrv_st25r3916_wakeup_start(void)
+{
+    rfalWakeUpConfig cfg = { 0 };
+
+    if ( !s_present || s_field || s_listening || s_emulating || s_watching )
+    {
+        return KODE_DENIED;
+    }
+    if ( nfc_power_set(KNFC_POWER_AWAKE) != KODE_OK )
+    {
+        return KODE_ERROR;
+    }
+
+    cfg.period         = WAKE_PERIOD;
+    cfg.indAmp.enabled = true;
+    cfg.indAmp.delta   = WAKE_DELTA;
+    if ( s_wake_kept )
+    {
+        cfg.indAmp.reference = s_wake_ref;
+    }
+    else
+    {
+        /* The reference is the mode's own first measurement: one taken in
+         * ready mode differs from what the chip measures asleep. */
+        cfg.refWU.enabled    = true;
+        cfg.refWU.refDelay   = RFAL_WUM_PERIOD_10MS;
+        cfg.indAmp.reference = RFAL_WUM_REFERENCE_AUTO;
+    }
+
+    ReturnCode rc = rfalWakeUpModeStart(&cfg);
+    if ( RFAL_ERR_NONE != rc )
+    {
+        KLOG_W(TAG, "the wake-up mode was refused: %d", (int)rc);
+        (void)nfc_power_set(KNFC_POWER_RESTING);
+        return KODE_ERROR;
+    }
+    s_watching = true;
+    return KODE_OK;
+}
+
+bool kdrv_st25r3916_wakeup_woke(void)
+{
+    bool woke = false;
+
+    if ( s_watching )
+    {
+        rfalWorker();
+        woke = rfalWakeUpModeHasWoke();
+    }
+    return woke;
+}
+
+void kdrv_st25r3916_wakeup_stop(void)
+{
+    if ( s_watching )
+    {
+        rfalWakeUpInfo info = { 0 };
+
+        rfalWorker();
+        /* What it measured last, a change or not: what moves between this watch and the next is a change too. */
+        if ( (rfalWakeUpModeGetInfo(true, &info) == RFAL_ERR_NONE) && (RFAL_WUM_REFERENCE_AUTO > info.indAmp.lastMeas) )
+        {
+            s_wake_kept = true;
+            s_wake_ref  = info.indAmp.lastMeas;
+        }
+        KLOG_D(TAG, "watch: reference %u, last %u", (unsigned)info.indAmp.reference, (unsigned)info.indAmp.lastMeas);
+        (void)rfalWakeUpModeStop();
+        s_watching = false;
+        (void)nfc_power_set(KNFC_POWER_RESTING);
+    }
 }
 
 /* ==========================================================================
@@ -1466,30 +1561,25 @@ kode_status_t kdrv_st25r3916_reselect(void)
  * Stopping is cooperative: kdrv_st25r3916_emulate_stop() clears s_emu_run and
  * returns at once, so an Active Object may call it, and the worker tears the
  * window down in its own context - where nothing else is touching RFAL - and
- * clears s_emulating. It checks the flag between sessions and between the
- * frames of one, so a stop takes effect as soon as the reader in front of it
- * pauses; a reader held on without pause holds the session, exactly as it
- * holds a real card.
+ * clears s_emulating. It checks the flag each time it wakes, a reader in front
+ * of it or not, so a stop ends a session too.
  */
 
-/** @brief The worker pumps RFAL's listen worker this often. */
+/** @brief The worker's longest wait for an interrupt of the chip. */
 #define KDRV_ST25_EMU_PERIOD_MS  1U
+/** @brief Steps of RFAL's worker at each wake: the interrupt's, and the one of
+ *         the state it leads to, which takes no interrupt. */
+#define KDRV_ST25_EMU_STEPS      2U
 /** @brief Below the interrupt servicer, like the certification task: the
  *         servicer must preempt it to feed the interrupts it waits on. */
 #define KDRV_ST25_EMU_PRIO       5U
 /** @brief The worker answers short frames and needs no depth. */
 #define KDRV_ST25_EMU_STACK      4096U
-/** @brief PT_MOD load modulation: ptm_res 0, the most depth, for the small
- *         ANT2 antenna. RFAL's card-mode default (0x2E) is weaker. */
-#define KDRV_ST25_EMU_PT_MOD     0x0EU
+/** @brief PT_MOD load modulation: ptm_res 0 and pt_res 15, the most depth, for
+ *         the small ANT2 antenna. RFAL's card-mode default (0x2E) is weaker. */
+#define KDRV_ST25_EMU_PT_MOD     0x0FU
 /** @brief The listen rx buffer; NFC-A frames here are short. */
 #define KDRV_ST25_EMU_RX         256U
-/** @brief Type-2 READ command. */
-#define KDRV_ST25_T2T_CMD_READ   0x30U
-/** @brief Type-2 FAST_READ command. */
-#define KDRV_ST25_T2T_CMD_FREAD  0x3AU
-/** @brief Type-2 HALT command, first byte. */
-#define KDRV_ST25_T2T_CMD_HALT   0x50U
 
 static volatile bool     s_emu_run;    /**< The worker loop's switch.         */
 static TaskHandle_t      s_emu_task;
@@ -1515,9 +1605,16 @@ static void emu_apply_lma(void)
     (void)st25r3916WriteRegister(ST25R3916_REG_PT_MOD, KDRV_ST25_EMU_PT_MOD);
 }
 
-/** @brief Arm NFC-A listen with the presented identity. */
+/**
+ * @brief Arm NFC-A listen with the presented identity.
+ *
+ * The modulation goes in twice: the chip takes its resistance when it enters
+ * passive target mode, so it is written before, and rfalListenStart() puts the
+ * analog configuration's value back, so it is written after.
+ */
 static ReturnCode emu_listen_arm(void)
 {
+    emu_apply_lma();
     ReturnCode rc = rfalListenStart(RFAL_LM_MASK_NFCA, &s_emu_conf, NULL, NULL,
                                     s_emu_rx,
                                     (uint16_t)rfalConvBytesToBits(
@@ -1536,14 +1633,61 @@ static void emu_relisten(void)
 }
 
 /**
- * @brief Answer the reader after it selected us, until it leaves or halts.
+ * @brief Wait for the chip's next interrupt, KDRV_ST25_EMU_PERIOD_MS at most.
  *
- * The first command is already in @c s_emu_rx (@c s_emu_rx_len in bits). Only
- * READ, FAST_READ and HALT are served; anything else drops back to listen,
- * which is enough for a phone reading a Type-2 tag. FWT_NONE waits for the next
- * command indefinitely so the reader's presence-check gap does not tear the
- * session down; the worker's stop flag is checked between frames so a stop
- * still lands when the reader pauses.
+ * The other tasks run meanwhile: a reader may hold the card for as long as it
+ * likes, silent or not.
+ */
+static void emu_wait(void)
+{
+    (void)xSemaphoreTake(s_emu_sem, pdMS_TO_TICKS(KDRV_ST25_EMU_PERIOD_MS));
+}
+
+/**
+ * @brief Send an answer and take the reader's next command.
+ *
+ * FWT_NONE: a reader's presence checks are some 125 ms apart and a reader may
+ * say nothing at all, so the wait has no limit but the worker's stop flag.
+ *
+ * @param reply The answer. Read until this returns.
+ * @return RFAL_ERR_NONE with the command in @c s_emu_rx (@c s_emu_rx_len in
+ *         bits), RFAL_ERR_BUSY when the worker was told to stop, or RFAL's
+ *         error: the reader's field went away, or its frame was no good.
+ */
+static ReturnCode emu_exchange(const knfc_emu_reply_t *reply)
+{
+    rfalTransceiveContext ctx;
+
+    /* cppcheck-suppress misra-c2012-11.8 ; RFAL only reads what it transmits, and takes it without const */
+    rfalCreateByteFlagsTxRxContext(ctx, reply->data, reply->len, s_emu_rx,
+                                   sizeof(s_emu_rx), &s_emu_rx_len,
+                                   RFAL_TXRX_FLAGS_DEFAULT, RFAL_FWT_NONE);
+    ReturnCode rc = rfalStartTransceive(&ctx);
+    if ( RFAL_ERR_NONE == rc )
+    {
+        rc = RFAL_ERR_BUSY;
+    }
+    while ( s_emu_run && (RFAL_ERR_BUSY == rc) )
+    {
+        for ( uint32_t i = 0U; i < KDRV_ST25_EMU_STEPS; i++ )
+        {
+            rfalWorker();
+        }
+        rc = rfalGetTransceiveStatus();
+        if ( RFAL_ERR_BUSY == rc )
+        {
+            emu_wait();
+        }
+    }
+    return rc;
+}
+
+/**
+ * @brief Answer the reader after it selected us, until it leaves or halts, or
+ *        the worker is told to stop.
+ *
+ * The first command is already in @c s_emu_rx (@c s_emu_rx_len in bits).
+ * knfc_emu_answer() decides; a command it does not serve drops back to listen.
  */
 static void emu_service(void)
 {
@@ -1553,90 +1697,45 @@ static void emu_service(void)
     s_emu_stat.sessions += 1U;
     taskEXIT_CRITICAL(&s_emu_mux);
 
-    for ( ;; )
+    while ( s_emu_run )
     {
-        if ( !s_emu_run )
-        {
-            return;
-        }
         if ( 0U == n )
         {
             emu_relisten();
             return;
         }
 
-        uint8_t  resp[KNFC_EMU_T2T_BYTES];
-        uint16_t rlen = 0U;
-        uint8_t  cmd  = s_emu_rx[0];
+        knfc_emu_reply_t     reply;
+        const knfc_emu_act_t act = knfc_emu_answer(&s_emu_img, s_emu_rx, n, &reply);
 
-        if ( KDRV_ST25_T2T_CMD_READ == cmd )
-        {
-            if ( 2U > n )
-            {
-                emu_relisten();
-                return;
-            }
-            taskENTER_CRITICAL(&s_emu_mux);
-            s_emu_stat.reads += 1U;
-            taskEXIT_CRITICAL(&s_emu_mux);
-            for ( uint8_t i = 0U; 4U > i; i++ )
-            {
-                uint16_t pg = (uint16_t)(((uint16_t)s_emu_rx[1] + i)
-                                         % KNFC_EMU_T2T_PAGES);
-                (void)memcpy(&resp[i * 4U], &s_emu_img.t2t[pg * 4U], 4U);
-            }
-            rlen = 16U;
-        }
-        else if ( KDRV_ST25_T2T_CMD_FREAD == cmd )
-        {
-            if ( 3U > n )
-            {
-                emu_relisten();
-                return;
-            }
-            uint8_t st = s_emu_rx[1];
-            uint8_t en = s_emu_rx[2];
-            if ( (uint8_t)KNFC_EMU_T2T_PAGES <= en )
-            {
-                en = (uint8_t)(KNFC_EMU_T2T_PAGES - 1U);
-            }
-            if ( en < st )
-            {
-                emu_relisten();
-                return;
-            }
-            taskENTER_CRITICAL(&s_emu_mux);
-            s_emu_stat.reads += 1U;
-            taskEXIT_CRITICAL(&s_emu_mux);
-            for ( uint8_t p = st; p <= en; p++ )
-            {
-                (void)memcpy(&resp[(p - st) * 4U], &s_emu_img.t2t[p * 4U], 4U);
-            }
-            rlen = (uint16_t)(((uint16_t)(en - st) + 1U) * 4U);
-        }
-        else if ( KDRV_ST25_T2T_CMD_HALT == cmd )
+        if ( KNFC_EMU_HALT == act )
         {
             (void)rfalListenSleepStart(RFAL_LM_STATE_SLEEP_A, s_emu_rx,
                      (uint16_t)rfalConvBytesToBits(sizeof(s_emu_rx)),
                      &s_emu_rx_len);
             return;
         }
-        else
+        if ( KNFC_EMU_ANSWER != act )
         {
             emu_relisten();
             return;
         }
-
-        uint16_t   got = 0U;
-        ReturnCode rc  = rfalTransceiveBlockingTxRx(resp, rlen, s_emu_rx,
-                             (uint16_t)sizeof(s_emu_rx), &got,
-                             (uint32_t)RFAL_TXRX_FLAGS_DEFAULT, RFAL_FWT_NONE);
-        if ( RFAL_ERR_NONE != rc )
+        if ( reply.read )
         {
-            emu_relisten();   /* the reader's field went away */
+            taskENTER_CRITICAL(&s_emu_mux);
+            s_emu_stat.reads += 1U;
+            taskEXIT_CRITICAL(&s_emu_mux);
+        }
+
+        if ( emu_exchange(&reply) != RFAL_ERR_NONE )
+        {
+            if ( s_emu_run )
+            {
+                emu_relisten();   /* the reader's field went away */
+            }
             return;
         }
-        n = got;
+        n = (uint16_t)rfalConvBitsToBytes(s_emu_rx_len);
     }
 }
 
@@ -1703,7 +1802,7 @@ static void emu_task(void *arg)
             emu_relisten();
         }
 
-        khal_delay_ms(KDRV_ST25_EMU_PERIOD_MS);
+        emu_wait();
     }
 
     /* Teardown in the worker's own context, so nothing else touches RFAL
@@ -1728,13 +1827,13 @@ kode_status_t kdrv_st25r3916_emulate_start(const knfc_emu_card_t *card)
     {
         return KODE_DENIED;
     }
-    if ( !s_present || s_field || s_listening || s_emulating )
+    if ( !s_present || s_field || s_listening || s_emulating || s_watching )
     {
         return KODE_DENIED;
     }
 
-    knfc_emu_image_t img;
-    kode_status_t    brc = knfc_emu_image_build(card, &img);
+    /* Built in place: nothing is served from it while no window is up. */
+    kode_status_t brc = knfc_emu_image_build(card, &s_emu_img);
     if ( KODE_OK != brc )
     {
         return brc;
@@ -1758,24 +1857,20 @@ kode_status_t kdrv_st25r3916_emulate_start(const knfc_emu_card_t *card)
     (void)rfalListenStop();
     (void)rfalFieldOff();
 
-    s_emu_img = img;
     (void)memset(&s_emu_conf, 0, sizeof(s_emu_conf));
-    if ( 4U == img.nfcid_len )
+    if ( 4U == s_emu_img.nfcid_len )
     {
         s_emu_conf.nfcidLen = RFAL_LM_NFCID_LEN_04;
     }
-    else if ( 7U == img.nfcid_len )
-    {
-        s_emu_conf.nfcidLen = RFAL_LM_NFCID_LEN_07;
-    }
     else
     {
-        s_emu_conf.nfcidLen = RFAL_LM_NFCID_LEN_10;
+        /* The image presents 4 or 7 bytes. */
+        s_emu_conf.nfcidLen = RFAL_LM_NFCID_LEN_07;
     }
-    (void)memcpy(s_emu_conf.nfcid, img.nfcid, img.nfcid_len);
-    s_emu_conf.SENS_RES[0] = img.sens_res[0];
-    s_emu_conf.SENS_RES[1] = img.sens_res[1];
-    s_emu_conf.SEL_RES     = img.sak;
+    (void)memcpy(s_emu_conf.nfcid, s_emu_img.nfcid, s_emu_img.nfcid_len);
+    s_emu_conf.SENS_RES[0] = s_emu_img.sens_res[0];
+    s_emu_conf.SENS_RES[1] = s_emu_img.sens_res[1];
+    s_emu_conf.SEL_RES     = s_emu_img.sak;
 
     taskENTER_CRITICAL(&s_emu_mux);
     (void)memset(&s_emu_stat, 0, sizeof(s_emu_stat));
@@ -1810,8 +1905,8 @@ kode_status_t kdrv_st25r3916_emulate_start(const knfc_emu_card_t *card)
     }
 
     KLOG_N(TAG, "emulating: nfcid %u B, ATQA 0x%02X%02X, SAK 0x%02X",
-           (unsigned)img.nfcid_len, (unsigned)img.sens_res[1],
-           (unsigned)img.sens_res[0], (unsigned)img.sak);
+           (unsigned)s_emu_img.nfcid_len, (unsigned)s_emu_img.sens_res[1],
+           (unsigned)s_emu_img.sens_res[0], (unsigned)s_emu_img.sak);
     return KODE_OK;
 }
 

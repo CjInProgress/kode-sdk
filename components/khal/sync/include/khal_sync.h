@@ -27,6 +27,14 @@ khal_mutex_t khal_mutex_create(void);
 void khal_mutex_lock(khal_mutex_t m);
 
 /**
+ * @brief Take the lock, waiting for it at most @p ms.
+ * @param m  The mutex, from khal_mutex_create().
+ * @param ms The longest to wait.
+ * @return true when the caller holds it.
+ */
+bool khal_mutex_lock_timeout(khal_mutex_t m, uint32_t ms);
+
+/**
  * @brief Release the lock.
  * @param m The mutex the caller holds.
  */

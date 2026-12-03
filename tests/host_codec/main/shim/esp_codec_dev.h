@@ -17,6 +17,8 @@ extern "C" {
 #endif
 
 #define ESP_CODEC_DEV_OK                0    /**< The call worked.            */
+#define ESP_CODEC_DEV_READ_FAIL        (-5)  /**< A register was not read.    */
+#define ESP_CODEC_DEV_WRITE_FAIL       (-6)  /**< A register was not written. */
 #define ESP_CODEC_DEV_WORK_MODE_BOTH    3    /**< Both directions.            */
 #define ESP_CODEC_DEV_TYPE_IN_OUT       3    /**< An input and an output.     */
 
@@ -27,10 +29,13 @@ typedef struct audio_codec_if_t      audio_codec_if_t;        /**< The chip driv
 typedef struct codec_dev_t          *esp_codec_dev_handle_t;  /**< The device.       */
 
 struct audio_codec_ctrl_if_t {
+    int (*open)(const audio_codec_ctrl_if_t *ctrl, void *cfg, int cfg_size); /**< Open it.    */
+    bool (*is_open)(const audio_codec_ctrl_if_t *ctrl);                      /**< Is it open. */
     int (*read_reg)(const audio_codec_ctrl_if_t *ctrl, int reg, int reg_len,
                     void *data, int data_len);   /**< Read a register.   */
     int (*write_reg)(const audio_codec_ctrl_if_t *ctrl, int reg, int reg_len,
                      void *data, int data_len);  /**< Write a register.  */
+    int (*close)(const audio_codec_ctrl_if_t *ctrl);                         /**< Close it.   */
 };
 
 struct audio_codec_if_t {

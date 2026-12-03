@@ -188,8 +188,17 @@ void fake_temp_set(kode_status_t status, int32_t deci_c);
  *         to ESP_OK by fake_system_reset(). */
 void fake_image_verify_set_result(int r);
 
+/**
+ * @brief Put the head of an image that holds together at @p offset of the apps
+ *        region: what a boot request that names that offset needs.
+ */
+void fake_app_image(uint32_t offset);
+
 /** @brief How many times khal_restart() was reached. */
 unsigned fake_system_restarts(void);
+
+/** @brief How many times khal_restart_hard() was reached. */
+unsigned fake_system_hard_restarts(void);
 
 /** @brief How many times khal_panic() was reached. */
 unsigned fake_system_panics(void);
@@ -209,6 +218,18 @@ jmp_buf *fake_system_arm_restart(void);
 /** @brief Set what khal_heap_alloc_failures() answers; fake_system_reset()
  *         takes it back to 0. */
 void fake_heap_set_alloc_failures(uint32_t n);
+
+#define FAKE_TASK_NAME_FMT   "task%02u" /**< Task i's name in khal_task_list()'s snapshot. */
+#define FAKE_TASK_PRIOS      25U        /**< Task i runs at i modulo this. */
+#define FAKE_TASK_STACK_FREE 1000U      /**< Task i's stack_free is this plus i. */
+
+/**
+ * @brief Say how many tasks the scheduler runs. khal_task_list() reports
+ *        @p n and fills as many of them as its caller has room for;
+ *        fake_system_reset() takes it back to 0, a build that cannot ask.
+ * @param n Tasks running.
+ */
+void fake_task_list_set(size_t n);
 
 /** @brief Set what khal_heap_internal_low() answers, in bytes;
  *         fake_system_reset() takes it back to a healthy 96 KB. */
@@ -247,6 +268,15 @@ void fake_psram_refuse(unsigned n);
  * @param n  How many are refused after them.
  */
 void fake_psram_refuse_after(unsigned ok, unsigned n);
+
+/**
+ * @brief Make the next khal_task_start() calls answer KODE_NO_RESOURCES.
+ *
+ * Disarmed by fake_system_reset().
+ *
+ * @param n How many calls to refuse, counting from the next one.
+ */
+void fake_task_refuse(unsigned n);
 
 /** @brief How many times khal_alloc_psram() has returned non-NULL. */
 unsigned fake_psram_alloc_count(void);
@@ -287,12 +317,29 @@ bool fake_task_slot_wait_ended(uint32_t ms);
 /** @brief How many times a task gave its slot an owner since the reset. */
 uint32_t fake_task_slot_owned(void);
 
+/** @brief How many times any task read its slot since the reset. */
+uint32_t fake_task_slot_reads(void);
+
 /**
  * @brief Make khal_task_stack_in_psram() answer @p on, for every task, until
  *        the next fakes_reset().
  * @param on true for a stack in PSRAM.
  */
 void fake_task_stack_in_psram_set(bool on);
+
+/**
+ * @brief Make khal_in_isr() answer @p on, for every task, until the next
+ *        fakes_reset().
+ * @param on true for a caller in an interrupt.
+ */
+void fake_isr_set(bool on);
+
+/**
+ * @brief Make khal_scheduler_started() answer @p on, for every task, until the
+ *        next fakes_reset().
+ * @param on false for a caller that runs before the scheduler starts.
+ */
+void fake_scheduler_started_set(bool on);
 
 /** @brief Empty the stand-in neighbours' queues. */
 void fake_neighbours_reset(void);
@@ -424,6 +471,48 @@ bool fake_fs_raw_open(void);
 
 /** @brief How many raw writes of the internal partition began since the last reset. */
 unsigned fake_fs_raw_begins(void);
+
+/* ---- The C library under kdrv_storage ------------------------------------
+ * fstat(), stat(), lseek() and read() in kdrv_storage.c reach the host's own
+ * through fake_storage_libc.c. Narrowed, they answer as the board does, whose
+ * off_t is 32 bits and signed. fake_media_reset() calls the reset below for you.
+ */
+
+/** @brief Pass every call through untouched, and forget the seeks. */
+void fake_storage_libc_reset(void);
+
+/**
+ * @brief Answer as the board's 32-bit off_t would from now on.
+ * @param size What fstat() and stat() say every regular file holds, read
+ *             back into a 32-bit off_t; lseek()'s answer is narrowed the same.
+ */
+void fake_storage_libc_narrow(uint32_t size);
+
+/** @brief Make fstat() fail with EIO, or work again. */
+void fake_storage_libc_fstat_fails(bool fails);
+
+/** @brief Make lseek() fail with EIO, -1 and nothing moved, or work again. */
+void fake_storage_libc_seek_fails(bool fails);
+
+/** @brief Make each read() give at most @p most bytes; 0 is no limit. */
+void fake_storage_libc_read_pieces(size_t most);
+
+/**
+ * @brief Make read() give at most @p most bytes once, then fail with EIO.
+ *
+ * The board's FAT after a disk error partway through a read: the bytes it
+ * copied, errno set, and -1 from the next call on.
+ */
+void fake_storage_libc_read_cut(size_t most);
+
+/** @brief The offset the last lseek() was asked for, its low 32 bits. */
+uint32_t fake_storage_libc_seek_asked(void);
+
+/** @brief The whence the last lseek() was asked with; -1 before any. */
+int fake_storage_libc_seek_whence(void);
+
+/** @brief How many lseek() calls since the last reset. */
+uint32_t fake_storage_libc_seeks(void);
 
 /* ---- The SDMMC seam under kdrv_sd ----------------------------------------
  * kdrv_sd.c is compiled for real, so a case arranges the CARD rather than the
@@ -584,16 +673,8 @@ void fake_sdmmc_trace_note(const char *what);
 unsigned fake_sdmmc_raw_writes(void);
 
 /**
- * @brief Take the controller away, as a hosted mount finds it while the C5's
- *        link is down: khal_sdmmc_ready() says false and a mount is refused
- *        with KODE_DENIED, trying nothing.
- * @param refuse true to take it away; false to answer as the card does.
- */
-void fake_sdmmc_set_refuse(bool refuse);
-
-/**
- * @brief Refuse every mount with KODE_DENIED while khal_sdmmc_ready() still
- *        says true: the controller went away between the two calls.
+ * @brief Refuse every mount with KODE_DENIED, as khal refuses one it does not
+ *        try.
  * @param deny true to refuse; false to answer as the card does.
  */
 void fake_sdmmc_set_deny(bool deny);
@@ -856,6 +937,13 @@ bool fake_console_resting(void);
 /** @brief Set the frame count khal_console_frame() reads next; fake_console_reset() makes it 0. */
 void fake_console_set_frame(uint32_t frame);
 
+/** @brief Make khal_console_frame() and khal_console_pad() answer KODE_DENIED, as for a port that
+ *         is the app's; fake_console_reset() lets them answer again. */
+void fake_console_deny_port(bool deny);
+
+/** @brief How many times khal_console_pad() was called since fake_console_reset(), a denied call included. */
+uint32_t fake_console_pad_calls(void);
+
 /** @brief Whether the cable port's pad is on the bus, as khal_console_pad() left it. */
 bool fake_console_pad_on(void);
 
@@ -864,6 +952,9 @@ unsigned fake_console_pad_offs(void);
 
 /** @brief How many times khal_console_pad() put the pad on the bus since fake_console_reset(). */
 unsigned fake_console_pad_ons(void);
+
+/** @brief Set what khal_console_tx_dropped() answers; fake_console_reset() makes it 0. */
+void fake_console_set_tx_dropped(uint32_t bytes);
 
 /** @brief What khal_watch_rest() was told last. */
 bool fake_watch_resting(void);
@@ -957,6 +1048,9 @@ unsigned fake_ble_conn_calls(bool rest);
 
 /** @brief What kdrv_ble_link_secure() answers. */
 void fake_ble_secure(bool secure);
+
+/** @brief What kdrv_ble_link_turned_away() answers. */
+void fake_ble_turned_away(bool away);
 
 /** @brief The advert's time ran out: IDLE, told as the real one tells it. */
 void fake_ble_adv_end(void);

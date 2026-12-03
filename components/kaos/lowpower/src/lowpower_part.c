@@ -106,7 +106,7 @@ const char *lowpower_part_check(uint8_t *parts, const lowpower_part_ask_t *ask)
     }
     else if ( ask->wake_pin && !ask->pin_known )
     {
-        why = "pin: no such position";
+        why = "pin: not on J3, use IO8 to IO21";
     }
     else if ( ask->wake_pin && !ask->pin_free )
     {

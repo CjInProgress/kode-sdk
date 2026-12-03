@@ -266,3 +266,205 @@ TEST_CASE("a failed write is reported and stops the rest", "[kdrv_led]")
     Mockkhal_i2c_Verify();
     Mockkhal_i2c_Destroy();
 }
+
+/* ---- A bus that can be taken away ------------------------------------------ */
+
+/** @brief Every write fails while set. */
+static bool s_bus_down;
+
+/** @brief The last enable mask the chip took: which dies are lit. */
+static uint8_t s_led_en;
+
+/** @brief The last current code each output took, OUT1 to OUT3. */
+static uint8_t s_iset[3];
+
+/** @brief Writes the chip was sent since the case cleared it, landed or not. */
+static uint32_t s_writes;
+
+static kode_status_t bus_write(khal_i2c_dev_t dev, uint8_t reg, uint8_t val, int ncalls)
+{
+    kode_status_t st = KODE_OK;
+
+    (void)dev; (void)ncalls;
+    s_writes++;
+    if ( s_bus_down )
+    {
+        st = KODE_ERROR;
+    }
+    else if ( REG_LED_EN == reg )
+    {
+        s_led_en = val;
+    }
+    else if ( (REG_ISET1 <= reg) && (REG_ISET3 >= reg) )
+    {
+        s_iset[reg - REG_ISET1] = val;
+    }
+    else
+    {
+        /* the enable control: nothing to keep */
+    }
+    return st;
+}
+
+/** @brief Start from a dark LED on a bus that answers. */
+static void bus_up(void)
+{
+    Mockkhal_i2c_Init();
+    khal_i2c_write_reg_StubWithCallback(&bus_write);
+    s_bus_down = false;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_set(false));
+    TEST_ASSERT_EQUAL_HEX8(0x00U, s_led_en);
+}
+
+/* A toggle reads what the LED is. A write the chip never took must not be
+ * read as done, or the toggle after it goes the wrong way and a blink loses
+ * a phase. */
+TEST_CASE("a write that did not land leaves the LED as it was, and the next "
+          "toggle goes the right way", "[kdrv_led]")
+{
+    bus_up();
+
+    s_bus_down = true;
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_led_toggle());   /* on: lost */
+    TEST_ASSERT_FALSE(kdrv_led_is_on());
+    s_bus_down = false;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_toggle());      /* on */
+    TEST_ASSERT_TRUE(kdrv_led_is_on());
+    TEST_ASSERT_NOT_EQUAL(0x00U, s_led_en);
+
+    s_bus_down = true;
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_led_set(false)); /* off: lost */
+    TEST_ASSERT_TRUE(kdrv_led_is_on());
+    s_bus_down = false;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_toggle());      /* off */
+    TEST_ASSERT_FALSE(kdrv_led_is_on());
+    TEST_ASSERT_EQUAL_HEX8(0x00U, s_led_en);
+
+    Mockkhal_i2c_Verify();
+    Mockkhal_i2c_Destroy();
+}
+
+/* The colour a later "on" brings back is one the chip showed, not one it
+ * was asked for and never took. */
+TEST_CASE("a colour that did not land is not the one an on brings back", "[kdrv_led]")
+{
+    bus_up();
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_rgb(0U, 0U, 255U));   /* blue: OUT2 */
+    s_bus_down = true;
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_led_rgb(255U, 0U, 0U));
+    s_bus_down = false;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_set(false));
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_set(true));
+    TEST_ASSERT_EQUAL_HEX8(0x04U, s_led_en);
+
+    Mockkhal_i2c_Verify();
+    Mockkhal_i2c_Destroy();
+}
+
+/* ---- The current of a full level --------------------------------------------- */
+
+/** @brief The full scale nobody changed, and the chip's ceiling, mA. */
+#define FULL_DEFAULT_MA 5U
+#define FULL_MAX_MA     24U
+
+/** @brief The code of 24 mA, the chip's last. */
+#define CODE_MAX        0xBFU
+
+/** @brief Highest level of a colour. */
+#define LEVEL_MAX       255U
+
+/** @brief The code for @p level at @p ma: the datasheet's 0.125 mA a step, rounded, never below one step. */
+static uint8_t code_of(uint32_t ma, uint32_t level)
+{
+    const double steps = ((double)ma * 8.0 * (double)level) / 255.0;
+    int          code  = (int)(steps + 0.5) - 1;
+
+    if ( 0 > code )
+    {
+        code = 0;
+    }
+    return (uint8_t)code;
+}
+
+TEST_CASE("a level is its share of the full scale, in the chip's steps of 0.125 mA", "[kdrv_led]")
+{
+    static const uint8_t SCALES[] = { FULL_DEFAULT_MA, 1U, 2U, 10U, 20U, FULL_MAX_MA };
+
+    bus_up();
+    for ( uint32_t i = 0U; (uint32_t)sizeof(SCALES) > i; i++ )
+    {
+        TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_full_scale(SCALES[i]));
+        for ( uint32_t level = 1U; LEVEL_MAX >= level; level++ )
+        {
+            TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_rgb((uint8_t)level, (uint8_t)level, (uint8_t)level));
+            TEST_ASSERT_EQUAL_HEX8(code_of(SCALES[i], level), s_iset[0]);
+            TEST_ASSERT_EQUAL_HEX8(code_of(SCALES[i], level), s_iset[1]);
+            TEST_ASSERT_EQUAL_HEX8(code_of(SCALES[i], level), s_iset[2]);
+        }
+    }
+    TEST_ASSERT_EQUAL_HEX8(CODE_MAX, s_iset[0]);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_full_scale(FULL_DEFAULT_MA));
+    TEST_ASSERT_EQUAL_HEX8(CODE_FULL, s_iset[0]);
+
+    Mockkhal_i2c_Verify();
+    Mockkhal_i2c_Destroy();
+}
+
+TEST_CASE("a new full scale redraws a lit LED in its colour, and leaves a dark one dark", "[kdrv_led]")
+{
+    bus_up();
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_rgb(LEVEL_MAX, 0U, 128U));   /* red is OUT3, blue OUT2 */
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_full_scale(FULL_MAX_MA));
+    TEST_ASSERT_EQUAL_HEX8(CODE_MAX, s_iset[2]);
+    TEST_ASSERT_EQUAL_HEX8(code_of(FULL_MAX_MA, 128U), s_iset[1]);
+    TEST_ASSERT_EQUAL_HEX8(0x14U, s_led_en);
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_set(false));
+    s_writes = 0U;
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_full_scale(FULL_DEFAULT_MA));
+    TEST_ASSERT_EQUAL_UINT32(0U, s_writes);
+    TEST_ASSERT_FALSE(kdrv_led_is_on());
+
+    /* The scale is the next colour's too. */
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_set(true));
+    TEST_ASSERT_EQUAL_HEX8(CODE_FULL, s_iset[2]);
+
+    Mockkhal_i2c_Verify();
+    Mockkhal_i2c_Destroy();
+}
+
+TEST_CASE("a full scale of nothing, or past the chip's ceiling, is refused and changes nothing", "[kdrv_led]")
+{
+    bus_up();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_rgb(LEVEL_MAX, 0U, 0U));
+
+    s_writes = 0U;
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kdrv_led_full_scale(0U));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kdrv_led_full_scale(FULL_MAX_MA + 1U));
+    TEST_ASSERT_EQUAL_INT(KODE_DENIED, kdrv_led_full_scale(UINT8_MAX));
+    TEST_ASSERT_EQUAL_UINT32(0U, s_writes);
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_rgb(LEVEL_MAX, 0U, 0U));
+    TEST_ASSERT_EQUAL_HEX8(CODE_FULL, s_iset[2]);
+
+    Mockkhal_i2c_Verify();
+    Mockkhal_i2c_Destroy();
+}
+
+TEST_CASE("a full scale the chip did not take is said, and the next colour has it", "[kdrv_led]")
+{
+    bus_up();
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_rgb(LEVEL_MAX, 0U, 0U));
+
+    s_bus_down = true;
+    TEST_ASSERT_EQUAL_INT(KODE_ERROR, kdrv_led_full_scale(FULL_MAX_MA));
+    s_bus_down = false;
+    TEST_ASSERT_TRUE(kdrv_led_is_on());
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_rgb(LEVEL_MAX, 0U, 0U));
+    TEST_ASSERT_EQUAL_HEX8(CODE_MAX, s_iset[2]);
+
+    TEST_ASSERT_EQUAL_INT(KODE_OK, kdrv_led_full_scale(FULL_DEFAULT_MA));
+    Mockkhal_i2c_Verify();
+    Mockkhal_i2c_Destroy();
+}

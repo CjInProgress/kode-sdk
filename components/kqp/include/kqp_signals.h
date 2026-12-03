@@ -7,9 +7,10 @@
 #define KQP_SIGNALS_H_
 
 #include "qpc.h"
-#include "sdkconfig.h" /* CONFIG_KODE_LOWPOWER */
+#include "sdkconfig.h" /* CONFIG_KODE_LOWPOWER, CONFIG_KODEOS_DUMP_HTTP */
 #include "kqp_config.h"   /* KODE_CONSOLE_LINE_MAX, KODE_APP_FILE_MAX */
 #include "khal_sync.h"    /* khal_sem_t: the `done` of every blocking request */
+#include "kode_defs.h"    /* kode_status_t: what a codec request's run answers */
 
 #ifdef __cplusplus
 extern "C" {
@@ -109,11 +110,14 @@ enum KodeSignals {
                                  *   Bare and static, as the endings beside it. */
     RECV_WAIT_SIG,              /**< The receive protocol: AO_AppMgr holds the
                                  *   stream back while an app the image would
-                                 *   evict is copied to the card; the ready
-                                 *   comes after. Said when the wait begins
+                                 *   evict is copied to the card, the ready
+                                 *   coming after; or, the wire ended, writes
+                                 *   the image it held in PSRAM, the done
+                                 *   coming after. Said when the wait begins
                                  *   and every second of it: AO_Console
-                                 *   answers `>|wait` and gives the command
-                                 *   its time again. Bare and static.         */
+                                 *   answers `>|wait`, and before the ready
+                                 *   gives the command its time again. Bare
+                                 *   and static.                              */
     RECV_STALL_SIG,             /**< The receive protocol: the host stopped
                                  *   sending and never came back - kcli
                                  *   error 6.                                 */
@@ -257,6 +261,9 @@ enum KodeSignals {
     WIFI_SAVED_END_SIG,         /**< AO_Radio: that was the last remembered
                                  *   one (WifiScanEndEvt, same shape - a
                                  *   count and whether it worked).           */
+    WIFI_FORGET_SIG,            /**< AO_Radio: the answer to one
+                                 *   WIFI_FORGET_REQ_SIG (WifiForgetEvt): the
+                                 *   vault's own, or the refusal.            */
     BLE_STATE_SIG,              /**< AO_Radio: what the BLE half is doing
                                  *   (BleStateEvt). Published on every
                                  *   change - a phone connecting is news
@@ -555,9 +562,15 @@ enum KodeSignals {
                                  *   mode. Over when a cable comes or the level
                                  *   climbs KODE_POWER_CRITICAL_REARM_PCT above
                                  *   the mark. kscreen shows its notice for it
-                                 *   (kscreen_critical()). Last of the published
-                                 *   signals, so the ones before it keep their
-                                 *   numbers.                                */
+                                 *   (kscreen_critical()).                   */
+    POWER_BOOST_CUT_SIG,        /**< AO_Power: the board stopped a boost that
+                                 *   was asked for (PowerBoostCutEvt): the
+                                 *   cell under the boost's floor, a boost
+                                 *   fault, or the round for OFF. Not said for
+                                 *   a boost its asker stopped, nor for one
+                                 *   that did not start (POWER_CTRL_SIG says
+                                 *   that). Last of the published signals, so
+                                 *   the ones before it keep their numbers. */
     /* Published signals end here: QF sizes subscriber lists by it; a publish above asserts. */
     MAX_PUB_SIG,
 
@@ -648,7 +661,13 @@ enum KodeSignals {
                                  *   install a fetch announced, has gone by -
                                  *   report the write's percent again, so the
                                  *   glass and the LED stay up.               */
-    FLASH_REQ_SIG,              /**< AO_AppMgr: one source-to-sink transfer
+    APP_STAGE_DATA_SIG,         /**< AO_AppMgr private: serve the next piece
+                                 *   of the image it holds in PSRAM, as a
+                                 *   medium serves a chunk. Static and bare:
+                                 *   the piece is chosen when the event is
+                                 *   taken, so one left over from an install
+                                 *   that ended serves nothing.               */
+    FLASH_REQ_SIG,             /**< AO_AppMgr: one source-to-sink transfer
                                  *   (FlashReqEvt). The only way to ask for
                                  *   an image to be written.                 */
     APP_REQ_RSP_SIG,            /**< To the asker: whether AO_AppMgr took an
@@ -663,10 +682,6 @@ enum KodeSignals {
     STORAGE_LIST_PAGE_SIG,      /**< AO_Storage: post a page of the bootable
                                  *   images on every medium to the asker
                                  *   (StorageListPageEvt).                    */
-    STORAGE_CMD_RSP_SIG,        /**< To StorageCmdEvt.who, when it named one:
-                                 *   that command has run. No payload - it
-                                 *   says when, and the medium's state says
-                                 *   what.                                    */
     STORAGE_OPEN_REQ_SIG,       /**< AO_Storage: open StorageOpenEvt.name.    */
     STORAGE_READ_REQ_SIG,       /**< AO_Storage: fill a free buffer and send it. */
     STORAGE_NEXT_SIG,           /**< AO_Storage: here is StorageBufEvt.idx
@@ -1049,9 +1064,10 @@ enum KodeSignals {
                                  *   operator did not press the button a step
                                  *   asked for in time, or did not let it go
                                  *   within KODE_BUTTONS_TEST_RELEASE_MS.     */
-    BUTTONS_HOLD_TMO_SIG,       /**< AO_Buttons private one-shot QTimeEvt: the
-                                 *   top or the bottom button has been down
-                                 *   for KODE_BUTTON_HOLD_MS.                */
+    BUTTONS_HOLD_TMO_SIG,       /**< AO_Buttons private one-shot QTimeEvt: one
+                                 *   of the two hold clocks, one per round
+                                 *   button, ran out (the clock at zero says
+                                 *   which).                                 */
     BUTTONS_ROTATE_SIG,         /**< AO_Buttons: turn the pad by a number of
                                  *   quarter turns (ButtonsRotateEvt), from
                                  *   buttons_rotation_request().              */
@@ -1233,6 +1249,10 @@ enum KodeSignals {
                                  *   window's statistics by value, the
                                  *   console's shape - an AO cannot wait on a
                                  *   semaphore, so it is told instead.      */
+    NFC_WATCH_REQ_SIG,          /**< AO_Nfc: wait for a touch with the field
+                                 *   down, the reader in its wake-up mode, or
+                                 *   end that wait (NfcWatchEvt). Any other
+                                 *   request ends it and is served.         */
     NFC_EMU_REQ_SIG,            /**< AO_Nfc: present the Dot as a passive NFC-A
                                  *   card, or stop (NfcEmuReqEvt). Held until a
                                  *   stop, like the certification carrier, and
@@ -1332,8 +1352,7 @@ enum KodeSignals {
                                  *   owns neither the filesystem nor the
                                  *   current directory.                    */
     AUDIO_PLAY_REQ_SIG,         /**< AO_Audio: play the frames in an
-                                 *   AudioBufEvt, then wake the blocked
-                                 *   waiter or answer the asking AO.        */
+                                 *   AudioBufEvt, then answer the asking AO. */
     AUDIO_DONE_SIG,             /**< Answers kode_sys_audio_play(), to the
                                  *   asking AO once the sound was heard or
                                  *   refused (AudioDoneEvt) - the only end
@@ -1341,27 +1360,40 @@ enum KodeSignals {
                                  *   for, since it may not sleep on the
                                  *   semaphore AudioBufEvt carries.         */
     AUDIO_REC_REQ_SIG,          /**< AO_Audio: fill an AudioBufEvt's buffer
-                                 *   and wake the waiter. Same contract.    */
+                                 *   and answer the asking AO.              */
     AUDIO_REC_RSP_SIG,          /**< Answers kode_sys_audio_record(), to the
                                  *   asking AO (AudioDoneEvt, @c frames
                                  *   recorded).                             */
-    AUDIO_STREAM_OPEN_REQ_SIG,  /**< AO_Audio: open the stream and wake the
-                                 *   waiter once it is playing (AudioBufEvt,
-                                 *   no buffer). Same contract.             */
+    AUDIO_STREAM_OPEN_REQ_SIG,  /**< AO_Audio: open the stream, then wake the
+                                 *   waiter or answer the asking AO once it
+                                 *   is playing (AudioBufEvt, no buffer).   */
     AUDIO_STREAM_OPEN_RSP_SIG,  /**< Answers kode_sys_audio_stream_open(), to
                                  *   the asking AO (AudioDoneEvt).          */
-    AUDIO_STREAM_CLOSE_REQ_SIG, /**< AO_Audio: end the stream and wake the
-                                 *   waiter once what it held has been
-                                 *   heard (AudioBufEvt, no buffer). Same
-                                 *   contract.                              */
+    AUDIO_STREAM_CLOSE_REQ_SIG, /**< AO_Audio: end the stream, then wake the
+                                 *   waiter or answer the asking AO once what
+                                 *   it held has been heard (AudioBufEvt, no
+                                 *   buffer).                               */
     AUDIO_STREAM_CLOSE_RSP_SIG, /**< Answers kode_sys_audio_stream_close(), to
                                  *   the asking AO (AudioDoneEvt).          */
-    AUDIO_REC_STOP_REQ_SIG,     /**< AO_Audio: end the samples recording in
-                                 *   flight at its next block, or at the
-                                 *   first one if its job is not submitted
-                                 *   yet. Ignored when none runs, and for a
-                                 *   file recording. A static event, one
-                                 *   queued at a time, no payload.          */
+    AUDIO_MIC_OPEN_REQ_SIG,     /**< AO_Audio: open the microphone's reader,
+                                 *   then wake the waiter or answer the
+                                 *   asking AO once it records (AudioBufEvt,
+                                 *   no buffer).                            */
+    AUDIO_MIC_OPEN_RSP_SIG,     /**< Answers kode_sys_audio_mic_open(), to
+                                 *   the asking AO (AudioDoneEvt).          */
+    AUDIO_MIC_CLOSE_REQ_SIG,    /**< AO_Audio: end the reader's recording, then
+                                 *   wake the waiter or answer the asking AO
+                                 *   once the codec is free (AudioBufEvt, no
+                                 *   buffer).                               */
+    AUDIO_MIC_CLOSE_RSP_SIG,    /**< Answers kode_sys_audio_mic_close(), to
+                                 *   the asking AO (AudioDoneEvt).          */
+    AUDIO_REC_STOP_REQ_SIG,     /**< AO_Audio: end the samples recording or
+                                 *   the reader's at its next block, or at
+                                 *   the first one if its job is not
+                                 *   submitted yet. Ignored when none runs,
+                                 *   and for a file recording. A static
+                                 *   event, one queued at a time, no
+                                 *   payload.                               */
     AUDIO_SETTING_REQ_SIG,      /**< AO_Audio: write the latest volume, mic
                                  *   gain or mute value (AudioSettingReqEvt).
                                  *   One queued per setting. Answered with
@@ -1564,6 +1596,9 @@ enum KodeSignals {
                                  *   plain QEvt: the driver's state is the news. */
     WIFI_RETRY_SIG,             /**< AO_Radio private: the wait before the next
                                  *   try at getting back on a network is over. */
+    BLE_AWAY_SIG,               /**< AO_Radio private: the wait after hanging up
+                                 *   on a HID host is over; the advert comes
+                                 *   back.                                    */
     RADIO_SCAN_MORE_SIG,        /**< AO_Radio private: a scan has finished a
                                  *   channel and the driver's table has grown.
                                  *   Posted by kdrv_wifi's progress hook from
@@ -1628,9 +1663,6 @@ enum KodeSignals {
                                  *   enough; the C5 is let go.              */
     RADIO_RECV_IDLE_SIG,        /**< AO_Radio private QTimeEvt: no chunk for
                                  *   KODE_RECV_IDLE_MS - the host is gone.    */
-    RADIO_UNMOUNT_RETRY_SIG,    /**< AO_Radio private one-shot QTimeEvt: the
-                                 *   card still answered an unmount as
-                                 *   mounted; ask for it again.             */
     RADIO_INSTALL_GO_SIG,       /**< AO_Radio private: the staged image is
                                  *   verified and the link is up - start the
                                  *   push. Posted to self, because an entry
@@ -1741,7 +1773,8 @@ enum KodeSignals {
                                  *   networks (names only).                  */
     WIFI_FORGET_REQ_SIG,        /**< AO_Radio: remove WifiJoinEvt.ssid from
                                  *   the store. The password field is unused
-                                 *   and must be left empty.                 */
+                                 *   and must be left empty. Answered with
+                                 *   one WIFI_FORGET_SIG.                    */
     WIFI_START_REQ_SIG,         /**< AO_Radio: enable the WiFi service - set
                                  *   the stored flag, bring the link up if it
                                  *   is down, autojoin as always.            */
@@ -1949,6 +1982,8 @@ enum KodeSignals {
                                  *   payload.                               */
     LED_TEST_WAIT_SIG,          /**< AO_LedMgr private one-shot QTimeEvt:
                                  *   nobody answered the colour in time.    */
+    LED_CURRENT_SIG,            /**< AO_LedMgr: the current of a full level
+                                 *   (LedCurrentEvt).                       */
     AUTOTEST_RUN_REQ_SIG,       /**< AO_Autotest: run a group of rows, or one
                                  *   by name (AutotestRunReqEvt).             */
     AUTOTEST_PSRAM_STEP_SIG,    /**< AO_Autotest private one-shot QTimeEvt:
@@ -1972,11 +2007,16 @@ enum KodeSignals {
                                  *   (DisplayShotReqEvt).                     */
     DISPLAY_SHOT_RSP_SIG,       /**< To the requester (DisplayShotRspEvt).    */
     DISPLAY_SHOT_END_SIG,       /**< AO_Display: the requester is done with
-                                 *   the shot; take the buffer back.          */
-    DISPLAY_JPEG_REQ_SIG,       /**< AO_Display: encode the requester's
-                                 *   RGB565 and copy the JPEG into its buffer
-                                 *   (DisplayJpegReqEvt),
-                                 *   display_jpeg_request().                  */
+                                 *   the shot or the frame; take the buffer
+                                 *   back.                                    */
+    DISPLAY_FRAME_REQ_SIG,      /**< AO_Display: the same, whole or halved,
+                                 *   only when the glass changed
+                                 *   (DisplayFrameReqEvt).                    */
+    DISPLAY_FRAME_RSP_SIG,      /**< To the requester (DisplayFrameRspEvt).   */
+    DISPLAY_JPEG_REQ_SIG,       /**< AO_Display: run the requester's picture
+                                 *   through the JPEG codec
+                                 *   (DisplayJpegReqEvt), display_jpeg_encode(),
+                                 *   display_jpeg_decode().                   */
     DISPLAY_COMPOSE_REQ_SIG,    /**< AO_Display: run one pass of the pixel
                                  *   accelerator on the requester's pictures
                                  *   (DisplayComposeReqEvt),
@@ -1988,15 +2028,34 @@ enum KodeSignals {
                                  *   (NetShotReqEvt).                         */
     NET_SHOT_RSP_SIG,           /**< To the requester: how the upload ended
                                  *   (NetShotRspEvt).                         */
-    NET_SHOT_TICK_SIG,          /**< AO_Net private QTimeEvt: the pace of a
-                                 *   stream of uploads.                       */
     NET_SHOT_WAIT_SIG,          /**< AO_Net private QTimeEvt, one-shot: the
-                                 *   display did not answer a shot in time.   */
+                                 *   display did not answer a shot, or a
+                                 *   mirror's frame, in time.                 */
+    NET_MIRROR_REQ_SIG,         /**< AO_Net (direct post, from
+                                 *   net_mirror_request()): stream the glass
+                                 *   to the Kode channel's `mirror` link
+                                 *   (NetMirrorReqEvt).                       */
+    NET_MIRROR_STOP_SIG,        /**< AO_Net (direct post, from
+                                 *   net_mirror_stop()): end that stream
+                                 *   (NetMirrorStopEvt).                      */
+    NET_MIRROR_INFO_REQ_SIG,    /**< AO_Net (direct post, from
+                                 *   net_mirror_info_request()): say what that
+                                 *   stream is doing (NetMirrorInfoReqEvt).   */
+    NET_MIRROR_RSP_SIG,         /**< To the requester: whether the stream was
+                                 *   taken (NetMirrorRspEvt).                 */
+    NET_MIRROR_INFO_SIG,        /**< To the requester: the stream's live state
+                                 *   (NetMirrorInfoEvt).                      */
+    NET_MIRROR_TICK_SIG,        /**< AO_Net private QTimeEvt, one-shot: time
+                                 *   to look at what that stream does next.   */
 
-    NET_SHOT_STOP_SIG,          /**< AO_Net (direct post, from
-                                 *   net_shot_stop_request()): end the
-                                 *   running stream of uploads
-                                 *   (NetShotStopEvt).                        */
+#if CONFIG_KODEOS_DUMP_HTTP
+    NET_DUMP_REQ_SIG,           /**< AO_Net (direct post, from
+                                 *   net_dump_request()): send the core dump
+                                 *   of a kodeOS fault to the Kode channel's
+                                 *   `dumps` link (NetDumpReqEvt).            */
+    NET_DUMP_RSP_SIG,           /**< To the requester: how the fault report
+                                 *   ended (NetDumpRspEvt).                   */
+#endif
 
     FUNCTION_ANS_SIG,           /**< Posted to AO_Console by the owner of a
                                  *   function that answers (FunctionAnsEvt):
@@ -2251,6 +2310,12 @@ typedef struct {
     QEvt super;
     uint16_t period_ms;
 } LedBlinkEvt;
+
+/** @brief The current of a colour at full level (LED_CURRENT_SIG). */
+typedef struct {
+    QEvt super;
+    uint8_t ma;  /**< mA, 1 to KDRV_LED_MA_MAX. */
+} LedCurrentEvt;
 
 /** @brief Colour for the RGB LED (LED_RGB_SIG). */
 typedef struct {
@@ -2701,7 +2766,7 @@ typedef struct {
  */
 typedef struct {
     QEvt super;
-    char     name[KODE_APP_FILE_MAX];
+    char     name[KODE_STORAGE_NAME_MAX];
     uint32_t size;
     bool     from_sd;   /**< false = the internal FAT partition. */
     bool     is_dir;    /**< Only the path-based walk (`ls`) knows this; the
@@ -2714,6 +2779,11 @@ typedef struct {
                           *   across pages and across both media: a
                           *   subscriber stores entry `pos` at index `pos`,
                           *   and 0 begins a new listing.                 */
+    bool     name_cut;  /**< The name is longer than `name` holds and is
+                          *   cut at a whole UTF-8 character: no path opens
+                          *   the entry by it. Only the path-based walk
+                          *   cuts; the medium-based one leaves such a name
+                          *   out and sets this false.                     */
 } StorageEntryEvt;
 
 /** @brief What to do to a medium (STORAGE_CMD_SIG). */
@@ -2723,16 +2793,14 @@ typedef struct {
     uint8_t op;          /**< storage_op_t - see kaos.h                        */
     bool    images_only; /**< LIST: only files that could be booted.          */
     bool    last;        /**< LIST: publish STORAGE_LIST_END_SIG afterwards.  */
-    QActive *who;        /**< Who is told the command has run
-                          *   (STORAGE_CMD_RSP_SIG); NULL for nobody.         */
 } StorageCmdEvt;
 
 /**
  * @brief Ask AO_Storage for a page of the bootable images on every medium
  *        (STORAGE_LIST_PAGE_SIG).
  *
- * Its own event rather than a field of StorageCmdEvt: that one fills a small
- * block on the target to the byte, and a page needs nothing else it carries.
+ * Its own event rather than a field of StorageCmdEvt: a page needs its asker
+ * and its skip, and nothing else a command carries.
  */
 typedef struct {
     QEvt     super;
@@ -2958,6 +3026,7 @@ typedef struct {
     char    display[KODE_APP_DISPLAY_MAX];       /**< Empty when unmanifested.   */
     char    category[KODE_APP_CATEGORY_MAX];     /**< Empty when none is named.  */
     uint8_t build[KODE_APP_BUILD_LEN];           /**< The image's build id; zero when it has none. */
+    uint16_t chip;                               /**< The image header's chip id (kapp_desc.h's KAPP_CHIP_*); 0 when the file is no image. */
     uint8_t status;                              /**< kode_status_t of the read. */
 } StorageDescRspEvt;
 
@@ -3355,7 +3424,8 @@ typedef struct {
  * Published on change only, already debounced, so a subscriber never has to
  * know that a tactile switch bounces. The event says when as well as what: a
  * subscriber that decides on elapsed time (a double press) cannot stamp the
- * event itself, because it may be dispatched late. */
+ * event itself, because it may be dispatched late. It also says whether a
+ * console line from the Kode channel or a cron entry injected the press. */
 typedef struct {
     QEvt     super;
     uint8_t  id;        /**< kdrv_button_t */
@@ -3363,6 +3433,11 @@ typedef struct {
     uint32_t t_ms;      /**< khal_time_ms() when the edge was confirmed. It
                          *   wraps at about 49 days, so an interval is an
                          *   unsigned subtraction of two stamps. */
+    bool     remote;    /**< true when a console line from the Kode channel
+                         *   or a scheduled entry (KODE_CONSOLE_SRC_NET,
+                         *   KODE_CONSOLE_SRC_SCHED) injected it; false for a
+                         *   button on the board, or one injected over the
+                         *   cable, the dock or BLE. */
 } ButtonEvt;
 
 /** @brief The top or the bottom button is being held (BUTTON_HOLD_SIG,
@@ -3371,11 +3446,12 @@ typedef struct {
  * BUTTON_HOLD_SIG is published once per press, KODE_BUTTON_HOLD_MS after the
  * debounce confirmed it and only if the button is still down at that moment.
  * The bottom button, held on, publishes BUTTON_HOME_HOLD_SIG once more,
- * KODE_HOME_HOLD_MS after the same confirmation. The release that follows
- * arrives as the usual ButtonEvt. The console's `btn id=top|bot state=hold`
- * publishes the same events on request, with no press before them and no
- * release after: a host reproducing a thumb sends the press, the hold and
- * the release. */
+ * KODE_HOME_HOLD_MS after the same confirmation. Each button is timed on its
+ * own: both may be held at once, and the other button's press or release
+ * never moves a button's count. The release that follows arrives as the usual
+ * ButtonEvt. The console's `btn id=top|bot state=hold` publishes the same
+ * events on request, with no press before them and no release after: a host
+ * reproducing a thumb sends the press, the hold and the release. */
 typedef struct {
     QEvt    super;
     uint8_t id;        /**< kdrv_button_t: KDRV_BTN_TOP or KDRV_BTN_BOT. */
@@ -3832,17 +3908,18 @@ typedef struct {
  */
 
 /** @brief The longest NDEF text a card carries. Mirrors KNFC_EMU_NDEF_MAX (knfc_emulate.h). */
-#define KQP_NFC_EMU_NDEF_MAX  96U
+#define KQP_NFC_EMU_NDEF_MAX  255U
 
 /** @brief The longest ready-made NDEF message a card carries. Mirrors KNFC_EMU_RAW_MAX. */
-#define KQP_NFC_EMU_RAW_MAX  140U
+#define KQP_NFC_EMU_RAW_MAX  491U
 
 /** @brief The longest NFCID1 there is. Mirrors KNFC_UID_MAX (knfc_tag.h). */
 #define KQP_NFC_UID_MAX  10U
 
-/** @brief The longest NDEF message any NFC request or answer carries, NUL
- *         included: the console's, an ask's, and kode_sys.h's KODE_SYS_NFC_TEXT_MAX. */
-#define KQP_NFC_TEXT_MAX  96U
+/** @brief The longest text or link any NFC request or answer carries, NUL
+ *         included: the console's, an ask's, and kode_sys.h's KODE_SYS_NFC_TEXT_MAX.
+ *         A whole message goes into the asker's own buffer. */
+#define KQP_NFC_TEXT_MAX  256U
 
 /**
  * @brief One tag the poller activated (NFC_TAG_SIG).
@@ -3953,6 +4030,8 @@ typedef struct {
                          *   Text one, only when the read succeeds. May be
                          *   NULL.                                         */
     bool        write;  /**< true to write @c text to the tag.             */
+    bool        raw;    /**< Reading: the whole message, as it is, into
+                         *   @c text, which no NUL ends.                   */
     bool        uri;    /**< Writing: a URI record rather than a Text one. */
     khal_sem_t  done;   /**< Posted when the exchange is over, either way. */
     uint32_t    ms;     /**< How long to keep the field up.                */
@@ -3965,7 +4044,8 @@ typedef struct {
                          *   @c done. May be NULL.                         */
     QActive    *ask;    /**< The AO @c rsp is posted to; NULL for a console
                          *   or a waiter. Its text travels in @c wtext and
-                         *   the answer, never by pointer.                 */
+                         *   the answer, never by pointer; a @c raw read
+                         *   goes into @c text, the asker's until then.    */
     NfcNdefRspEvt *rsp; /**< Its answer, taken with the request.           */
     char        wtext[KQP_NFC_TEXT_MAX]; /**< An ask's text to write, copied. */
 } NfcNdefEvt;
@@ -3993,7 +4073,8 @@ struct NfcNdefRspEvt {
     uint8_t  type;
     bool     uri;                     /**< A read's record was a URI, not Text. */
     uint16_t len;                     /**< Bytes of @c text, terminator
-                                       *   excluded.                      */
+                                       *   excluded, or of the message a
+                                       *   raw read put in its buffer.    */
     char     text[KQP_NFC_TEXT_MAX];  /**< What was read; empty on a write. */
 };
 
@@ -4182,6 +4263,30 @@ typedef struct {
 } NfcFieldEvt;
 
 /**
+ * @brief Wait for something to come near the antenna, the field down
+ *        (NFC_WATCH_REQ_SIG).
+ *
+ * The pointers are the requester's memory, lent for this one request, and
+ * @c gen and @c ack mean what NfcReadEvt's do. A watch holds the reader from
+ * nobody: any other request ends it and is served, and a second watch takes
+ * its place.
+ */
+typedef struct {
+    QEvt        super;
+    uint32_t   *rc;     /**< Out: the outcome as kode_status_t, written before
+                         *   @c done. KODE_OK something came near; KODE_TIMEOUT
+                         *   nothing did; KODE_DENIED another request took the
+                         *   reader, or the watch was ended; KODE_IO_ERROR no
+                         *   reader; KODE_ERROR it would not start. May be NULL. */
+    khal_sem_t  done;   /**< Posted when the request is over. May be NULL.  */
+    uint32_t    ms;     /**< How long to watch; 0 ends the watch there is,
+                         *   and is answered nothing.                       */
+    uint32_t    gen;    /**< The requester's tag for this request.          */
+    uint32_t   *ack;    /**< Where @c gen is written back, just before
+                         *   @c done. May be NULL.                          */
+} NfcWatchEvt;
+
+/**
  * @brief The answer to an NfcFieldEvt that named a @c to (NFC_FIELD_RSP_SIG).
  *
  * The window's statistics by value, mirroring knfc_field_t field for field on
@@ -4218,12 +4323,12 @@ struct NfcFieldRspEvt {
 /** @brief The card to present: knfc_emu_card_t field for field, for AudioInfo's reason. */
 typedef struct {
     uint8_t  uid[KQP_NFC_UID_MAX];  /**< NFCID1 to clone; ignored when @c uid_len is 0. */
-    uint8_t  uid_len;               /**< 4, 7 or 10 to clone; 0 to synthesise.         */
+    uint8_t  uid_len;               /**< 4 or 7 to clone; 0 to synthesise.             */
     uint16_t atqa;                  /**< SENS_RES to clone; 0 to derive.               */
     uint8_t  sak;                   /**< SEL_RES to clone.                             */
     bool     uri;                   /**< @c ndef is a URI rather than text.            */
     char     ndef[KQP_NFC_EMU_NDEF_MAX + 1U]; /**< The message; "" for default.        */
-    uint8_t  raw_len;               /**< Bytes of @c raw; 0 = not used.                */
+    uint16_t raw_len;               /**< Bytes of @c raw; 0 = not used.                */
     uint8_t  raw[KQP_NFC_EMU_RAW_MAX]; /**< A ready-made NDEF message.                 */
 } NfcCard;
 
@@ -4232,10 +4337,9 @@ typedef struct {
  *
  * @c on is 1 to start and 0 to stop. When starting, @c card points at a
  * knfc_emu_card_t (untyped here, on the rule at the top of this section: kqp
- * declares no kdrv type); it is copied by AO_Nfc's driver at once, so it need
- * only outlive this round trip, exactly as NfcNdefEvt.text does. Emulation is
- * held until a stop, like the certification carrier - there is no window and no
- * deadline.
+ * declares no kdrv type): the request's own copy, in PSRAM, which AO_Nfc frees
+ * when it has served it. Emulation is held until a stop, like the certification
+ * carrier - there is no window and no deadline.
  *
  * Two answer channels, NfcCertEvt's arrangement: a blocked task names @c done
  * (and @c rc, @c reads, @c gen, @c ack) and waits; the console names @c who and
@@ -4245,7 +4349,8 @@ typedef struct {
 typedef struct {
     QEvt        super;
     uint8_t     on;     /**< 1 start, 0 stop.                               */
-    const void *card;   /**< knfc_emu_card_t *, used only when @c on is 1.  */
+    void       *card;   /**< knfc_emu_card_t *, the request's own; NULL on a
+                         *   stop.                                          */
     uint32_t   *rc;     /**< Out: the outcome as kode_status_t. May be NULL. */
     uint32_t   *reads;  /**< Out: READs served, on a stop. May be NULL.     */
     khal_sem_t  done;   /**< Signalled once @c rc is written. May be NULL.  */
@@ -4253,10 +4358,8 @@ typedef struct {
     uint32_t   *ack;    /**< Where @c gen is written before @c done. NULL ok. */
     QActive    *who;    /**< Console: NFC_EMU_RSP_SIG is posted here. NULL ok. */
     QActive    *ask;    /**< The AO @c rsp is posted to, taken with the
-                         *   request; NULL for a console or a waiter. A start
-                         *   then presents @c copy, which @c card names.   */
+                         *   request; NULL for a console or a waiter.      */
     NfcEmuRspEvt *rsp;  /**< Its answer.                                   */
-    NfcCard     copy;   /**< An ask's card, copied.                        */
 } NfcEmuReqEvt;
 
 /**
@@ -4576,6 +4679,20 @@ typedef struct {
 #define POWER_CTRL_ICHG    2U   /**< value mA, 64..the cell's. Answer: kept.  */
 #define POWER_CTRL_RESET   3U   /**< value ignored. Answer: 0.                */
 
+/* Why a boost is not running: a PowerCtrlEvt's @c why for POWER_CTRL_BOOST,
+ * and a PowerBoostCutEvt's. */
+#define POWER_BOOST_WHY_NONE   0U  /**< Nothing to say: as asked, or the rc alone says it. */
+#define POWER_BOOST_WHY_CABLE  1U  /**< USB is present, or arrived during the start. */
+#define POWER_BOOST_WHY_UNREAD 2U  /**< No battery reading yet.                    */
+#define POWER_BOOST_WHY_CELL   3U  /**< The cell is under the boost's floor.       */
+#define POWER_BOOST_WHY_TEMP   4U  /**< TS outside the boost's window: no pack, or
+                                    *   the cell under -10 or over 55 C.          */
+#define POWER_BOOST_WHY_FAULT  5U  /**< BOOST_FAULT: an overload or an over-voltage
+                                    *   on the 5 V, or the cell too low.          */
+#define POWER_BOOST_WHY_PIN    6U  /**< No fault and no boost: the OTG pin is low. */
+#define POWER_BOOST_WHY_OFF    7U  /**< The board switches off: a round for OFF
+                                    *   was asked and the board is not awake. */
+
 /**
  * @brief One owner-level operation on the PMIC (POWER_CTRL_REQ_SIG).
  *
@@ -4612,13 +4729,28 @@ typedef struct {
     QEvt     super;
     uint8_t  op;
     uint8_t  rc;        /**< kode_status_t                             */
+    uint8_t  why;       /**< POWER_CTRL_BOOST not as asked: a
+                         *   POWER_BOOST_WHY_*; POWER_BOOST_WHY_NONE
+                         *   for every other op.                       */
     int32_t  value;
 } PowerCtrlEvt;
+
+/**
+ * @brief The board stopped a boost that was asked for (POWER_BOOST_CUT_SIG).
+ *
+ * One static event per cause, so a dry pool never loses one.
+ */
+typedef struct {
+    QEvt    super;
+    uint8_t why;        /**< POWER_BOOST_WHY_CELL, _FAULT or _OFF.     */
+} PowerBoostCutEvt;
 
 /** @brief A touch sample from AO_Touch (TOUCH_EVT_SIG).
  *
  * It carries the time it was read, for the same reason ButtonEvt does: a
- * subscriber that measures a drag cannot stamp a sample it was handed late. */
+ * subscriber that measures a drag cannot stamp a sample it was handed late.
+ * Like ButtonEvt it says whether a console line from the Kode channel or a
+ * cron entry injected it. */
 typedef struct {
     QEvt     super;
     int16_t  x;
@@ -4631,6 +4763,11 @@ typedef struct {
                          *   stayed still past KODE_TOUCH_STILL_MS and stopped
                          *   counting as a finger (a drop of water, a cloth).
                          *   Nothing was tapped and nobody is there. */
+    bool     remote;    /**< true when a console line from the Kode channel
+                         *   or a scheduled entry (KODE_CONSOLE_SRC_NET,
+                         *   KODE_CONSOLE_SRC_SCHED) injected it, its release
+                         *   included; false for a finger on the glass, or a
+                         *   sample injected over the cable, the dock or BLE. */
 } TouchEvt;
 
 /**
@@ -4717,9 +4854,7 @@ typedef struct {
  *
  * The version fields are the slave's own answer, valid only when @c fw_known:
  * a link can be up with the version RPC unanswered, and reporting zeros as a
- * version would be a lie. @c sd_hosted says which mount path the microSD is
- * on right now - AO_Storage acts on the mount events AO_Radio sends around
- * the link's lifetime; this flag is how everyone else can tell.
+ * version would be a lie.
  */
 typedef struct {
     QEvt     super;
@@ -4728,9 +4863,10 @@ typedef struct {
     uint32_t fw_major;
     uint32_t fw_minor;
     uint32_t fw_patch;
-    bool     sd_hosted;  /**< The card mounts through esp-hosted's controller. */
     bool     gave_up;    /**< The link is down, someone wants it, and no more
                           *   tries are coming until somebody asks.           */
+    uint8_t  c5_fit;     /**< kradio_c5_fit_t: whether the C5's kode_c5 is one
+                          *   this firmware works with; UNKNOWN unless up.    */
 } RadioStateEvt;
 
 /** @brief RADIO_PARK_REQ_SIG: a jump is about to restart the board. */
@@ -4884,6 +5020,10 @@ typedef struct {
     char ssid[33];   /**< 32 bytes plus the terminator (802.11).            */
     char pass[65];   /**< 64 plus the terminator (WPA2 PSK as a passphrase). */
     bool remember;   /**< Save it in the C5's vault once it has worked.     */
+    uint8_t gen;     /**< The request's generation, from
+                      *   wifi_join_request_gen(); KQP_SCAN_GEN_NONE for
+                      *   none. The state that ends the join carries it
+                      *   (WifiStateEvt.join_gen).                        */
 } WifiJoinEvt;
 
 /** @brief What WIFI_FAST_REQ_SIG carries: the wish, a static event each. */
@@ -5491,6 +5631,27 @@ typedef struct {
     char ssid[33];
 } WifiSavedEvt;
 
+/** @brief What became of a request to forget a network (WifiForgetEvt.result). */
+/* cppcheck-suppress misra-c2012-2.4 ; the type names the values of a uint8_t field, which keeps the event its size */
+typedef enum {
+    WIFI_FORGET_RES_DONE = 0,  /**< The C5's vault forgot it.                */
+    WIFI_FORGET_RES_BUSY,      /**< The vault was busy with another request:
+                                *   nothing is forgotten; ask again.         */
+    WIFI_FORGET_RES_NO_LINK,   /**< No link to the C5, or it went before the
+                                *   vault answered.                          */
+    WIFI_FORGET_RES_REFUSED    /**< The vault said no, the request could not
+                                *   be sent, or no answer came; the log says
+                                *   which.                                   */
+/* cppcheck-suppress misra-c2012-2.3 ; the type names the values of a uint8_t field, which keeps the event its size */
+} WifiForgetResult;
+
+/** @brief What became of a request to forget a network (WIFI_FORGET_SIG). */
+typedef struct {
+    QEvt    super;
+    char    ssid[33];   /**< The network asked for.                          */
+    uint8_t result;     /**< WifiForgetResult as a plain integer.            */
+} WifiForgetEvt;
+
 /**
  * @brief Where the connection stands (WIFI_STATE_SIG).
  *
@@ -5514,6 +5675,14 @@ typedef struct {
     bool     reconnecting; /**< Off the network, and AO_Radio is working on
                          *   getting back on one, waiting between tries or
                          *   until the board wakes included.                 */
+    uint8_t  join_gen;  /**< The generation of the join this state ends
+                         *   (WifiJoinEvt.gen), carried by that one state
+                         *   alone; KQP_SCAN_GEN_NONE in every state
+                         *   published for another reason.                   */
+    bool     join_dropped; /**< With @c join_gen: true when that join never
+                         *   ran. A newer join or the automatic round took
+                         *   its place, or Wi-Fi switched off, a leave or the
+                         *   link's end dropped it while it waited.          */
 } WifiStateEvt;
 
 /* ---- AO_Net -------------------------------------------------------------
@@ -5545,7 +5714,7 @@ typedef struct {
  * @c ok false means there was no session at all - no network, or the name did
  * not resolve - and every other field is zero. A session where nothing
  * answered is still ok=true with rx=0: "the host is not there" and "we could
- * not ask" are different answers.
+ * not ask" are different answers. @c busy says the third: not asked yet.
  */
 typedef struct {
     QEvt     super;
@@ -5556,6 +5725,8 @@ typedef struct {
     uint16_t avg_ms;
     uint16_t max_ms;
     bool     ok;
+    bool     busy;      /**< Refused, ok false, because AO_Net's worker was
+                         *   running another job: ask again.                */
 } NetPingEndEvt;
 
 /** @brief A URL to fetch (NET_HTTP_REQ_SIG). */
@@ -5596,6 +5767,9 @@ typedef struct {
     uint16_t status;
     uint8_t  rc;              /**< kode_status_t                            */
     bool     truncated;
+    bool     busy;            /**< Refused, rc KODE_DENIED, because AO_Net's
+                               *   worker was running another job: ask
+                               *   again.                                   */
 } NetHttpDoneEvt;
 
 /** @brief A datagram to send (NET_UDP_REQ_SIG). */
@@ -5612,6 +5786,9 @@ typedef struct {
     QEvt     super;
     uint16_t sent;
     uint8_t  rc;        /**< kode_status_t                                  */
+    bool     busy;      /**< Refused, rc KODE_DENIED, because AO_Net's worker
+                         *   was running another job: ask again. Always
+                         *   false in NET_UDP_RSP_SIG.                      */
 } NetUdpDoneEvt;
 
 /** @brief What a ping session added up to: kode_sys_ping_stats_t, field for field. */
@@ -5668,7 +5845,8 @@ typedef struct {
     NetHostRspEvt *rsp;     /**< Its answer, taken with the request.         */
 } NetHostAskEvt;
 
-/** @brief An ask's GET or POST (NET_HTTP_ASK_SIG); @c body and @c buf are lent until the answer. */
+/** @brief An ask's GET or POST (NET_HTTP_ASK_SIG); @c body, @c headers and
+ *         @c buf are lent until the answer. */
 typedef struct {
     QEvt           super;
     bool           post;    /**< POST @c body; false GETs.                   */
@@ -5678,6 +5856,10 @@ typedef struct {
     char           ctype[KODE_NET_CTYPE_MAX]; /**< A POST's Content-Type; empty sends none. */
     const void    *body;    /**< A POST's body, read in place.               */
     uint32_t       len;     /**< Its bytes.                                  */
+    const void    *headers; /**< The asker's own headers, a list in
+                             *   kdrv_net_header_t's layout ended by a NULL
+                             *   name, copied when the job starts; NULL for
+                             *   none.                                       */
     void          *buf;     /**< Where the answer's body goes, in place.     */
     uint32_t       cap;     /**< Its room.                                   */
     QActive       *who;     /**< The asking AO.                              */
@@ -5768,17 +5950,13 @@ typedef struct {
     bool     fast;      /**< The fast mode is on: the station was asked for
                          *   no power save.                                 */
     uint8_t  shot;      /**< kshot_mode_t (kaos.h): the upload running now. */
-    uint32_t shot_sent; /**< Frames the server took: the running stream's,
-                         *   or the last one's once it ended.               */
-    uint16_t shot_fps_x10; /**< The frames a second that stream achieved,
-                            *   times ten.                                  */
-    uint32_t shot_left_s;  /**< Seconds the running stream has left; 0 when
-                            *   none runs.                                  */
     uint32_t keep_s;    /**< UP: the session age the connect asked the broker
                          *   for, in seconds (0xFFFFFFFF is no expiry); 0
                          *   otherwise.                                     */
     uint8_t  session;   /**< chan_session_t (kaos.h): what the broker said of
                          *   the session at the last connect.               */
+    bool     dumps;     /**< UP, and the session names a `dumps` link: a core
+                         *   dump can be sent (CONFIG_KODEOS_DUMP_HTTP).    */
 } ChannelStateEvt;
 
 /**
@@ -6027,39 +6205,74 @@ typedef struct {
     uint8_t  quality;  /**< 1..100 for the JPEG encoder.                     */
 } DisplayShotReqEvt;
 
-/** @brief What display_jpeg_request() encodes, and where the JPEG goes. */
+/** @brief A frame of the glass for @c who (DISPLAY_FRAME_REQ_SIG). */
 typedef struct {
-    const uint8_t *src;      /**< RGB565, w*h*2 bytes, row-major: the requester's,
-                              *   read until the answer.                    */
+    QEvt     super;
+    QActive *who;      /**< Where the response goes.                         */
+    uint8_t  scale;    /**< 1 or 2; anything else is corrected to 1.         */
+    uint8_t  quality;  /**< 1..100 for the JPEG encoder.                     */
+    bool     always;   /**< Make it even of a glass that did not change.     */
+} DisplayFrameReqEvt;
+
+/**
+ * @brief An asker's own state for a blocking request of AO_Display: a compose
+ *        pass or a picture through the JPEG codec. One per asking thread.
+ *
+ * Static storage, zeroed, for the life of the image: AO_Display may still
+ * read and write it for a request the asker stopped waiting for, and the
+ * semaphore made on the first request is kept.
+ *
+ * AO_Display marks @c gen as it takes the request, so its asker cannot give up
+ * on work that is running. It answers with @c rc and @c out, then @c gen
+ * stamped into @c ack, then @c done signalled - and nothing at all for a
+ * request whose tag @c gen no longer is.
+ */
+typedef struct {
+    khal_sem_t done;  /**< AO_Display's signal, made on the first request and kept. */
+    uint32_t   gen;   /**< The tag of the request waited on now.                    */
+    uint32_t   ack;   /**< The tag AO_Display answered last.                        */
+    uint32_t   rc;    /**< The answer's kode_status_t.                              */
+    uint32_t   out;   /**< What the answer carries: a pass's microseconds, a
+                       *   JPEG's bytes.                                            */
+} display_ask_t;
+
+/** @brief What display_jpeg_encode() and display_jpeg_decode() hand the codec's owner. */
+typedef struct {
+    const uint8_t *src;      /**< What is read: RGB565, w*h*2 bytes, row-major, or
+                              *   a JPEG. The requester's, until the answer. */
+    uint32_t       src_len;  /**< Its bytes; unused by an encode.            */
     uint16_t       w;        /**< Width in pixels.                           */
     uint16_t       h;        /**< Height in pixels.                          */
-    uint8_t        quality;  /**< 1..100.                                    */
-    uint8_t       *dst;      /**< The requester's buffer for the JPEG.       */
+    uint8_t        quality;  /**< 1..100; unused by a decode.                */
+    bool           gray;     /**< A decode makes a byte a pixel, not two.    */
+    uint8_t       *dst;      /**< The requester's buffer for what is made.   */
     uint32_t       cap;      /**< Its room, bytes.                           */
 } display_jpeg_t;
 
+#if defined(CONFIG_KODE_JPEG)
 /**
- * @brief Encode the requester's RGB565 into its own buffer (DISPLAY_JPEG_REQ_SIG).
+ * @brief What AO_Display runs for a request of the codec.
+ * @param job What to work on.
+ * @param len Receives the bytes made.
+ * @return The answer's status.
+ */
+typedef kode_status_t (*display_jpeg_run_t)(display_jpeg_t const *job, uint32_t *len);
+
+/**
+ * @brief Run a picture through the JPEG codec (DISPLAY_JPEG_REQ_SIG).
  *
- * The blocking request of a worker that has pixels of its own (AO_TestDot's
- * photos): AO_Display owns the one engine, encodes in its step and copies the
- * JPEG into @c job.dst before it answers, so nothing the requester keeps
- * points into the engine's buffer. The answer is the imu_read_request()
- * shape: @c len and @c rc written, @c gen stamped into @c ack, then @c done
- * signalled - and nothing at all for a request whose @c gen no longer
- * matches @c cur, because its caller stopped waiting.
+ * The blocking request of a task that has a picture or a JPEG of its own:
+ * AO_Display owns the one codec and runs it in its step. @c run comes with the
+ * request, so an image that only encodes does not link the decoder.
  */
 typedef struct {
-    QEvt            super;
-    display_jpeg_t  job;   /**< The pixels and where the JPEG goes.        */
-    uint32_t       *len;   /**< Receives the JPEG's length.                */
-    uint32_t       *rc;    /**< Receives the kode_status_t.                */
-    khal_sem_t      done;  /**< Signalled once @c len and @c rc are written. */
-    uint32_t        gen;   /**< The requester's tag for this request.      */
-    uint32_t const *cur;   /**< The requester's current tag.               */
-    uint32_t       *ack;   /**< Where @c gen is written back, just before
-                            *   @c done.                                   */
+    QEvt               super;
+    display_jpeg_t     job;  /**< The picture, and where what is made goes.  */
+    display_jpeg_run_t run;  /**< The encode or the decode.                  */
+    display_ask_t     *ask;  /**< The requester: where the answer lands.     */
+    uint32_t           gen;  /**< The requester's tag for this request.      */
 } DisplayJpegReqEvt;
+#endif
 
 #define DISPLAY_COMPOSE_FILL   0U  /**< Paint a block of @c dst one colour.          */
 #define DISPLAY_COMPOSE_SCALE  1U  /**< Copy a block of @c src into @c dst, scaled.  */
@@ -6100,23 +6313,13 @@ typedef struct {
  * @brief Run one pass of the pixel accelerator (DISPLAY_COMPOSE_REQ_SIG).
  *
  * The blocking request of a renderer inside its own pass, or of a worker:
- * AO_Display owns the accelerator and runs the pass in its step. The answer
- * is display_jpeg_request()'s shape: @c rc and @c us written, @c gen stamped
- * into @c ack, then @c done signalled - and nothing at all for a request
- * whose @c gen no longer matches @c cur. AO_Display marks @c cur as it takes
- * the request, so its asker cannot give up on a pass that is running.
+ * AO_Display owns the accelerator and runs the pass in its step.
  */
 typedef struct {
     QEvt              super;
-    display_compose_t job;   /**< The pass.                                  */
-    uint32_t         *rc;    /**< Receives the kode_status_t.                */
-    uint32_t         *us;    /**< Receives the microseconds the pass took.   */
-    khal_sem_t        done;  /**< Signalled once @c rc and @c us are written. */
-    uint32_t          gen;   /**< The requester's tag for this request.      */
-    uint32_t         *cur;   /**< The requester's current tag; marked while
-                              *   this request's pass runs.                  */
-    uint32_t         *ack;   /**< Where @c gen is written back, just before
-                              *   @c done.                                   */
+    display_compose_t job;  /**< The pass.                                   */
+    display_ask_t    *ask;  /**< The requester: where the answer lands.      */
+    uint32_t          gen;  /**< The requester's tag for this request.       */
 } DisplayComposeReqEvt;
 #endif
 
@@ -6131,11 +6334,30 @@ typedef struct {
     QEvt     super;
     uint32_t len;      /**< Bytes of JPEG in display_shot_buf().             */
     uint8_t  status;   /**< kode_status_t: KODE_OK; KODE_DENIED when the
-                        *   codec is busy or a shot is already lent;
-                        *   KODE_NO_RESOURCES with no codec, no framebuffer
+                        *   codec is busy or a shot or a frame is already
+                        *   lent; KODE_NO_RESOURCES with no codec, no framebuffer
                         *   or no PSRAM; KODE_ERROR when the frame is larger
                         *   than KSHOT_JPEG_CAP.                             */
 } DisplayShotRspEvt;
+
+/**
+ * @brief A frame, or why there is none (DISPLAY_FRAME_RSP_SIG).
+ *
+ * The loan is the shot's: display_shot_buf(), until display_shot_release().
+ * Lent only when @c changed is true and @c status is KODE_OK.
+ */
+typedef struct {
+    QEvt     super;
+    uint32_t len;      /**< Bytes of JPEG in display_shot_buf(); 0 when nothing
+                        *   is lent.                                         */
+    uint8_t  status;   /**< kode_status_t, as DisplayShotRspEvt's; KODE_DENIED
+                        *   also when the pixel accelerator refused. With
+                        *   @c changed false, KODE_OK; KODE_DENIED when the
+                        *   mirror streams.                                  */
+    bool     changed;  /**< A frame was due: the glass changed, or it was
+                        *   asked for always. False too when the mirror
+                        *   streams.                                         */
+} DisplayFrameRspEvt;
 
 /** @brief Upload the glass to the Kode channel's `shots` link (NET_SHOT_REQ_SIG). */
 typedef struct {
@@ -6143,16 +6365,7 @@ typedef struct {
     QActive *who;                          /**< Where the answer goes.      */
     char     token[KSHOT_TOKEN_MAX + 1U];  /**< The upload token: the link's
                                             *   last path segment.          */
-    uint8_t  fps;                          /**< Frames a second; 0 with
-                                            *   @c secs 0 is one capture.   */
-    uint16_t secs;                         /**< How long a stream runs.     */
 } NetShotReqEvt;
-
-/** @brief End the running stream of uploads (NET_SHOT_STOP_SIG). */
-typedef struct {
-    QEvt     super;
-    QActive *who;      /**< Where the answer (NET_SHOT_RSP_SIG) goes.       */
-} NetShotStopEvt;
 
 /**
  * @brief How an upload ended (NET_SHOT_RSP_SIG).
@@ -6168,9 +6381,65 @@ typedef struct {
     uint32_t bytes;             /**< JPEG bytes sent; 0 when none were.     */
     char     id[KSHOT_ID_MAX];  /**< The capture's id from a 201; "" else.  */
     uint32_t seq;               /**< The capture's sequence from a 201.     */
-    uint8_t  fps;               /**< A stream's frames a second.            */
-    uint16_t secs;              /**< A stream's length in seconds.          */
 } NetShotRspEvt;
+
+/** @brief Stream the glass to the Kode channel's `mirror` link (NET_MIRROR_REQ_SIG). */
+typedef struct {
+    QEvt     super;
+    QActive *who;                          /**< Where the answer goes.      */
+    char     token[KSHOT_TOKEN_MAX + 1U];  /**< The stream's token: the
+                                            *   link's last path segment.   */
+    uint8_t  scale;                        /**< 1 whole, 2 halved.          */
+    uint8_t  quality;                      /**< 1..KMIRROR_QUALITY_MAX.     */
+    uint16_t secs;                         /**< How long it may run.        */
+} NetMirrorReqEvt;
+
+/** @brief End the stream to the `mirror` link (NET_MIRROR_STOP_SIG). */
+typedef struct {
+    QEvt    super;
+    uint8_t why;       /**< kmirror_why_t.                                  */
+} NetMirrorStopEvt;
+
+/** @brief Ask what the stream to the `mirror` link is doing (NET_MIRROR_INFO_REQ_SIG). */
+typedef struct {
+    QEvt     super;
+    QActive *who;      /**< Where the answer (NET_MIRROR_INFO_SIG) goes.    */
+} NetMirrorInfoReqEvt;
+
+/** @brief Whether the stream was taken, and as what (NET_MIRROR_RSP_SIG). */
+typedef struct {
+    QEvt     super;
+    uint8_t  result;   /**< kmirror_result_t.                               */
+    uint8_t  scale;    /**< 1 whole, 2 halved.                              */
+    uint8_t  quality;  /**< 1..KMIRROR_QUALITY_MAX.                         */
+    uint16_t secs;     /**< How long it may run.                            */
+} NetMirrorRspEvt;
+
+/** @brief The stream's live state, or how the last one ended (NET_MIRROR_INFO_SIG). */
+typedef struct {
+    QEvt     super;
+    uint8_t  state;    /**< kmirror_state_t.                                */
+    uint8_t  why;      /**< kmirror_why_t: why the last one ended.          */
+    uint32_t frames;   /**< Frames sent.                                    */
+    uint32_t bytes;    /**< Bytes sent.                                     */
+    uint16_t fps_x10;  /**< Frames a second, in tenths.                     */
+    uint32_t left_s;   /**< Seconds it may still run; 0 when none runs.     */
+} NetMirrorInfoEvt;
+
+#if CONFIG_KODEOS_DUMP_HTTP
+/** @brief Send the core dump to the Kode channel's `dumps` link (NET_DUMP_REQ_SIG). */
+typedef struct {
+    QEvt     super;
+    QActive *who;      /**< Where the answer (NET_DUMP_RSP_SIG) goes.       */
+} NetDumpReqEvt;
+
+/** @brief How a fault report ended (NET_DUMP_RSP_SIG). */
+typedef struct {
+    QEvt     super;
+    uint8_t  result;   /**< kdump_result_t.                                 */
+    uint16_t http;     /**< The service's status; 0 when none came.         */
+} NetDumpRspEvt;
+#endif /* CONFIG_KODEOS_DUMP_HTTP */
 
 /**
  * @brief All six buttons, right now (BTN_STATE_SIG).
@@ -6390,29 +6659,26 @@ typedef struct {
  * has no size ceiling - unlike the facade's file calls, which are bounded to
  * a few kilobytes on purpose and say so.
  *
- * The waiter fields are optional. The console posts with none of them and
- * closes on the published AudioFileRspEvt; a task posts with them and sleeps.
+ * The console posts with no @c who and closes on the published
+ * AudioFileRspEvt; an Active Object is posted its own.
  */
 typedef struct {
     QEvt        super;
     char        path[KODE_PATH_MAX];
     uint32_t    ms;     /**< How long to record.                           */
-    uint32_t   *rc;     /**< Where the outcome goes. May be NULL.          */
-    uint32_t   *bytes;  /**< How long the file is. May be NULL.            */
-    khal_sem_t  done;   /**< Signalled when it is over. May be NULL.       */
-    uint32_t    gen;
-    uint32_t   *ack;
-    QActive    *who;    /**< The AO @c rsp is posted to; NULL for a waiter. */
+    QActive    *who;    /**< The AO @c rsp is posted to; NULL to publish it. */
     AudioFileRspEvt *rsp; /**< Its answer, taken with the request.        */
 } AudioFileReqEvt;
 
 /**
- * @brief How a play, a recording or the stream's open or close ended.
+ * @brief How a play, a recording, or the open or close of the stream or of
+ *        the microphone's reader ended.
  *
- * The answer kode_sys's play, recording and stream requests get, posted to
- * the asking AO under AUDIO_DONE_SIG, AUDIO_REC_RSP_SIG,
- * AUDIO_STREAM_OPEN_RSP_SIG and AUDIO_STREAM_CLOSE_RSP_SIG. Exactly one goes
- * out per request, whichever way it ended: the samples ran out, the worker
+ * The answer kode_sys's play, recording, stream and reader requests get,
+ * posted to the asking AO under AUDIO_DONE_SIG, AUDIO_REC_RSP_SIG,
+ * AUDIO_STREAM_OPEN_RSP_SIG, AUDIO_STREAM_CLOSE_RSP_SIG,
+ * AUDIO_MIC_OPEN_RSP_SIG and AUDIO_MIC_CLOSE_RSP_SIG. Exactly one goes out
+ * per request, whichever way it ended: the samples ran out, the worker
  * failed, its guard fired, or the codec was busy and the request was refused
  * before it ever started.
  */
@@ -6425,12 +6691,14 @@ typedef struct {
 /**
  * @brief Play or record a whole sound (AUDIO_PLAY_REQ_SIG, AUDIO_REC_REQ_SIG),
  *        or open or close the stream (AUDIO_STREAM_OPEN_REQ_SIG,
- *        AUDIO_STREAM_CLOSE_REQ_SIG, with no buffer and no frames).
+ *        AUDIO_STREAM_CLOSE_REQ_SIG) or the microphone's reader
+ *        (AUDIO_MIC_OPEN_REQ_SIG, AUDIO_MIC_CLOSE_REQ_SIG), with no buffer
+ *        and no frames.
  *
  * The buffer belongs to the caller and outlives the request, which is safe
  * here for the one reason a pointer in an event is ever safe in kodeOS:
  * there is exactly one writer and nothing reads it until that writer is
- * done. The facade owns the only buffer these are ever posted with.
+ * done.
  *
  * @c gen and @c ack are IrCaptureEvt's arrangement, and for its reason: a
  * binary semaphore carries one token whoever left it, so a requester woken
@@ -6441,7 +6709,7 @@ typedef struct {
     QEvt        super;
     int16_t    *buf;    /**< Mono 16-bit frames at the board's rate.       */
     uint32_t    frames; /**< To play, or the most to record.               */
-    uint32_t   *got;    /**< Recording: how many arrived. May be NULL.     */
+    uint32_t   *got;    /**< The reader's open: its recording's number. May be NULL. */
     uint32_t   *rc;     /**< Where the outcome goes, as a kode_status_t.   */
     khal_sem_t  done;   /**< Signalled once @c rc and @c got are written.  */
     uint32_t    gen;    /**< The requester's tag for this request.         */
@@ -7117,15 +7385,16 @@ typedef struct {
  * @brief One entry of a listing, written straight into a blocked task's own
  *        storage rather than published as a StorageEntryEvt.
  *
- * The three fields StorageEntryEvt carries that a caller of the facade
+ * The fields StorageEntryEvt carries that a caller of the facade
  * actually asked about, minus the QEvt only an Active Object can receive and
  * minus `from_sd`, which a caller that named the directory itself already
  * knows. See StorageWaiter for why a second shape exists at all.
  */
 typedef struct {
-    char     name[KODE_APP_FILE_MAX];
+    char     name[KODE_STORAGE_NAME_MAX];
     bool     is_dir;
     uint32_t size;
+    bool     name_cut;  /**< As StorageEntryEvt.name_cut. */
 } StorageRow;
 
 /**
@@ -7279,6 +7548,10 @@ typedef struct {
                                       *   chosen by the same flag here.
                                       *   Meaningless when `line` is nonzero;
                                       *   see this struct's own doc.         */
+    bool     over;                  /**< Put the bytes over the start of a
+                                      *   file that is there and keep the rest
+                                      *   of it. `append` and `line` say
+                                      *   nothing then.                      */
     uint16_t line;                  /**< 0 = whole file; n = replace line n
                                       *   (1-based), rewritten through a
                                       *   temporary and a rename. Above 32 KB
@@ -7476,6 +7749,10 @@ typedef struct {
                                    *   handed back to the caller when the text is drawn. */
 #define KODE_SCREEN_OP_COLOR  9U  /**< Paint widget @c widget in @c num[0] (0xRRGGBB): a
                                    *   button's fill, a text's letters or a value's number. */
+#define KODE_SCREEN_OP_COMPASS 10U /**< The compass calibration's sheet, over the app's
+                                   *   screen, says @c text with @c num[0] per cent; an
+                                   *   empty @c text takes it down. The app's screen stays
+                                   *   as it is, hidden while the sheet is up.          */
 
 /**
  * @brief One change to the standard layer's screen (KODE_SCREEN_REQ_SIG).
@@ -8029,7 +8306,7 @@ typedef struct {
     bool     end;            /**< true: bring every part back.                  */
     bool     wake_touch;     /**< A touch ends the CPU part.                    */
     bool     wake_level;     /**< The level of @c wake_pin that ends it.        */
-    uint8_t  wake_pin;       /**< A position of the expansion header; 0 for none. */
+    uint8_t  wake_pin;       /**< A J3 pin, by IO number; 0 for none.             */
     uint8_t  src;            /**< Who asked, for the log and the answer.        */
     uint32_t wake_after_ms;  /**< A time that ends the CPU part; 0 for none.    */
 } LowPowerPartReqEvt;
