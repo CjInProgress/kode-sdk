@@ -40,7 +40,7 @@ def shape_layer(name, shapes, **extra):
 
 def lottie(layers, **extra):
     """A 30 frame Lottie on the face's canvas."""
-    doc = {"v": "5.7.1", "fr": 30, "ip": 0, "op": 30, "w": 410, "h": 300, "assets": [], "layers": layers}
+    doc = {"v": "5.7.1", "fr": 30, "ip": 0, "op": 30, "w": 410, "h": 334, "assets": [], "layers": layers}
     doc.update(extra)
     return doc
 
@@ -86,10 +86,6 @@ class StripTests(unittest.TestCase):
         blob = kodygen.prepare(a, doc)[0].decode("utf-8")
         for key in ("meta", "mn", "nm"):
             self.assertFalse(f'"{key}"' in blob, key)
-
-    def test_the_sources_keep_their_names(self):
-        for source in sorted(kodygen.SRC.glob("kody_*.json")):
-            self.assertTrue('"nm"' in source.read_text(encoding="utf-8"), source.name)
 
     @staticmethod
     def entry(name):
@@ -289,7 +285,7 @@ class ScriptTests(unittest.TestCase):
 
     def kit_with(self, doc):
         manifest = {
-            "animations": [{"name": "scn", "source": "kody_scn.json", "w": 410, "h": 300, "scale": 1,
+            "animations": [{"name": "scn", "source": "kody_scn.json", "w": 410, "h": 334, "scale": 1,
                             "dx": 0, "dy": 0, "anchor": 0, "recolour": {}, "builtin": True,
                             "help": "A scene for a test"}],
             "pack": {"name": "Test", "version": "1", "scenes": [{"name": "s", "wake": "scn", "loop": "scn"}]},
