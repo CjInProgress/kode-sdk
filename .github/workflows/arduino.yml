@@ -181,7 +181,10 @@ jobs:
           # The disk after the library build.
           df -h /
           has_index="select(.tag_name != \"v$VERSION\") | select(any(.assets[]; .name == \"package_kode_index.json\")) | .tag_name"
-          last="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq "$has_index" 2>/dev/null || true)"
+          # On an error gh prints the API's JSON body on stdout, past --jq: a
+          # repository with no release yet answers 404, and `|| true` inside
+          # the substitution would keep that body as a tag. Drop it instead.
+          last="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq "$has_index" 2>/dev/null)" || last=""
           if [ -z "$last" ]; then
             tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.draft == false and .prerelease == false) | $has_index")"
             last="$(printf '%s\n' "$tags" | head -n 1)"
